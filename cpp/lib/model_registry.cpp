@@ -49,6 +49,13 @@ char * starling_ggml_s1_decode(void * handle, const float * pcm, int64_t n,
 char * starling_ggml_s1_normalize(void * handle, const char * transcript,
                                   const char * styling, const char * structure,
                                   const char * context, const char ** err_out);
+void * starling_ggml_cohere2_load(const char * gguf_path, const char ** err_out);
+void   starling_ggml_cohere2_free(void * handle);
+char * starling_ggml_cohere2_decode(void * handle, const float * pcm, int64_t n,
+                                    const char ** err_out);
+char * starling_ggml_cohere2_decode_words(void * handle, const float * pcm, int64_t n,
+                                          starling_ggml_word ** words, int64_t * n_words,
+                                          const char ** err_out);
 }
 
 // One row per engine, in starling_ggml_model enum order (serve's
@@ -120,6 +127,14 @@ constexpr ModelDescriptor kRegistry[] = {
       "starling_ggml_transcribe_pcm: QWEN3 expects 16 kHz",
       /*rate_error_in_ctx=*/true,
       "QWEN3 transcribe failed" },
+    { STARLING_GGML_COHERE2, "cohere2",
+      starling_ggml_cohere2_load, starling_ggml_cohere2_free,
+      starling_ggml_cohere2_decode,
+      "starling_ggml_transcribe_pcm: COHERE2 expects 16 kHz",
+      /*rate_error_in_ctx=*/true,
+      "COHERE2 transcribe failed",
+      /*normalize_fn=*/nullptr,
+      starling_ggml_cohere2_decode_words },
 };
 
 // Kinds 4, 5, 9 and 11 belong to removed engines and stay reserved (ABI 10
