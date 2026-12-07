@@ -40,11 +40,13 @@ extern "C" {
 //  10 — removed kinds 4, 5 and 9 (engines dropped). Their values stay
 //       reserved and are never reused; loading them fails as an unknown kind.
 //  11 — removed kind 11 (engine dropped); reserved like 4, 5 and 9.
+//  12 — added STARLING_GGML_COHERE2 (CohereLabs/cohere-transcribe-2.0 and
+//       2.0-nano; one engine, dims from GGUF metadata, with word timestamps).
 // Additions that leave every existing entry point unchanged keep the version
 // (starling_ggml_transcribe_pcm_words, issue #357): a caller loading the
 // library at run time probes for such a symbol (dlsym) instead of checking
 // the version.
-#define STARLING_GGML_ABI_VERSION 11
+#define STARLING_GGML_ABI_VERSION 12
 
 // ABI / build introspection --------------------------------------------------
 
@@ -74,6 +76,7 @@ typedef enum {
     STARLING_GGML_ARK06        = 10, // Audio8/ARK-ASR-0.6B (ARK engine, 0.6B GGUF)
     // 11 is reserved (removed engine, ABI 11); never reuse it.
     STARLING_GGML_QWEN3_06     = 12, // Qwen/Qwen3-ASR-0.6B-hf (QWEN3 engine, 0.6B GGUF)
+    STARLING_GGML_COHERE2      = 13, // CohereLabs/cohere-transcribe-2.0 (& 2.0-nano)
 } starling_ggml_model;
 
 // Lifecycle ------------------------------------------------------------------
@@ -155,9 +158,10 @@ typedef struct starling_ggml_word {
 } starling_ggml_word;
 
 // starling_ggml_transcribe_pcm with word timestamps. On success also writes
-// a malloc'd array of the text's whitespace-separated words, in order, to
+// a malloc'd array of word spans (whitespace-separated words, or tokenizer
+// pieces for unspaced CJK scripts such as Chinese and Japanese), in order, to
 // *words (free it with starling_ggml_free_words) and their count to *n_words.
-// A model without word timestamps (every engine but Parakeet) returns the
+// A model without word timestamps, or when alignment fails, returns the
 // plain transcript with *words = NULL and *n_words = -1. On error returns
 // NULL like starling_ggml_transcribe_pcm and leaves *words NULL.
 char * starling_ggml_transcribe_pcm_words(starling_ggml_ctx * ctx,

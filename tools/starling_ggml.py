@@ -26,7 +26,7 @@ from pathlib import Path
 
 # The ABI version this binding expects. Bumped in lockstep with
 # STARLING_GGML_ABI_VERSION in cpp/include/starling_ggml.h.
-_EXPECTED_ABI_VERSION = 11
+_EXPECTED_ABI_VERSION = 12
 
 
 def _candidate_lib_paths() -> list[Path]:
@@ -151,6 +151,7 @@ QWEN3 = 7
 S1 = 8
 ARK06 = 10
 QWEN3_06 = 12
+COHERE2 = 13
 
 
 class GgmlModel:

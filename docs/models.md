@@ -14,6 +14,7 @@ recognition.
 - [`Qwen/Qwen3-ASR-0.6B-hf`](https://huggingface.co/Qwen/Qwen3-ASR-0.6B-hf) (slug `qwen3_06`): smaller sibling of the 1.7B (narrower 18-layer/896-wide audio tower, 1024-wide decoder trunk under the same 16Q/8KV×128 attention). Byte-identical tokenizer/chat template/processor to the 1.7B, so it rides the same engine with every dim derived from the checkpoint.
 - [`AutoArk-AI/ARK-ASR-3B`](https://huggingface.co/AutoArk-AI/ARK-ASR-3B) (slug `ark`): Whisper encoder + MLP adapter + Qwen2.5 decoder.
 - [`Audio8/ARK-ASR-0.6B`](https://huggingface.co/Audio8/ARK-ASR-0.6B) (slug `ark06`): distilled 0.6B sibling on the ark engine (Qwen2.5-0.5B-class decoder), 19 languages, Apache-2.0. Parity pending GPU verification.
+- [`CohereLabs/cohere-transcribe-2.0`](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) and [`CohereLabs/cohere-transcribe-2.0-nano`](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) (slug `cohere2`): FastConformer encoder (RoPE, QK-RMSNorm, SwiGLU, Conv module) + lightweight GQA/cross-attention Transformer decoder, 14 languages with automatic language detection, verbatim/clean transcript modes, and native word-level timestamps (`starling_ggml_transcribe_pcm_words`) via auxiliary CTC and word-boundary heads. Apache-2.0. Both 2B and 450M-nano run on the same engine with all dims read from GGUF metadata (`scripts/convert_cohere2_gguf.py`).
 
 The autoregressive models (granite, moss, qwen3, qwen3_06, ark, ark06) share an
 encoder + LLM-decoder pattern where the decode loop is the bottleneck. Parakeet
