@@ -7,6 +7,7 @@
 #include "tokenizer.hpp"
 
 #include "lib/capi_helpers.hpp"
+#include "runtime/call_abort.hpp"
 #include "starling_ggml.h"
 
 #include <cstdlib>
@@ -75,20 +76,29 @@ char* decode_impl(void* handle, const float* pcm, int64_t n,
         std::vector<starling_ggml_word> all_words;
         bool alignment_ok = want_words && model.has_alignment_heads;
 
+        // Keep partial text and word spans local until every chunk completes.
+        const auto aborted = [err_out] {
+            if (!starling::ggml::call_abort_requested()) return false;
+            starling::ggml::lib::report(err_out, starling::ggml::kCallAbortedError);
+            return true;
+        };
         for (const auto& [start_s, end_s] : chunks) {
             const size_t chunk_len = end_s - start_s;
             if (chunk_len < cfg.frontend.hop_length) continue;
 
+            if (aborted()) return nullptr;
             starling::ggml::cohere2::MelFeatures mel;
             starling::ggml::cohere2::compute_mel(model, pcm + start_s, chunk_len, mel);
             if (mel.valid_frames <= 0) continue;
 
+            if (aborted()) return nullptr;
             starling::ggml::cohere2::EncoderOutput enc;
             if (!starling::ggml::cohere2::run_encoder(model, mel, alignment_ok, enc, ctx->err)) {
                 starling::ggml::lib::report(err_out, ctx->err);
                 return nullptr;
             }
 
+            if (aborted()) return nullptr;
             std::vector<int32_t> tokens;
             if (!starling::ggml::cohere2::run_decoder(model, enc, prompt_ids, tokens, ctx->err)) {
                 starling::ggml::lib::report(err_out, ctx->err);
@@ -104,6 +114,7 @@ char* decode_impl(void* handle, const float* pcm, int64_t n,
             full_text += chunk_text;
 
             if (alignment_ok) {
+                if (aborted()) return nullptr;
                 const float chunk_offset_sec = (float)start_s / (float)cfg.frontend.sample_rate;
                 const float chunk_dur_sec = (float)chunk_len / (float)cfg.frontend.sample_rate;
                 if (!starling::ggml::cohere2::align_chunk_words(
@@ -115,6 +126,7 @@ char* decode_impl(void* handle, const float* pcm, int64_t n,
             }
         }
 
+        if (aborted()) return nullptr;
         char* res = (char*)std::malloc(full_text.size() + 1);
         if (!res) {
             starling::ggml::lib::report(err_out, "out of memory");

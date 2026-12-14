@@ -32,6 +32,7 @@ import dev.starling.mobile.data.TranscriptSource
 import dev.starling.mobile.data.TranscriptionProvenance
 import dev.starling.mobile.engine.ModelCatalog
 import dev.starling.mobile.engine.ModelDownload
+import dev.starling.mobile.engine.ModelLifetime
 import dev.starling.mobile.engine.OnDeviceEngine
 import dev.starling.mobile.storage.AudioUpkeep
 import dev.starling.mobile.storage.ClassLimits
@@ -46,6 +47,14 @@ import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
     private lateinit var onDeviceStatus: TextView
+    private lateinit var acceleratorStatus: TextView
+    private var activeModelName: String? = null
+    private val modelStateListener: (ModelLifetime.State) -> Unit = { state ->
+        // A retry or a pinned take may still hold a different model.
+        val accelerator = (state as? ModelLifetime.State.Ready)?.takeIf { it.model == activeModelName }?.accelerator
+        acceleratorStatus.text = accelerator
+        acceleratorStatus.visibility = if (accelerator == null) View.GONE else View.VISIBLE
+    }
     private lateinit var downloadModelButton: Button
     private lateinit var downloadOtherModelButton: Button
     private lateinit var installedModelsHeading: TextView
@@ -103,6 +112,7 @@ class MainActivity : Activity() {
         }
 
         onDeviceStatus = findViewById(R.id.on_device_status)
+        acceleratorStatus = findViewById(R.id.accelerator_status)
         installedModelsHeading = findViewById(R.id.installed_models_heading)
         installedModelsHelp = findViewById(R.id.installed_models_help)
         installedModelsContainer = findViewById(R.id.installed_models)
@@ -231,6 +241,7 @@ class MainActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
+        application.modelLifetime.addListener(modelStateListener)
         application.modelDownloads.addListener(downloadListener)
         // A cleanup can remove or compress audio while this screen shows it.
         application.audioUpkeep.onReport = upkeepListener
@@ -238,6 +249,7 @@ class MainActivity : Activity() {
     }
 
     override fun onStop() {
+        application.modelLifetime.removeListener(modelStateListener)
         application.modelDownloads.removeListener(downloadListener)
         if (application.audioUpkeep.onReport === upkeepListener) application.audioUpkeep.onReport = null
         // A backgrounded Activity should never keep the microphone open. The
@@ -563,6 +575,8 @@ class MainActivity : Activity() {
      * model is installed (a running or paused download still shows it).
      */
     private fun renderInstalledModels(models: List<OnDeviceEngine.InstalledModel>) {
+        activeModelName = models.firstOrNull { it.active }?.name
+        modelStateListener(application.modelLifetime.state())
         val visibility = if (models.isEmpty()) View.GONE else View.VISIBLE
         installedModelsHeading.visibility = visibility
         installedModelsHelp.visibility = visibility

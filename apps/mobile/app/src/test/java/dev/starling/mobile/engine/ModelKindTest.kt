@@ -33,6 +33,7 @@ class ModelKindTest {
             "ark" to ModelKind.ARK,
             "granite" to ModelKind.GRANITE,
             "qwen3" to ModelKind.QWEN3,
+            "cohere2" to ModelKind.COHERE2,
         )
         for ((architecture, kind) in expected) {
             assertEquals(architecture, kind, supported(parsed(architecture)).kind)
@@ -49,6 +50,7 @@ class ModelKindTest {
                 ModelKind.ARK to 3,
                 ModelKind.GRANITE to 6,
                 ModelKind.QWEN3 to 7,
+                ModelKind.COHERE2 to 13,
             ),
             ModelKind.entries.associateWith { it.nativeKind },
         )
@@ -115,6 +117,7 @@ class ModelKindTest {
         assertEquals("Qwen3-ASR 0.6B", name("qwen3", mapOf(ModelKind.QWEN3_HIDDEN_SIZE_KEY to 1024L)))
         assertEquals("Qwen3-ASR", name("qwen3", mapOf(ModelKind.QWEN3_HIDDEN_SIZE_KEY to 1234L)))
         assertEquals("Qwen3-ASR", name("qwen3"))
+        assertEquals("Cohere Transcribe 2", name("cohere2"))
         // The kind, never the size, picks the engine.
         assertEquals(ModelKind.QWEN3, supported(parsed("qwen3", uints = mapOf(ModelKind.QWEN3_HIDDEN_SIZE_KEY to 1024L))).kind)
         assertEquals("Granite Speech", name("granite"))
@@ -153,19 +156,25 @@ class ModelKindTest {
             return out
         }
 
-        /** A tensorless GGUFv3 header with string [kvs], for fixtures that pad it to a model's size. */
-        fun gguf(vararg kvs: Pair<String, String>): ByteArray {
+        /** A tensorless GGUFv3 header with string [kvs] and optional unsigned size metadata. */
+        fun gguf(vararg kvs: Pair<String, String>, uints: Map<String, Long> = emptyMap()): ByteArray {
             val out = ByteArrayOutputStream()
             out.write("GGUF".toByteArray(Charsets.US_ASCII))
             out.write(u32(3))
             out.write(u64(0))
-            out.write(u64(kvs.size.toLong()))
+            out.write(u64(kvs.size.toLong() + uints.size))
             for ((key, value) in kvs) {
                 out.write(u64(key.length.toLong()))
                 out.write(key.toByteArray(Charsets.UTF_8))
                 out.write(u32(8))
                 out.write(u64(value.length.toLong()))
                 out.write(value.toByteArray(Charsets.UTF_8))
+            }
+            for ((key, value) in uints) {
+                out.write(u64(key.length.toLong()))
+                out.write(key.toByteArray(Charsets.UTF_8))
+                out.write(u32(4))
+                out.write(u32(value))
             }
             return out.toByteArray()
         }

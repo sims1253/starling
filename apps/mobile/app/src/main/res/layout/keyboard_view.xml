@@ -52,8 +52,7 @@
         android:textAppearance="@style/TextAppearance.Starling.Meta"
         android:visibility="gone" />
 
-    <!-- Where the on-device model stands (loading, failed); hidden when
-         it is ready. -->
+    <!-- Model load progress, failures, or the resident accelerator. -->
     <TextView
         android:id="@+id/keyboard_model_status"
         android:layout_width="match_parent"

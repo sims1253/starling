@@ -104,6 +104,7 @@ class ModelFilesTest {
             "ark" to ModelKind.ARK,
             "granite" to ModelKind.GRANITE,
             "qwen3" to ModelKind.QWEN3,
+            "cohere2" to ModelKind.COHERE2,
         )) {
             val staged = stagedOf(ModelKindTest.gguf("general.architecture" to architecture))
             assertNull(architecture, ModelFiles.validateStaged(staged))

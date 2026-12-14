@@ -6,6 +6,7 @@
 // transcribe path lands with the encoder (1b) and decode (1c).
 
 #include "loader.hpp"
+#include "lib/capi_helpers.hpp"
 #include "mel.hpp"
 #include "encoder.hpp"
 #include "prediction.hpp"
@@ -149,6 +150,10 @@ void * starling_ggml_parakeet_load(const char * gguf_path, const char ** err_out
         report_error(err_out, "unknown exception loading parakeet model");
         return nullptr;
     }
+}
+
+const char * starling_ggml_parakeet_describe(void * handle) noexcept {
+    return starling::ggml::lib::fast_accelerator<ParakeetCtx>(handle);
 }
 
 void starling_ggml_parakeet_free(void * handle) {

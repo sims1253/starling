@@ -404,6 +404,10 @@ void* starling_ggml_granite_load(const char* gguf_path, const char** err_out) {
     return starling::ggml::lib::load_engine<GraniteCtx>(gguf_path, "GRANITE", err_out);
 }
 
+const char * starling_ggml_granite_describe(void * handle) noexcept {
+    return starling::ggml::lib::fast_accelerator<GraniteCtx>(handle);
+}
+
 void starling_ggml_granite_free(void* handle) {
     try {
         delete static_cast<GraniteCtx*>(handle);

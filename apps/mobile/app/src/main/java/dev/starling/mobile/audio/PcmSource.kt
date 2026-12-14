@@ -1,7 +1,14 @@
 package dev.starling.mobile.audio
 
 import android.media.AudioRecord
+import android.os.ParcelFileDescriptor
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
+import android.system.StructPollfd
 import java.io.File
+import java.io.IOException
+import java.io.InputStream
 
 /**
  * Where a capture reads its 16 kHz mono PCM16 from: the microphone, or in
@@ -16,6 +23,9 @@ internal interface PcmSource {
     fun release()
 
     companion object {
+        /** Clean end-of-stream sentinel, distinct from AudioRecord negative error codes (-1..-6). */
+        const val EOF = Int.MIN_VALUE
+
         /**
          * Debug builds only (StarlingApplication sets it): a stand-in for the
          * microphone, consulted at every capture start; null opens the mic.
@@ -25,6 +35,104 @@ internal interface PcmSource {
          */
         @Volatile
         var debugSource: (() -> PcmSource?)? = null
+    }
+}
+
+/**
+ * Reads 16 kHz mono little-endian PCM16 from a pipe or stream (such as the
+ * read end of a keyboard's `ParcelFileDescriptor.createReliablePipe()`).
+ * Preserves 2-byte PCM16 sample alignment across arbitrary stream chunk
+ * boundaries and translates clean stream closure into [PcmSource.EOF].
+ *
+ * When [waitForReadable] is provided (always set for Android pipe FDs via
+ * `Os.poll`), reads wait in bounded slices and recheck [stopped], so [stop]
+ * unblocks promptly even if a stalled writer never closes the write end.
+ */
+internal class StreamPcmSource(
+    private val stream: InputStream,
+    private val closeHandle: () -> Unit = { runCatching { stream.close() } },
+    /**
+     * Polls briefly for readability or hangup: returns `> 0` when ready to
+     * read, `0` on poll timeout (recheck [stopped]), or `< 0` on error.
+     */
+    private val waitForReadable: (() -> Int)? = null,
+) : PcmSource {
+    @Volatile
+    private var stopped = false
+    private var hasCarry = false
+    private var carryByte: Byte = 0
+
+    override fun start() = Unit
+
+    override fun read(buffer: ByteArray, count: Int): Int {
+        if (stopped) return PcmSource.EOF
+        val limit = minOf(buffer.size, count)
+        if (limit < WavWriter.BYTES_PER_SAMPLE) return 0
+        if (waitForReadable != null) {
+            while (!stopped) {
+                val ready = waitForReadable.invoke()
+                if (ready > 0) break
+                if (ready < 0) return if (stopped) PcmSource.EOF else AudioRecord.ERROR_INVALID_OPERATION
+            }
+            if (stopped) return PcmSource.EOF
+        }
+        var offset = 0
+        if (hasCarry) {
+            buffer[0] = carryByte
+            hasCarry = false
+            offset = 1
+        }
+        val n = try {
+            stream.read(buffer, offset, limit - offset)
+        } catch (_: IOException) {
+            return if (stopped) PcmSource.EOF else AudioRecord.ERROR_INVALID_OPERATION
+        }
+        if (n < 0) {
+            return PcmSource.EOF
+        }
+        val total = offset + n
+        if (total == 0) return 0
+        if (total % WavWriter.BYTES_PER_SAMPLE != 0) {
+            carryByte = buffer[total - 1]
+            hasCarry = true
+            return total - 1
+        }
+        return total
+    }
+
+    override fun stop() {
+        stopped = true
+        closeHandle()
+    }
+
+    override fun release() {
+        stopped = true
+        closeHandle()
+    }
+
+    companion object {
+        private const val POLL_TIMEOUT_MS = 50
+
+        fun fromParcelFileDescriptor(pfd: ParcelFileDescriptor): StreamPcmSource {
+            val fd = pfd.fileDescriptor
+            val stream = ParcelFileDescriptor.AutoCloseInputStream(pfd)
+            val pollEvents = (OsConstants.POLLIN or OsConstants.POLLHUP or OsConstants.POLLERR).toShort()
+            return StreamPcmSource(
+                stream = stream,
+                closeHandle = { runCatching { stream.close() } },
+                waitForReadable = {
+                    val p = StructPollfd().apply {
+                        this.fd = fd
+                        events = pollEvents
+                    }
+                    try {
+                        Os.poll(arrayOf(p), POLL_TIMEOUT_MS)
+                    } catch (e: ErrnoException) {
+                        if (e.errno == OsConstants.EINTR) 0 else -1
+                    }
+                },
+            )
+        }
     }
 }
 

@@ -95,6 +95,10 @@ void* starling_ggml_ark_load(const char* gguf_path, const char** err_out) {
     return starling::ggml::lib::load_engine<ArkCtx>(gguf_path, "ARK", err_out);
 }
 
+const char * starling_ggml_ark_describe(void * handle) noexcept {
+    return starling::ggml::lib::fast_accelerator<ArkCtx>(handle);
+}
+
 void starling_ggml_ark_free(void* handle) {
     try {
         delete static_cast<ArkCtx*>(handle);

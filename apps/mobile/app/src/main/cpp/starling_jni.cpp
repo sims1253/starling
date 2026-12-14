@@ -22,6 +22,7 @@ bool isSpeechModel(jint kind) {
     case STARLING_GGML_ARK:
     case STARLING_GGML_GRANITE:
     case STARLING_GGML_QWEN3:
+    case STARLING_GGML_COHERE2:
       return true;
     default:
       return false;
@@ -135,6 +136,14 @@ Java_dev_starling_mobile_engine_StarlingNative_transcribeCancellable(
   JavaCancel state{env, cancel, requested};
   starling::ggml::CallAbortScope scope(javaCancelRequested, &state);
   return transcribe(env, handle, samples, sample_rate);
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_dev_starling_mobile_engine_StarlingNative_describe(JNIEnv* env, jclass,
+                                                        jlong handle) {
+  return toJString(env, starling_ggml_describe(
+                            reinterpret_cast<starling_ggml_ctx*>(handle)),
+                   /* owned = */ false);
 }
 
 extern "C" JNIEXPORT void JNICALL

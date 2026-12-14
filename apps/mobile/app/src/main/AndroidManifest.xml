@@ -1,6 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
+    <!-- Signature-protected permission for companion keyboards (e.g. Starling
+         Keyboard) binding to DictationService over dev.starling.dictation.v1. -->
+    <permission
+        android:name="${applicationId}.permission.DICTATE"
+        android:protectionLevel="signature" />
+
     <!-- Model downloads only; transcription never leaves the phone. -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
@@ -93,6 +99,14 @@
             android:name=".ModelDownloadService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+
+        <!-- Bound dictation IPC for same-signature companion keyboards
+             (dev.starling.dictation.v1). No implicit intent filter: clients
+             bind explicitly by ComponentName and verify the signing cert. -->
+        <service
+            android:name=".DictationService"
+            android:exported="true"
+            android:permission="${applicationId}.permission.DICTATE" />
 
         <service
             android:name=".StarlingRecognitionService"

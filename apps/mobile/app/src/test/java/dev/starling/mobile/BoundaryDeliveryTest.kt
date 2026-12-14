@@ -14,6 +14,7 @@ import android.view.inputmethod.InputContentInfo
 import dev.starling.mobile.processing.InsertionBoundary.Change
 import dev.starling.mobile.ui.BoundaryDelivery
 import dev.starling.mobile.ui.EditorField
+import java.util.Locale
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -159,6 +160,47 @@ class BoundaryDeliveryTest {
         assertEquals("Take Snake_case token", fieldAfter("Take", "Snake_case token"))
         assertEquals("See https://Example.com", fieldAfter("See", "https://Example.com"))
         assertEquals("and I said", fieldAfter("and", "I said"))
+    }
+
+    @Test
+    fun preserveCasePolicyKeepsGermanNounsMidSentenceWhileAddingSpace() {
+        val connection = FakeConnection("Ich kaufe")
+        val result = BoundaryDelivery.deliver(
+            connection = connection,
+            field = field(),
+            raw = "Milch",
+            verbatim = false,
+            policy = BoundaryDelivery.Policy.PRESERVE_CASE,
+        )
+        assertTrue(result.committed)
+        assertEquals("Ich kaufe Milch", connection.text)
+        assertEquals(" Milch", result.text)
+        assertEquals(listOf(Change.LEADING_SPACE), result.changes)
+        assertNull(result.skipped)
+
+        val spacedConnection = FakeConnection("Das ist ein ")
+        val spaced = BoundaryDelivery.deliver(
+            connection = spacedConnection,
+            field = field(),
+            raw = "Problem",
+            verbatim = false,
+            policy = BoundaryDelivery.Policy.PRESERVE_CASE,
+        )
+        assertEquals("Das ist ein Problem", spacedConnection.text)
+        assertEquals(emptyList<Change>(), spaced.changes)
+
+        val liveAdjusted = BoundaryDelivery.adjust(
+            raw = "Termin",
+            context = BoundaryDelivery.context(FakeConnection("Unser nächster"), field()),
+            verbatim = false,
+            policy = BoundaryDelivery.Policy.PRESERVE_CASE,
+        )
+        assertEquals(" Termin", liveAdjusted)
+
+        assertEquals(BoundaryDelivery.Policy.PRESERVE_CASE, BoundaryDelivery.policyForLocale(Locale.GERMAN, verbatim = false))
+        assertEquals(BoundaryDelivery.Policy.PRESERVE_CASE, BoundaryDelivery.policyForLocale(Locale.GERMANY, verbatim = false))
+        assertEquals(BoundaryDelivery.Policy.STANDARD, BoundaryDelivery.policyForLocale(Locale.ENGLISH, verbatim = false))
+        assertEquals(BoundaryDelivery.Policy.VERBATIM, BoundaryDelivery.policyForLocale(Locale.GERMAN, verbatim = true))
     }
 
     @Test

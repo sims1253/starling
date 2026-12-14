@@ -30,6 +30,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace starling::npu {
@@ -184,7 +185,7 @@ inline std::string qwen3_enc_artifact_name(uint64_t model_hash) {
 }
 
 // ---- Parakeet-TDT FastConformer encoder (scripts/npu/export_parakeet.py) ----
-// One encoder window of kParakeetTpuRows subsampled frames (~33 s) in five
+// One encoder window of 416 (~33 s) or 156 (12.48 s) subsampled frames in five
 // pieces, each its own artifact: "sub" (one subsampling chunk of
 // kParakeetTpuChunk frames from a (8 * chunk + 7)-row mel window; the engine
 // runs it per chunk) and "l0-6" .. "l18-24" (six conformer layers each over
@@ -202,13 +203,24 @@ inline bool is_parakeet_encoder_key(const std::string& key) {
 inline constexpr const char* kParakeetEncContract = "parakeet-enc/1";
 inline constexpr uint32_t kParakeetTpuChunk = 26;     // subsampled frames per "sub" call
 inline constexpr uint32_t kParakeetTpuRows = 416;     // frames per window (16 chunks)
+inline constexpr uint32_t kParakeetTpuLiveRows = 156; // live window (6 chunks)
 inline constexpr uint32_t kParakeetTpuRowBlocks = 4;  // segment batch layout [4, rows / 4, d]
 inline constexpr uint32_t kParakeetTpuSegLayers = 6;  // conformer layers per segment piece
 
-inline std::vector<std::string> parakeet_enc_pieces(uint32_t layers) {
+// The piece name determines both the artifact filename and the contract.
+// "sub" keeps its original rows=416 key even with the live segments.
+inline constexpr std::string_view kParakeetLiveSuffix = "-r156";
+inline uint32_t parakeet_piece_rows(std::string_view piece) {
+    const auto suffix = piece.find("-r");
+    return suffix != piece.npos && piece.substr(suffix) == kParakeetLiveSuffix ? kParakeetTpuLiveRows : kParakeetTpuRows;
+}
+
+inline std::vector<std::string> parakeet_enc_pieces(uint32_t layers, uint32_t rows = kParakeetTpuRows) {
+    if (rows != kParakeetTpuRows && rows != kParakeetTpuLiveRows) return {};
+    const std::string suffix(rows == kParakeetTpuLiveRows ? kParakeetLiveSuffix : "");
     std::vector<std::string> p{"sub"};
     for (uint32_t a = 0; a < layers; a += kParakeetTpuSegLayers)
-        p.push_back("l" + std::to_string(a) + "-" + std::to_string(a + kParakeetTpuSegLayers));
+        p.push_back("l" + std::to_string(a) + "-" + std::to_string(a + kParakeetTpuSegLayers) + suffix);
     return p;
 }
 
@@ -217,22 +229,22 @@ inline std::string parakeet_enc_key(const std::string& piece, uint32_t n_mels, u
                                     uint32_t joint_hidden) {
     char b[256];
     std::snprintf(b, sizeof b, "%s piece=%s mels=%u chunk=%u rows=%u d=%u L=%u H=%u ff=%u ck=%u sc=%u jh=%u",
-                  kParakeetEncContract, piece.c_str(), n_mels, kParakeetTpuChunk, kParakeetTpuRows, d, layers, heads,
-                  ff, conv_kernel, sub_channels, joint_hidden);
+                  kParakeetEncContract, piece.c_str(), n_mels, kParakeetTpuChunk, parakeet_piece_rows(piece), d, layers,
+                  heads, ff, conv_kernel, sub_channels, joint_hidden);
     return b;
 }
 
 // Byte sizes of a piece's f32 inputs and output (export_parakeet.py piece_io).
 inline void parakeet_enc_io(const std::string& piece, uint32_t n_mels, uint32_t d, uint32_t layers,
                             uint32_t joint_hidden, std::vector<uint64_t>& in, std::vector<uint64_t>& out) {
-    const uint64_t C = kParakeetTpuChunk, R = kParakeetTpuRows;
+    const uint64_t C = kParakeetTpuChunk, R = parakeet_piece_rows(piece);
     if (piece == "sub") {
         in = {(8 * C + 7) * n_mels * 4, (4 * C + 3) * 4, (2 * C + 1) * 4, C * 4};
         out = {C * d * 4};
         return;
     }
-    const bool last = piece.size() > 3 && piece.compare(piece.size() - std::to_string(layers).size() - 1,
-                                                        std::string::npos, "-" + std::to_string(layers)) == 0;
+    const std::string segment = piece.substr(0, piece.find("-r"));
+    const bool last = segment == "l" + std::to_string(layers - kParakeetTpuSegLayers) + "-" + std::to_string(layers);
     in = {R * d * 4, R * 4, R * 4};
     out = {R * (last ? joint_hidden : d) * 4};
 }

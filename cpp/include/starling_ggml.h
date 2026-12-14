@@ -93,6 +93,12 @@ typedef enum {
 starling_ggml_ctx * starling_ggml_load(starling_ggml_model model,
                                        const char * gguf_path);
 
+// Current accelerator for this model, including TPU setup or the last
+// encoder dispatch when applicable (e.g. "Vulkan GPU (TPU ready, 156f)",
+// "TPU (156f)", "CPU"). Non-blocking, even during inference. Keep ctx alive
+// through the call. Returns a borrowed static string, or NULL for a null ctx.
+const char * starling_ggml_describe(starling_ggml_ctx * ctx);
+
 // Free a context (safe on NULL; a non-NULL pointer must be freed once). Releases the model + its device
 // buffers. The global ggml backend itself is freed by starling_ggml_shutdown.
 void starling_ggml_free(starling_ggml_ctx * ctx);

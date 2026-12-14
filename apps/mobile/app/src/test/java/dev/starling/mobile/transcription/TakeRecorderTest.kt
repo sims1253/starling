@@ -3,6 +3,7 @@ package dev.starling.mobile.transcription
 import android.content.Context
 import dev.starling.mobile.audio.AudioChunkListener
 import dev.starling.mobile.audio.CaptureResult
+import dev.starling.mobile.audio.PcmSource
 import dev.starling.mobile.data.Recording
 import dev.starling.mobile.data.RecordingStatus
 import org.junit.Assert.*
@@ -82,7 +83,7 @@ class TakeRecorderTest {
         val stops = mutableListOf<(CaptureResult) -> Unit>()
         override fun start(
             attributionContext: Context?, output: File, chunks: AudioChunkListener?, ended: () -> Unit,
-            diskWarned: Boolean, diskLow: (Long) -> Unit,
+            diskWarned: Boolean, diskLow: (Long) -> Unit, source: PcmSource?,
         ): String? {
             this.chunks = chunks
             this.ended += ended

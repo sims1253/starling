@@ -101,26 +101,27 @@ class AudioCapture(
     fun isRecording(): Boolean = synchronized(lock) { state != State.IDLE }
 
     @SuppressLint("MissingPermission")
-    fun start(
+    internal fun start(
         context: Context,
         outputFile: File,
         onChunk: AudioChunkListener? = null,
         onEnded: (() -> Unit)? = null,
         diskWarned: Boolean = false,
         onDiskLow: ((minutesLeft: Long) -> Unit)? = null,
+        source: PcmSource? = null,
     ): String? = synchronized(lock) {
         if (state != State.IDLE || worker?.isAlive == true) {
             return@synchronized "A recording is already stopping"
         }
 
-        // Debug builds may stand a test WAV in for the microphone
-        // (PcmSource.debugSource); release builds always open the mic.
-        val testSource = PcmSource.debugSource?.invoke()
+        // Explicit source (e.g. a keyboard PCM pipe) takes precedence; debug
+        // builds may otherwise stand a test WAV in for the microphone.
+        val injectedSource = source ?: PcmSource.debugSource?.invoke()
         val bufferSize: Int
         val audioRecord: PcmSource
-        if (testSource != null) {
+        if (injectedSource != null) {
             bufferSize = WavWriter.SAMPLE_RATE / 2
-            audioRecord = testSource
+            audioRecord = injectedSource
         } else {
             val minBuffer = AudioRecord.getMinBufferSize(
                 WavWriter.SAMPLE_RATE,
@@ -465,6 +466,9 @@ class AudioCapture(
                         if (onChunk != null) {
                             runCatching { onChunk.onChunk(buffer, count) }
                         }
+                    }
+                    count == PcmSource.EOF -> {
+                        break
                     }
                     count == AudioRecord.ERROR_DEAD_OBJECT -> {
                         throw IllegalStateException("The microphone became unavailable")

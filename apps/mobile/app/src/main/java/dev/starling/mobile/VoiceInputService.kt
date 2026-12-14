@@ -47,6 +47,7 @@ import dev.starling.mobile.transcription.TakeRecorder
 import dev.starling.mobile.ui.BoundaryDelivery
 import dev.starling.mobile.ui.EditorField
 import dev.starling.mobile.ui.InputTargetGuard
+import java.util.Locale
 
 /**
  * Lightweight voice keyboard. Two text paths exist, both guarded by the
@@ -438,14 +439,15 @@ class VoiceInputService : InputMethodService() {
         current.target = null
     }
 
-    /** Shows where the on-device model stands; hidden when it is ready or unused. */
+    /** Shows where the on-device model stands; includes the resident encoder when ready. */
     private fun renderModelState(state: ModelLifetime.State) {
         val view = modelStatusView ?: return
         val text = when (state) {
             is ModelLifetime.State.Loading -> getString(R.string.model_status_loading)
             is ModelLifetime.State.Failed -> getString(R.string.model_status_failed, state.reason)
             is ModelLifetime.State.DriverFailed -> getString(R.string.model_status_driver_failed, state.reason)
-            is ModelLifetime.State.Ready, ModelLifetime.State.Unloaded -> null
+            is ModelLifetime.State.Ready -> state.accelerator
+            ModelLifetime.State.Unloaded -> null
         }
         view.text = text
         view.visibility = if (text == null) View.GONE else View.VISIBLE
@@ -516,7 +518,12 @@ class VoiceInputService : InputMethodService() {
                         if (!current.composing) {
                             current.liveBoundary = if (verbatim) null else BoundaryDelivery.context(connection, current.field)
                         }
-                        val composed = BoundaryDelivery.adjust(shown, current.liveBoundary, verbatim)
+                        val composed = BoundaryDelivery.adjust(
+                            shown,
+                            current.liveBoundary,
+                            verbatim,
+                            policy = BoundaryDelivery.policyForLocale(Locale.getDefault(), verbatim),
+                        )
                         connection.setComposingText(composed, 1)
                         current.composing = composed.isNotEmpty()
                         current.composedText = composed
@@ -721,6 +728,7 @@ class VoiceInputService : InputMethodService() {
             verbatim,
             composing = current.composedText.takeIf { current.composing },
             anchored = !current.composing || if (text.isEmpty()) emptyCommitSafe else cursorAtComposingEnd,
+            policy = BoundaryDelivery.policyForLocale(Locale.getDefault(), verbatim),
         )
         if (result.skipped == BoundaryDelivery.Skip.UNREADABLE || result.skipped == BoundaryDelivery.Skip.CURSOR_MOVED) {
             // The reason only; the field's text is never logged.

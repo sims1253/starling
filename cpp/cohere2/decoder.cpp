@@ -7,6 +7,7 @@
 
 #include "lib/graph_helpers.hpp"
 #include "runtime/backend.hpp"
+#include "runtime/call_abort.hpp"
 #include "runtime/graph.hpp"
 
 #include "ggml.h"
@@ -399,6 +400,11 @@ bool run_decoder(const Cohere2Model& model, const EncoderOutput& enc,
     const int32_t eos_id = (int32_t)tc.eos_id;
 
     for (int step = 0; step < max_new; ++step) {
+        if (call_abort_requested()) {
+            out_tokens.clear();
+            err = kCallAbortedError;
+            return false;
+        }
         int32_t nxt = (int32_t)std::llround(argmax_out[0]);
         if (nxt == eos_id) break;
         out_tokens.push_back(nxt);

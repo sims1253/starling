@@ -1,7 +1,7 @@
 """Export the Parakeet-TDT FastConformer encoder of a Starling GGUF as the
 TPU artifacts' source graphs (cpp/npu/encoder_contract.hpp, parakeet-enc):
-one encoder window of TPU_ROWS (416) subsampled frames, ~33 s of audio, in
-five graphs the Pixel's on-device compiler accepts:
+one encoder window of 416 subsampled frames (~33 s) or 156 (12.48 s)
+in five graphs for the Pixel's on-device compiler:
 
   sub      one subsampling chunk: 26 output frames from a 215-row mel window
            (8 * 26 + 7 rows, the 7-row halos included) with VALID convs in
@@ -10,17 +10,17 @@ five graphs the Pixel's on-device compiler accepts:
            lengths, 0 for the zero padding the GPU convs read), row mask
            rm [1, 26, 1]; output [1, 26, d]. The engine runs it per chunk.
   l0-6 .. l18-24
-           six conformer layers each over all 416 rows, the last one with
-           the joint encoder projection; inputs x [4, 104, d], row mask
-           rm [4, 104, 1] (1 for the valid frames) and additive key mask
-           km [1, 1, 1, 416] (0 / -1e4); output [4, 104, d] (last:
-           [4, 104, joint_hidden]).
+           six conformer layers each over all rows, the last one with
+           the joint encoder projection; inputs x [4, rows/4, d], row mask
+           rm [4, rows/4, 1] (1 for the valid frames) and additive key mask
+           km [1, 1, 1, rows] (0 / -1e4); output [4, rows/4, d] (last:
+           [4, rows/4, joint_hidden]). Live segments have suffix -r156.
 
 What the compiler needs, and why the graphs look like this (firmware 0.21,
 Pixel 10 Pro): row-wise work in batch layout [4, 104, d] (a LayerNorm or a
 linear over [1, 416, 1024] cannot be sharded); the feed-forward up/down
 projections split into four 1024-column pieces (a 1024 x 4096 linear does
-not fit); attention over all 416 keys in one batched matmul and softmax;
+not fit); attention over all keys in one batched matmul and softmax;
 the relative-position term without NeMo's rel_shift (an activation slice):
 bd[i, j] = u_i . pe(i - j) with pe(r) = (sin r w_k, cos r w_k) is
 sum_k cos(j w_k) (a_k sin i w_k + b_k cos i w_k) + sin(j w_k) (b_k sin i w_k -
@@ -37,7 +37,7 @@ as fp16), and the same masks reproduce the GPU engine's semantics exactly
 rows past the valid length bias-only, masked as keys, zero attention and
 GLU output), so in f32 the five graphs give the GPU path's encoder output.
 
-python -I export_parakeet.py MODEL.gguf OUTDIR [--expect-hash 0xHASH]
+python -I export_parakeet.py MODEL.gguf OUTDIR [--expect-hash 0xHASH] [--rows 156|416]
     Writes OUTDIR/<piece>.tflite and prints one JSON line per piece:
     {"piece", "key", "in", "out", "model_hash", "gguf", "tflite", "bytes"}.
 python -I export_parakeet.py --model-hash MODEL.gguf ...
@@ -45,10 +45,11 @@ python -I export_parakeet.py --model-hash MODEL.gguf ...
 python -I export_parakeet.py --find 0xHASH DIR_OR_FILE ...
     Prints the first Parakeet-TDT GGUF (searched recursively) with that
     model hash, or exits 1 (hashes cached in ~/.cache/starling-npu).
-python -I export_parakeet.py --check MODEL.gguf MEL.f32
+python -I export_parakeet.py --check MODEL.gguf MEL.f32 [--rows 156|416]
     Host check: the five graphs in torch (f32) against a direct port of
     the GPU engine's encoder, on a mel dump ([n_mels, T] f32, mel_dump).
 """
+import argparse
 import importlib.util
 import json
 import math
@@ -63,8 +64,9 @@ _spec.loader.exec_module(ee)
 
 CONTRACT = "parakeet-enc/1"      # cpp/npu/encoder_contract.hpp kParakeetEncContract
 CHUNK = 26                       # subsampled frames per sub call
-ROWS = 416                       # frames per encoder window (16 chunks)
-ROW_BLOCKS = 4                   # batch layout [4, 104, d]
+ROWS = 416                       # default batch window (16 chunks)
+LIVE_ROWS = 156                  # live window (6 chunks)
+ROW_BLOCKS = 4                   # batch layout [4, rows / 4, d]
 SEG_LAYERS = 6                   # conformer layers per segment graph
 X_SCALE = 1.0 / 256              # subsampling output / layer-0 residual scale
 R_SCALE = 1.0 / 16               # residual scale of layers 1..L-1
@@ -193,12 +195,20 @@ def load_gguf(path, expect=None):
     return cfg, w, mh
 
 
-def piece_names(cfg):
-    return ["sub"] + [f"l{a}-{a + SEG_LAYERS}" for a in range(0, cfg["L"], SEG_LAYERS)]
+def piece_names(cfg, rows=ROWS):
+    if rows not in (ROWS, LIVE_ROWS):
+        raise ValueError(f"unsupported Parakeet window: {rows}")
+    suffix = "" if rows == ROWS else f"-r{rows}"
+    return ["sub"] + [f"l{a}-{a + SEG_LAYERS}{suffix}" for a in range(0, cfg["L"], SEG_LAYERS)]
+
+
+def piece_rows(piece):
+    # The shared subsampler retains its original key (including rows=416).
+    return LIVE_ROWS if piece.endswith(f"-r{LIVE_ROWS}") else ROWS
 
 
 def piece_key(cfg, piece):
-    return (f"{CONTRACT} piece={piece} mels={cfg['NM']} chunk={CHUNK} rows={ROWS} d={cfg['D']} L={cfg['L']} "
+    return (f"{CONTRACT} piece={piece} mels={cfg['NM']} chunk={CHUNK} rows={piece_rows(piece)} d={cfg['D']} L={cfg['L']} "
             f"H={cfg['H']} ff={cfg['FF']} ck={cfg['CK']} sc={cfg['SC']} jh={cfg['JH']}")
 
 
@@ -207,8 +217,9 @@ def piece_io(cfg, piece):
     D, NM = cfg["D"], cfg["NM"]
     if piece == "sub":
         return [(8 * CHUNK + 7) * NM * 4, (4 * CHUNK + 3) * 4, (2 * CHUNK + 1) * 4, CHUNK * 4], [CHUNK * D * 4]
-    last = piece.endswith(f"-{cfg['L']}")
-    return [ROWS * D * 4, ROWS * 4, ROWS * 4], [ROWS * (cfg["JH"] if last else D) * 4]
+    rows = piece_rows(piece)
+    last = piece.partition("-r")[0].endswith(f"-{cfg['L']}")
+    return [rows * D * 4, rows * 4, rows * 4], [rows * (cfg["JH"] if last else D) * 4]
 
 
 def build(cfg, w, piece):
@@ -256,19 +267,20 @@ def build(cfg, w, piece):
 
         return Sub().eval()
 
-    l0, l1 = (int(v) for v in piece[1:].split("-"))
+    rows = piece_rows(piece)
+    l0, l1 = (int(v) for v in piece[1:].partition("-r")[0].split("-"))
     L = cfg["L"]
     half = D // 2
     div = np.exp(np.arange(half, dtype=np.float64) * 2 * -(math.log(10000.0) / D))
-    ang = np.arange(ROWS, dtype=np.float64)[:, None] * div[None]
+    ang = np.arange(rows, dtype=np.float64)[:, None] * div[None]
 
     class Seg(nn.Module):
         def __init__(self):
             super().__init__()
-            self.register_buffer("Sq", T(np.sin(ang).astype(np.float32)))                 # [ROWS, half]
+            self.register_buffer("Sq", T(np.sin(ang).astype(np.float32)))                 # [rows, half]
             self.register_buffer("Cq", T(np.cos(ang).astype(np.float32)))
-            self.register_buffer("kc", T(np.cos(ang).T.astype(np.float32)).reshape(1, 1, half, ROWS).contiguous())
-            self.register_buffer("ks", T(np.sin(ang).T.astype(np.float32)).reshape(1, 1, half, ROWS).contiguous())
+            self.register_buffer("kc", T(np.cos(ang).T.astype(np.float32)).reshape(1, 1, half, rows).contiguous())
+            self.register_buffer("ks", T(np.sin(ang).T.astype(np.float32)).reshape(1, 1, half, rows).contiguous())
             self.layers = nn.ModuleList()
             s = 1.0 / math.sqrt(dk)
             n4 = FF // 4
@@ -319,11 +331,11 @@ def build(cfg, w, piece):
                 self.layers.append(Y)
             self.jenc = mk(T(w["joint.enc.weight"]), T(w["joint.enc.bias"])) if l1 == L else None
 
-        def heads(self, t):   # [4, 104, D] -> [1, H, ROWS, dk]
-            return t.reshape(1, ROWS, H, dk).transpose(1, 2)
+        def heads(self, t):   # [4, rows/4, D] -> [1, H, rows, dk]
+            return t.reshape(1, rows, H, dk).transpose(1, 2)
 
         def forward(self, x, rm, km):
-            RB = ROWS // ROW_BLOCKS
+            RB = rows // ROW_BLOCKS
             for Y in self.layers:
                 h = Y.lns[0](x)
                 for u, d in zip(Y.ff1u, Y.ff1d):
@@ -342,7 +354,7 @@ def build(cfg, w, piece):
                 x = x + Y.o(att * rm)
                 h = Y.lns[2](x)
                 gl = Y.pw1a(h) * torch.sigmoid(Y.pw1g(h)) * rm
-                c = Y.dw(gl.reshape(1, ROWS, D).permute(0, 2, 1)[..., None])
+                c = Y.dw(gl.reshape(1, rows, D).permute(0, 2, 1)[..., None])
                 c = c[..., 0].permute(0, 2, 1).reshape(ROW_BLOCKS, RB, D)
                 x = x + Y.pw2(F.silu(c))
                 h = Y.lns[3](x)
@@ -383,27 +395,27 @@ def sub_inputs(mel_tm, k):
     return mel, m1, m2, rm
 
 
-def run_torch(cfg, w, mel_tm):
+def run_torch(cfg, w, mel_tm, rows=ROWS):
     """The five graphs in torch (f32) as the engine chains them: [T3, JH]."""
     import numpy as np
     import torch
     T = mel_tm.shape[0]
     _, _, T3, valid = lengths(T)
-    if T3 > ROWS:
-        raise SystemExit(f"{T} mel frames: more than one TPU window ({ROWS} frames)")
+    if T3 > rows:
+        raise SystemExit(f"{T} mel frames: more than one TPU window ({rows} frames)")
     D = cfg["D"]
-    x = np.zeros((ROWS, D), np.float32)
+    x = np.zeros((rows, D), np.float32)
     sub = build(cfg, w, "sub")
-    for k in range(ROWS // CHUNK):
+    for k in range(rows // CHUNK):
         if CHUNK * k >= T3:
             break
         x[CHUNK * k:CHUNK * (k + 1)] = sub(*(torch.from_numpy(a) for a in sub_inputs(mel_tm, k)))[0].numpy()
-    rm = torch.from_numpy((np.arange(ROWS) < valid).astype(np.float32).reshape(ROW_BLOCKS, -1, 1))
-    km = torch.from_numpy(np.where(np.arange(ROWS) < valid, 0.0, NEG).astype(np.float32).reshape(1, 1, 1, ROWS))
+    rm = torch.from_numpy((np.arange(rows) < valid).astype(np.float32).reshape(ROW_BLOCKS, -1, 1))
+    km = torch.from_numpy(np.where(np.arange(rows) < valid, 0.0, NEG).astype(np.float32).reshape(1, 1, 1, rows))
     x = torch.from_numpy(x.reshape(ROW_BLOCKS, -1, D))
-    for piece in piece_names(cfg)[1:]:
+    for piece in piece_names(cfg, rows)[1:]:
         x = build(cfg, w, piece)(x, rm, km)
-    return x.reshape(ROWS, -1)[:T3].numpy()
+    return x.reshape(rows, -1)[:T3].numpy()
 
 
 def reference(cfg, w, mel_tm):
@@ -474,7 +486,7 @@ def reference(cfg, w, mel_tm):
     return F.linear(x, g("joint.enc.weight"), g("joint.enc.bias")).float().numpy()
 
 
-def export(path, outdir, expect=None):
+def export(path, outdir, expect=None, rows=ROWS):
     import numpy as np
     import torch
     import litert_torch
@@ -483,15 +495,15 @@ def export(path, outdir, expect=None):
 
     cfg, w, mh = load_gguf(path, expect)
     os.makedirs(outdir, exist_ok=True)
-    for piece in piece_names(cfg):
+    for piece in piece_names(cfg, rows):
         mod = build(cfg, w, piece)
         ins, outs = piece_io(cfg, piece)
         if piece == "sub":
             args = (torch.randn(1, 1, 8 * CHUNK + 7, cfg["NM"]) * 0.5, torch.ones(1, 1, 4 * CHUNK + 3, 1),
                     torch.ones(1, 1, 2 * CHUNK + 1, 1), torch.ones(1, CHUNK, 1))
         else:
-            args = (torch.randn(ROW_BLOCKS, ROWS // ROW_BLOCKS, cfg["D"]) * 0.1,
-                    torch.ones(ROW_BLOCKS, ROWS // ROW_BLOCKS, 1), torch.zeros(1, 1, 1, ROWS))
+            args = (torch.randn(ROW_BLOCKS, rows // ROW_BLOCKS, cfg["D"]) * 0.1,
+                    torch.ones(ROW_BLOCKS, rows // ROW_BLOCKS, 1), torch.zeros(1, 1, 1, rows))
         assert [int(np.prod(a.shape)) * 4 for a in args] == ins
         key = piece_key(cfg, piece)
         out_path = os.path.join(outdir, f"{piece}.tflite")
@@ -516,12 +528,12 @@ def export(path, outdir, expect=None):
               flush=True)
 
 
-def check(path, mel_path):
+def check(path, mel_path, rows=ROWS):
     import numpy as np
     cfg, w, _ = load_gguf(path)
     mel = np.fromfile(mel_path, np.float32).reshape(cfg["NM"], -1).T.copy()
     ref = reference(cfg, w, mel)
-    got = run_torch(cfg, w, mel)
+    got = run_torch(cfg, w, mel, rows)
     rel = float(np.linalg.norm(got - ref) / np.linalg.norm(ref))
     print(json.dumps({"frames": int(ref.shape[0]), "rel_l2": rel, "max_abs": float(np.abs(got - ref).max())}))
     return 0 if rel < 1e-3 else 1
@@ -534,20 +546,26 @@ def main(argv):
             for p in a[1:]:
                 print(model_hash(p), p)
             return 0
-        if a[:1] == ["--check"] and len(a) == 3:
-            return check(a[1], a[2])
         if a[:1] == ["--find"] and len(a) >= 3:
             hit = find(a[1], a[2:])
             if hit is None:
                 return 1
             print(hit)
             return 0
-        if len(a) in (2, 4) and not a[0].startswith("--") and (len(a) == 2 or a[2] == "--expect-hash"):
-            export(a[0], a[1], a[3] if len(a) == 4 else None)
-            return 0
+        parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+        parser.add_argument("--rows", type=int, choices=(LIVE_ROWS, ROWS), default=ROWS)
+        mode = parser.add_mutually_exclusive_group()
+        mode.add_argument("--check", action="store_true")
+        mode.add_argument("--expect-hash")
+        parser.add_argument("model")
+        parser.add_argument("output", help="output directory or, for --check, input MEL.f32")
+        args = parser.parse_args(a)
+        if args.check:
+            return check(args.model, args.output, args.rows)
+        export(args.model, args.output, args.expect_hash, args.rows)
+        return 0
     except ValueError as e:
         raise SystemExit(str(e)) from None
-    raise SystemExit(__doc__)
 
 
 if __name__ == "__main__":

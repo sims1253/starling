@@ -25,6 +25,9 @@ class ModelLifetimeTest {
             prepares++
             return onPrepare()
         }
+        var refresh: () -> Unit = {}
+        override fun refreshAccelerator() = refresh()
+
         override fun releaseIfIdle(generation: Long): Boolean {
             releases += generation
             return true
@@ -60,6 +63,52 @@ class ModelLifetimeTest {
     }
 
     private fun liveTimers() = timers.filterNot { it.cancelled }
+
+    @Test
+    fun acceleratorChangesReachListenersOnlyForTheResidentModel() {
+        lifetime.addListener { states += it }
+        lifetime.loaded("a.gguf", "Vulkan GPU (TPU ready, 156f)")
+        lifetime.acceleratorChanged("TPU (156f)")
+        lifetime.acceleratorChanged("TPU (156f)")
+        lifetime.acceleratorChanged("Vulkan GPU (TPU error)")
+        lifetime.unloaded()
+        lifetime.acceleratorChanged("TPU (156f)")
+        lifetime.loaded("b.gguf", "CPU")
+        assertEquals(
+            listOf(
+                ModelLifetime.State.Unloaded,
+                ModelLifetime.State.Ready("a.gguf", "Vulkan GPU (TPU ready, 156f)"),
+                ModelLifetime.State.Ready("a.gguf", "TPU (156f)"),
+                ModelLifetime.State.Ready("a.gguf", "Vulkan GPU (TPU error)"),
+                ModelLifetime.State.Unloaded,
+                ModelLifetime.State.Ready("b.gguf", "CPU"),
+            ),
+            states,
+        )
+    }
+
+    @Test
+    fun asynchronousStatusSettlesWithoutAnotherUseAndStaleChecksStopOnReload() {
+        val checking = "Vulkan GPU (TPU checking)"
+        lifetime.loaded("a.gguf", checking)
+        val old = timers.single()
+        lifetime.unloaded()
+        lifetime.loaded("a.gguf", checking)
+        var calls = 0
+        engine.refresh = {
+            if (++calls == 2) lifetime.acceleratorChanged("Vulkan GPU (TPU stale)")
+        }
+        old.task.run()
+        assertEquals(0, calls)
+        timers.last().task.run()
+        assertEquals(3, timers.size)
+        timers.last().task.run()
+        assertEquals(3, timers.size)
+        assertEquals(ModelLifetime.State.Ready("a.gguf", "Vulkan GPU (TPU stale)"), lifetime.state())
+        lifetime.engineFailed("device lost: the GPU driver has failed")
+        lifetime.acceleratorChanged("TPU (416f)")
+        assertTrue(lifetime.state() is ModelLifetime.State.DriverFailed)
+    }
 
     @Test
     fun concurrentPreloadsCollapseIntoOneLoad() {

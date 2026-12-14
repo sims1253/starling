@@ -62,6 +62,17 @@ class GgufMetadataTest {
     }
 
     @Test
+    fun cohereEncoderSizeDistinguishesNanoFromTheFullModel() {
+        for ((size, label) in listOf(768L to "Cohere Transcribe 2 Nano", 1280L to "Cohere Transcribe 2")) {
+            val uints = mapOf("cohere2.enc.hidden_size" to size)
+            val bytes = ModelKindTest.gguf("general.architecture" to "cohere2", uints = uints)
+            val parsed = requireNotNull(GgufMetadata.parse(fileOf(bytes)))
+            assertEquals(uints, parsed.uints)
+            assertEquals(ModelKind.Detection.Supported(ModelKind.COHERE2, label), ModelKind.detect(parsed))
+        }
+    }
+
+    @Test
     fun skipsScalarAndArrayValuesOfEveryType() {
         val out = header(kvs = 6)
         // u32 scalar (parakeet.vocab_size)

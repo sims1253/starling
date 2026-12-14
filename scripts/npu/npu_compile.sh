@@ -3,11 +3,11 @@
 # where starling-bench and the app look for it. To do this for every model
 # the installed app has loaded, run npu_compile_all.sh instead.
 #
-#   scripts/npu/npu_compile.sh MODEL.gguf [--hash 0xHASH] [--app PKG[,PKG...]] [--dir DIR]
+#   scripts/npu/npu_compile.sh MODEL.gguf [--rows 156|416] [--hash 0xHASH] [--app PKG[,PKG...]] [--dir DIR]
 # MODEL.gguf: a Qwen3-ASR or Parakeet-TDT GGUF on this host, the very file the
 # phone loads. Only the encoder is built (Qwen3-ASR's audio encoder window,
 # Parakeet's FastConformer encoder in five pieces, export_parakeet.py): the
-# graphs known to compile safely.
+# --rows selects the Parakeet live (156) or batch (416, default) segments.
 #
 # WARNING: the phone's compiler can exhaust the phone's memory and panic its
 # kernel (it rebooted twice on other graphs, see docs/fast-engine.md, Pixel
@@ -46,9 +46,12 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 [ $# -ge 1 ] && [ "${1#-}" = "$1" ] || { sed -n 2,44p "$0"; exit 2; }
 GGUF=$1; shift
-HASH=""; APP=""; DIR=/data/local/tmp/starling-npu
+ROWS=416; HASH=""; APP=""; DIR=/data/local/tmp/starling-npu
 while [ $# -gt 0 ]; do
   case $1 in
+    --rows)
+      case ${2:-} in 156|416) ROWS=$2 ;; *) echo "--rows must be 156 or 416" >&2; exit 2 ;; esac
+      shift ;;
     --hash) HASH=$2; shift ;;
     --app) APP=$2; shift ;;
     --dir) DIR=$2; shift ;;
@@ -80,8 +83,8 @@ heavy() {   # the export, capped at 8 GB where systemd can
 if "$PY" -I "$ROOT/scripts/npu/export_parakeet.py" --model-hash "$GGUF" >/dev/null 2>&1; then
   # Parakeet-TDT: five pieces (the subsampling chunk, four 6-layer segments),
   # each its own artifact parakeet-enc-<model hash>-<piece>.stnpu.
-  echo "== export $GGUF (Parakeet encoder, 5 pieces${HASH:+, expecting model hash $HASH})"
-  CMD=("$PY" -I "$ROOT/scripts/npu/export_parakeet.py" "$GGUF" "$WORK/pk")
+  echo "== export $GGUF (Parakeet encoder, $ROWS rows, 5 pieces${HASH:+, expecting model hash $HASH})"
+  CMD=("$PY" -I "$ROOT/scripts/npu/export_parakeet.py" "$GGUF" "$WORK/pk" --rows "$ROWS")
   [ -n "$HASH" ] && CMD+=(--expect-hash "$HASH")
   heavy "${CMD[@]}" 2>"$WORK/export.log" | grep '^{' >"$WORK/pieces.json" || { tail -20 "$WORK/export.log" >&2; exit 1; }
   [ "$(wc -l <"$WORK/pieces.json")" -ge 2 ] || { tail -20 "$WORK/export.log" >&2; exit 1; }
@@ -94,7 +97,7 @@ if "$PY" -I "$ROOT/scripts/npu/export_parakeet.py" --model-hash "$GGUF" >/dev/nu
     fi
     echo "== compile $(field piece) on the phone"
     PY=$PY "${PHONE_LOCK[@]}" "$ROOT/scripts/npu/npu_compile_phone.sh" "$NPU_TOOL" "$(field tflite)" "$MH" "$KEY" \
-      "$DIR" "$APP" "$T" </dev/null
+      "$DIR" "$APP" "$T" --rows "$ROWS" </dev/null
     rm -f "$(field tflite)"
   done <"$WORK/pieces.json"
   exit 0

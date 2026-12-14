@@ -283,6 +283,10 @@ void* starling_ggml_qwen3_load(const char* gguf_path, const char** err_out) {
     return ctx;
 }
 
+const char * starling_ggml_qwen3_describe(void * handle) noexcept {
+    return starling::ggml::lib::fast_accelerator<Qwen3Ctx>(handle);
+}
+
 void starling_ggml_qwen3_free(void* handle) {
     try {
         delete static_cast<Qwen3Ctx*>(handle);

@@ -9,7 +9,7 @@ package dev.starling.mobile.engine
  * - every full [chunkSeconds] window past the finalized boundary is
  *   transcribed once and stitched into the committed words, and the
  *   boundary advances by the window minus [overlapSeconds];
- * - between windows, the live tail (at least [minSeconds] long, at most one
+ * - between windows, the live tail (at least [minSeconds] of new audio, at most one
  *   window) is transcribed at most every [partialIntervalSeconds] for a
  *   responsive partial that is never committed, and never more than
  *   [PREVIEW_DUTY] of the time: a model whose previews take longer than the
@@ -66,6 +66,9 @@ class ChunkStreamer(
     private val min: Int
     private val maxOverlapWords: Int
     private var committed: List<String> = emptyList()
+    // Exclusive end of the last successful commit. The next window starts
+    // earlier (boundary) so it can use the overlap as context.
+    private var coveredEnd = 0
     private var lastEmit = Double.NEGATIVE_INFINITY
 
     // How long the last preview took: the next one waits at least
@@ -117,20 +120,16 @@ class ChunkStreamer(
         // A full window is still waiting: it failed, and the session stops.
         if (tailLength >= chunk) return committedText
         val throttled = (now - lastEmit) < maxOf(partialIntervalSeconds, lastPreviewCost / PREVIEW_DUTY)
-        if (!finalized && (throttled || tailLength < min)) return null
+        val fresh = size - coveredEnd
+        if (throttled || fresh <= 0 || fresh < min) return committedText
 
-        if (tailLength > 0 && tailLength >= min) {
-            val started = clock()
-            val text = tx.transcribe(samples, boundary, tailLength, CallKind.PREVIEW) ?: return committedText
-            lastPreviewCost = maxOf(0.0, clock() - started)
-            // Only a successful tail transcription starts the throttle
-            // interval; a step that merely finalized a window must not delay
-            // the next partial.
-            lastEmit = now
-            lastTail = Tail(boundary, tailLength, text)
-            return join(ChunkedTranscription.stitchWords(committed, split(text), maxOverlapWords))
-        }
-        return committedText
+        val started = clock()
+        val text = tx.transcribe(samples, boundary, tailLength, CallKind.PREVIEW) ?: return committedText
+        lastPreviewCost = maxOf(0.0, clock() - started)
+        // Only a successful preview starts the throttle interval.
+        lastEmit = now
+        lastTail = Tail(boundary, tailLength, text)
+        return join(ChunkedTranscription.stitchWords(committed, split(text), maxOverlapWords))
     }
 
     /**
@@ -150,7 +149,10 @@ class ChunkStreamer(
         flushReusedTail = false
         finalizeFullWindows(samples, size, tx, CallKind.FLUSH_WINDOW)
         val tailLength = size - boundary
-        if (tailLength == 0) return join(committed)
+        if (size == coveredEnd) {
+            boundary = size
+            return join(committed)
+        }
         // A full window still in the tail means finalizeFullWindows stopped on
         // an engine failure (it never advances past a failed window).
         if (tailLength >= chunk) return null
@@ -161,12 +163,14 @@ class ChunkStreamer(
         val text = reuse?.text ?: tx.transcribe(samples, boundary, tailLength, CallKind.FLUSH_TAIL) ?: return null
         committed = ChunkedTranscription.stitchWords(committed, split(text), maxOverlapWords)
         boundary = size
+        coveredEnd = size
         return join(committed)
     }
 
     /** Shifts the boundary after [dropped] finalized samples left the front of the buffer. */
     fun rebase(dropped: Int) {
         boundary = maxOf(0, boundary - dropped)
+        coveredEnd = maxOf(0, coveredEnd - dropped)
         lastTail?.let { tail ->
             tail.start -= dropped
             if (tail.start < 0) lastTail = null
@@ -178,6 +182,7 @@ class ChunkStreamer(
         while (size - boundary >= chunk) {
             val text = tx.transcribe(samples, boundary, chunk, kind) ?: break
             committed = ChunkedTranscription.stitchWords(committed, split(text), maxOverlapWords)
+            coveredEnd = boundary + chunk
             boundary += advance
             lastTail = null
             did = true

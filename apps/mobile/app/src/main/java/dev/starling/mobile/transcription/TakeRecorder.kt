@@ -4,6 +4,7 @@ import android.content.Context
 import dev.starling.mobile.audio.AudioCapture
 import dev.starling.mobile.audio.AudioChunkListener
 import dev.starling.mobile.audio.CaptureResult
+import dev.starling.mobile.audio.PcmSource
 import dev.starling.mobile.data.Recording
 import dev.starling.mobile.storage.RecordingStore
 import java.io.File
@@ -38,8 +39,8 @@ class TakeRecorder internal constructor(
             private val audio = AudioCapture()
             override fun start(
                 attributionContext: Context?, output: File, chunks: AudioChunkListener?, ended: () -> Unit,
-                diskWarned: Boolean, diskLow: (Long) -> Unit,
-            ) = audio.start(attributionContext ?: context, output, chunks, ended, diskWarned, diskLow)
+                diskWarned: Boolean, diskLow: (Long) -> Unit, source: PcmSource?,
+            ) = audio.start(attributionContext ?: context, output, chunks, ended, diskWarned, diskLow, source)
             override fun stop(done: (CaptureResult) -> Unit) = audio.stop(done)
         },
     )
@@ -60,13 +61,14 @@ class TakeRecorder internal constructor(
 
     private var active: Take? = null
 
-    fun start(
+    internal fun start(
         ephemeral: Boolean = false,
         attributionContext: Context? = null,
         diskWarned: Boolean = false,
         onEvent: (StreamEvent) -> Unit = {},
         onEnded: () -> Unit = {},
         onDiskLow: (Long) -> Unit = {},
+        source: PcmSource? = null,
     ): Start {
         val recording = runCatching { store.create(ephemeral) }.getOrElse {
             return Start.Failed(it.message ?: "Unable to create the recording", storage = true)
@@ -82,6 +84,7 @@ class TakeRecorder internal constructor(
             { if (active === take && take.capturing) onEnded() },
             diskWarned,
             { minutes -> if (active === take && take.capturing) onDiskLow(minutes) },
+            source,
         )
         if (error != null) {
             session?.close()
@@ -195,7 +198,7 @@ class TakeRecorder internal constructor(
     internal interface Capture {
         fun start(
             attributionContext: Context?, output: File, chunks: AudioChunkListener?, ended: () -> Unit,
-            diskWarned: Boolean, diskLow: (Long) -> Unit,
+            diskWarned: Boolean, diskLow: (Long) -> Unit, source: PcmSource? = null,
         ): String?
         fun stop(done: (CaptureResult) -> Unit)
     }

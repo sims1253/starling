@@ -4,14 +4,14 @@
 # Pixel (Tensor G5), and install it into the app.
 #
 #   scripts/npu/npu_compile_all.sh [--gguf HOST_GGUF ...] [--models DIR ...]
-#                                  [--all] [--app PKG] [--wait SECONDS] [--dry-run]
+#                                  [--rows 156|416] [--all] [--app PKG] [--wait SECONDS] [--dry-run]
 #
 # WARNING: the phone's on-device compiler can exhaust the phone's memory and
 # panic its kernel (the phone reboots). Only the Qwen3-ASR encoder and
-# Parakeet's encoder pieces, graphs with a clean record, are built here, and
-# npu_compile_phone.sh refuses to
-# compile with less than 4 GB available; still, save your work on the phone
-# first. See docs/fast-engine.md, "Pixel TPU encoder".
+# Parakeet's encoder pieces are built here. --rows selects Parakeet live
+# (156) or batch (416, default), including models using the other bucket.
+# npu_compile_phone.sh refuses to compile with less than 4 GB available.
+# Save your work on the phone first. See docs/fast-engine.md, "Pixel TPU encoder".
 #
 # How it knows what to build: when the app loads a model, the engine writes
 # status-<piece>-<model hash>.txt next to the artifacts it looks for (files/npu
@@ -51,9 +51,12 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 PY=${PY:-python3}
-ALL=0; ONLY=""; WAIT=0; DRY=0; GGUFS=(); MODELS=()
+ROWS=""; ALL=0; ONLY=""; WAIT=0; DRY=0; GGUFS=(); MODELS=()
 while [ $# -gt 0 ]; do
   case $1 in
+    --rows)
+      case ${2:-} in 156|416) ROWS=$2 ;; *) echo "--rows must be 156 or 416" >&2; exit 2 ;; esac
+      shift ;;
     --gguf) GGUFS+=("$2"); shift ;;
     --models) MODELS+=("$2"); shift ;;
     --all) ALL=1 ;;
@@ -137,7 +140,7 @@ done
 touch "$STATUS"
 # One tab-separated line per encoder model hash:
 #   piece hash hd states packages [package gguf-on-the-phone]...
-PLAN=$("$PY" -I - "$STATUS" "$ALL" <<'EOF'
+PLAN=$("$PY" -I - "$STATUS" "$ALL" "$ROWS" <<'EOF'
 import sys
 recs, cur = [], None
 for line in open(sys.argv[1]):
@@ -153,7 +156,9 @@ for r in recs:
         continue                                  # the pieces built here
     m = dict(kv.split("=", 1) for kv in r.get("model", "").split() if "=" in kv)
     state = r.get("state", "")
-    if state not in ("missing", "stale", "error") and not (sys.argv[2] == "1" and state == "ok"):
+    # Older app reports with no rows field used only the batch bucket.
+    switch = r["piece"] == "parakeet-enc" and sys.argv[3] and m.get("rows", "416") != sys.argv[3]
+    if state not in ("missing", "stale", "error") and not (state == "ok" and (sys.argv[2] == "1" or switch)):
         continue
     w = want.setdefault((r["piece"], r["hash"].lower()), {"hd": m.get("hd", ""), "pkgs": set(), "states": set(),
                                                           "src": {}})
@@ -171,7 +176,7 @@ if [ -z "$PLAN" ]; then
   echo "(Load a Qwen3-ASR or Parakeet model in the app once so it reports what it needs, then rerun.)"
   exit 0
 fi
-echo "to compile:"; echo "$PLAN" | cut -f1-5 | tr '\t' ' ' | sed 's/^/  /'
+echo "to compile (Parakeet rows ${ROWS:-416}):"; echo "$PLAN" | cut -f1-5 | tr '\t' ' ' | sed 's/^/  /'
 [ $DRY = 1 ] && exit 0
 
 # ---- 4. the GGUF of each, on this host ----
@@ -236,7 +241,7 @@ while IFS=$'\t' read -r -a F; do
   fi
   echo "   GGUF: $gguf"
   USED+=("$gguf")
-  PY=$PY "$ROOT/scripts/npu/npu_compile.sh" "$gguf" --hash "$hash" --app "$pkgs" </dev/null ||
+  PY=$PY "$ROOT/scripts/npu/npu_compile.sh" "$gguf" --hash "$hash" --app "$pkgs" --rows "${ROWS:-416}" </dev/null ||
     { echo "!! $piece $hash failed" >&2; fail=1; }
 done <<<"$PLAN"
 for e in "${GIVEN[@]}"; do

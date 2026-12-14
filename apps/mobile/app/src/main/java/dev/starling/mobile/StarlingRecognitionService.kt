@@ -118,14 +118,7 @@ class StarlingRecognitionService : RecognitionService() {
         if (event !is StreamEvent.Partial) return
         if (!sessions.isLive(owner)) return
         sessions.deliver(owner) {
-            it.partialResults(
-                Bundle().apply {
-                    putStringArrayList(
-                        RecognizerIntent.EXTRA_RESULTS,
-                        arrayListOf(event.text),
-                    )
-                },
-            )
+            it.partialResults(resultBundle(event.text))
         }
     }
 
@@ -174,14 +167,7 @@ class StarlingRecognitionService : RecognitionService() {
             completed.rawTranscript != null
         ) {
             sessions.deliver(ending.session.owner) {
-                it.results(
-                    Bundle().apply {
-                        putStringArrayList(
-                            RecognizerIntent.EXTRA_RESULTS,
-                            arrayListOf(completed.rawTranscript),
-                        )
-                    },
-                )
+                it.results(resultBundle(completed.rawTranscript))
             }
         } else {
             // The transcription failed but the recording is retained
@@ -198,5 +184,12 @@ class StarlingRecognitionService : RecognitionService() {
     companion object {
         private const val TAG = "StarlingRecognition"
         private val MAX_LISTEN_MILLIS = TimeUnit.MINUTES.toMillis(1)
+
+        /** Key Android's RecognitionListener contract expects for partial and final results. */
+        internal const val RESULT_KEY = SpeechRecognizer.RESULTS_RECOGNITION
+
+        internal fun resultBundle(text: String): Bundle = Bundle().apply {
+            putStringArrayList(RESULT_KEY, arrayListOf(text))
+        }
     }
 }

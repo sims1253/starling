@@ -64,10 +64,15 @@ struct Layer {
 #if defined(STARLING_HAVE_NPU)
 // The opened TPU pieces: the subsampling chunk and the conformer segments.
 struct PkTpu {
+    uint32_t tpu_rows = 0;
     std::unique_ptr<npu::TpuModel> sub;
     std::vector<std::unique_ptr<npu::TpuModel>> segs;
 };
-using PkTpuResult = std::pair<std::unique_ptr<PkTpu>, std::string>;
+struct PkTpuResult {
+    std::unique_ptr<PkTpu> tpu;
+    npu::PieceState state;
+    std::string message;
+};
 #endif
 
 } // namespace
@@ -130,12 +135,13 @@ struct ParakeetEngine::Impl {
     // ---- the encoder on the Pixel TPU (cpp/npu, scripts/npu/export_parakeet.py) ----
     // With all parakeet-enc-<model hash>-<piece>.stnpu artifacts of this GGUF
     // in STARLING_NPU_DIR (else STARLING_FAST_CACHE_DIR), inputs of up to one
-    // TPU window (kParakeetTpuRows subsampled frames, ~33 s) run the whole
+    // TPU window (156 live or 416 batch frames) run the whole
     // encoder on the TPU: the subsampling per 26-frame chunk, then the
     // conformer segments; the GPU encoder stays loaded for longer inputs,
     // STARLING_NPU=0 and any TPU error.
 #if defined(STARLING_HAVE_NPU)
     std::unique_ptr<PkTpu> npu;
+    std::shared_ptr<npu::EncoderStatus> status;
     std::future<PkTpuResult> npu_pending;
 #endif
     std::string npu_note;   // why the TPU path is (not) used, for describe()
@@ -167,6 +173,7 @@ namespace {
 struct PkNpuStart {
     std::string note;
 #if defined(STARLING_HAVE_NPU)
+    std::shared_ptr<npu::EncoderStatus> status;
     std::future<PkTpuResult> fut;
 #endif
 };
@@ -178,17 +185,10 @@ struct PkNpuJob {
     bool verbose = false;
 };
 
-PkTpuResult pk_npu_open(const PkNpuJob& j, uint64_t h) {
-    PkTpuResult out;
-    auto finish = [&](const std::string& s) {
-        out.second = s;
-        if (j.verbose) std::fprintf(stderr, "[fast-parakeet] npu: %s\n", s.c_str());
-        return std::move(out);
-    };
-    auto report = [&](npu::PieceState st, const std::string& msg) {
-        npu::report_piece("parakeet-enc", h, j.gguf, j.model, st, msg);
-    };
-    const std::vector<std::string> pieces = npu::parakeet_enc_pieces(j.layers);
+// A failed attempt destroys all opened pieces before another bucket is tried.
+PkTpuResult pk_npu_open(const PkNpuJob& j, uint64_t h, uint32_t rows) {
+    using npu::PieceState;
+    const auto pieces = npu::parakeet_enc_pieces(j.layers, rows);
     std::vector<std::string> paths, missing;
     for (const std::string& piece : pieces) {
         const std::string name = npu::parakeet_enc_artifact_name(h, piece);
@@ -206,20 +206,17 @@ PkTpuResult pk_npu_open(const PkNpuJob& j, uint64_t h) {
     if (!missing.empty()) {
         std::string list;
         for (const std::string& n : missing) list += (list.empty() ? "" : ", ") + n;
-        report(npu::PieceState::Missing, "no " + list);
-        return finish("no artifact " + list + " in " + j.dirs);
+        return {nullptr, PieceState::Missing, "no " + list};
     }
     std::string err;
-    auto stale = [&](const std::string& why) {
-        report(npu::PieceState::Stale, why);
-        return finish("TPU file stale, recompile via adb: " + why);
-    };
-    if (!npu::load_southbound(err)) return finish("TPU runtime unavailable: " + err);
+    auto stale = [](const std::string& why) { return PkTpuResult{nullptr, PieceState::Stale, why}; };
+    if (!npu::load_southbound(err)) return {nullptr, PieceState::Error, "TPU runtime unavailable: " + err};
     const std::string vendor = npu::vendor_version();
-    auto tpu = std::make_unique<PkTpu>();
+    // Reject a stale set before mapping or warming any of its weights.
     const auto t0 = std::chrono::steady_clock::now();
+    std::vector<npu::ArtifactInfo> headers(pieces.size());
     for (size_t i = 0; i < pieces.size(); ++i) {
-        npu::ArtifactInfo info;
+        auto& info = headers[i];
         if (!npu::read_artifact_info(paths[i], info, err)) return stale(err);
         std::vector<uint64_t> in_bytes, out_bytes;
         npu::parakeet_enc_io(pieces[i], j.nm, j.d, j.layers, j.jh, in_bytes, out_bytes);
@@ -228,30 +225,34 @@ PkTpuResult pk_npu_open(const PkNpuJob& j, uint64_t h) {
             return stale(paths[i] + " was built by another exporter version ('" + info.key + "')");
         if (info.vendor != vendor)
             return stale(paths[i] + " was compiled for TPU firmware " + info.vendor + ", this phone has " + vendor);
+    }
+    auto tpu = std::make_unique<PkTpu>();
+    tpu->tpu_rows = rows;
+    for (size_t i = 0; i < pieces.size(); ++i) {
         auto m = std::make_unique<npu::TpuModel>();
-        if (!m->open(paths[i], err)) {
-            report(npu::PieceState::Error, "open " + paths[i] + ": " + err);
-            return finish("open " + paths[i] + ": " + err);
-        }
+        if (!m->open(paths[i], err))
+            return {nullptr, PieceState::Error, "open " + paths[i] + ": " + err};
+        const auto& info = m->info();
+        if (info.key != headers[i].key || info.model_hash != h || info.vendor != vendor ||
+            info.in_bytes != headers[i].in_bytes || info.out_bytes != headers[i].out_bytes)
+            return stale(paths[i] + " changed during load");
+        const auto& in_bytes = info.in_bytes;
         // One zero call: the first invocation pays the weight transfer.
         std::vector<float> z;
         for (size_t k = 0; k < in_bytes.size() && err.empty(); ++k) {
             z.assign(in_bytes[k] / 4, 0.0f);
             if (!m->write_input(k, z.data(), in_bytes[k], err)) break;
         }
-        if (!err.empty() || !m->run(err)) {
-            report(npu::PieceState::Error, "warm-up " + paths[i] + ": " + err);
-            return finish("warm-up " + paths[i] + ": " + err);
-        }
+        if (!err.empty() || !m->run(err))
+            return {nullptr, PieceState::Error, "warm-up " + paths[i] + ": " + err};
         if (!env_on("STARLING_NPU_KEEP_MAP")) m->drop_mapped_pages();
         if (i == 0) tpu->sub = std::move(m);
         else tpu->segs.push_back(std::move(m));
     }
-    char b[96];
-    std::snprintf(b, sizeof b, " (%zu pieces, load + warm-up %.1f ms)", pieces.size(), ms_since(t0));
-    report(npu::PieceState::Ok, paths[0]);
-    out.first = std::move(tpu);
-    return finish(std::string("encoder on the TPU") + b);
+    if (j.verbose)
+        std::fprintf(stderr, "[fast-parakeet] TPU: %u frames, %zu pieces, load + warm-up %.1f ms\n",
+                     rows, pieces.size(), ms_since(t0));
+    return {std::move(tpu), PieceState::Ok, paths[0]};
 }
 #endif
 
@@ -286,7 +287,8 @@ PkNpuStart pk_npu_start(const pk::ParakeetModel& m) {
     j.model = "arch=parakeet";
     j.gguf = m.loader.path();
     r.note = "checking the TPU artifacts";
-    auto work = [j]() {
+    r.status = std::make_shared<npu::EncoderStatus>();
+    auto work = [j, status = r.status]() {
         const auto t0 = std::chrono::steady_clock::now();
         uint64_t h = 0;
         std::string e;
@@ -296,13 +298,28 @@ PkNpuStart pk_npu_start(const pk::ParakeetModel& m) {
         } catch (const std::exception& x) {
             e = x.what();
         }
-        if (!ok) return PkTpuResult{nullptr, "no model fingerprint: " + e};
+        if (!ok) {
+            status->publish(npu::PieceState::Error);
+            return PkTpuResult{nullptr, npu::PieceState::Error, "no model fingerprint: " + e};
+        }
         if (j.verbose) std::fprintf(stderr, "[fast-parakeet] npu: encoder digest %.1f ms\n", ms_since(t0));
-        return pk_npu_open(j, h);
+        auto result = pk_npu_open(j, h, npu::kParakeetTpuLiveRows);
+        if (!result.tpu) {
+            auto batch = pk_npu_open(j, h, npu::kParakeetTpuRows);
+            // Keep an actionable stale/error report when only live is installed.
+            if (batch.state != npu::PieceState::Missing || result.state == npu::PieceState::Missing)
+                result = std::move(batch);
+        }
+        const uint32_t rows = result.tpu ? result.tpu->tpu_rows : 0;
+        status->publish(result.state, rows);
+        npu::report_piece("parakeet-enc", h, j.gguf, j.model + " rows=" + std::to_string(rows),
+                          result.state, result.message);
+        return result;
     };
     try {
         r.fut = std::async(std::launch::async, std::move(work));
     } catch (const std::exception& e) {   // no thread (system_error, bad_alloc): the GPU encoder stays in charge
+        r.status->publish(npu::PieceState::Error);
         return note(std::string("no worker thread: ") + e.what());
     }
 #else
@@ -330,6 +347,7 @@ std::unique_ptr<ParakeetEngine> ParakeetEngine::create(const pk::ParakeetModel& 
                      t_ctx, t_kinit - t_ctx, ms_since(t0) - t_kinit);
     e->impl_->npu_note = std::move(ns.note);
 #if defined(STARLING_HAVE_NPU)
+    e->impl_->status = std::move(ns.status);
     e->impl_->npu_pending = std::move(ns.fut);
 #endif
     return e;
@@ -345,9 +363,10 @@ bool ParakeetEngine::Impl::npu_ready() {
         (wait || npu_pending.wait_for(std::chrono::seconds(0)) == std::future_status::ready)) {
         try {
             auto r = npu_pending.get();
-            npu = std::move(r.first);
-            npu_note = std::move(r.second);
+            npu = std::move(r.tpu);
+            npu_note = r.state == npu::PieceState::Stale ? "TPU file stale: " + r.message : std::move(r.message);
         } catch (const std::exception& e) {
+            status->publish(npu::PieceState::Error);
             npu.reset();
             npu_note = std::string("open failed: ") + e.what();
         }
@@ -361,7 +380,7 @@ bool ParakeetEngine::Impl::npu_ready() {
 bool ParakeetEngine::Impl::npu_encode(const std::vector<float>& feats, int T, std::vector<float>& enc_out, int& Tp,
                                       std::string& err) {
 #if defined(STARLING_HAVE_NPU)
-    const uint32_t C = npu::kParakeetTpuChunk, R = npu::kParakeetTpuRows;
+    const uint32_t C = npu::kParakeetTpuChunk, R = npu->tpu_rows;
     const int T1 = stage_len(T), T2 = stage_len(T1), T3 = stage_len(T2);
     int valid = T - 1;
     for (int s = 0; s < 3; ++s) valid = stage_len(valid);
@@ -428,9 +447,18 @@ bool ParakeetEngine::Impl::npu_encode(const std::vector<float>& feats, int T, st
 bool ParakeetEngine::Impl::encode_mel(const std::vector<float>& feats, int T, std::vector<float>& enc_out, int& Tp,
                                       std::string& err) {
 #if defined(STARLING_HAVE_NPU)
-    if (npu_ready() && stage_len(stage_len(stage_len(T))) <= (int)npu::kParakeetTpuRows) {
+    if (npu_ready()) {
+        const int T3 = stage_len(stage_len(stage_len(T)));
+        if (T3 > (int)npu->tpu_rows) {
+            status->publish(npu::PieceState::Ok, npu->tpu_rows);
+            return run_encoder(feats, T, enc_out, Tp, err);
+        }
         std::string nerr;
-        if (npu_encode(feats, T, enc_out, Tp, nerr)) return true;
+        if (npu_encode(feats, T, enc_out, Tp, nerr)) {
+            status->used(npu->tpu_rows);
+            return true;
+        }
+        status->publish(npu::PieceState::Error);
         // Any TPU error: the GPU encoder from here on.
         npu.reset();
         npu_note = "failed: " + nerr;
@@ -438,6 +466,13 @@ bool ParakeetEngine::Impl::encode_mel(const std::vector<float>& feats, int T, st
     }
 #endif
     return run_encoder(feats, T, enc_out, Tp, err);
+}
+
+const char* ParakeetEngine::accelerator_status() const noexcept {
+#if defined(STARLING_HAVE_NPU)
+    if (impl_->status) return impl_->status->get();
+#endif
+    return "Vulkan GPU";
 }
 
 std::string ParakeetEngine::describe() const {

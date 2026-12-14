@@ -20,6 +20,7 @@ namespace {
 // capi.cpp, which is their only caller.
 extern "C" {
 void * starling_ggml_parakeet_load(const char * gguf_path, const char ** err_out);
+const char * starling_ggml_parakeet_describe(void * handle) noexcept;
 void   starling_ggml_parakeet_free(void * handle);
 char * starling_ggml_parakeet_decode(void * handle, const float * pcm, int64_t n,
                                      const char ** err_out);
@@ -27,18 +28,22 @@ char * starling_ggml_parakeet_decode_words(void * handle, const float * pcm, int
                                            starling_ggml_word ** words, int64_t * n_words,
                                            const char ** err_out);
 void * starling_ggml_moss_load(const char * gguf_path, const char ** err_out);
+const char * starling_ggml_moss_describe(void * handle) noexcept;
 void   starling_ggml_moss_free(void * handle);
 char * starling_ggml_moss_decode(void * handle, const float * pcm, int64_t n,
                                  const char ** err_out);
 void * starling_ggml_ark_load(const char * gguf_path, const char ** err_out);
+const char * starling_ggml_ark_describe(void * handle) noexcept;
 void   starling_ggml_ark_free(void * handle);
 char * starling_ggml_ark_decode(void * handle, const float * pcm, int64_t n,
                                 const char ** err_out);
 void * starling_ggml_granite_load(const char * gguf_path, const char ** err_out);
+const char * starling_ggml_granite_describe(void * handle) noexcept;
 void   starling_ggml_granite_free(void * handle);
 char * starling_ggml_granite_decode(void * handle, const float * pcm, int64_t n,
                                     const char ** err_out);
 void * starling_ggml_qwen3_load(const char * gguf_path, const char ** err_out);
+const char * starling_ggml_qwen3_describe(void * handle) noexcept;
 void   starling_ggml_qwen3_free(void * handle);
 char * starling_ggml_qwen3_decode(void * handle, const float * pcm, int64_t n,
                                   const char ** err_out);
@@ -76,31 +81,35 @@ constexpr ModelDescriptor kRegistry[] = {
       /*rate_error_in_ctx=*/false,
       "transcribe failed",
       /*normalize_fn=*/nullptr,
-      starling_ggml_parakeet_decode_words },
+      starling_ggml_parakeet_decode_words, starling_ggml_parakeet_describe },
     { STARLING_GGML_MOSS, "moss",
       starling_ggml_moss_load, starling_ggml_moss_free,
       starling_ggml_moss_decode,
       "starling_ggml_transcribe_pcm: MOSS expects 16 kHz",
       /*rate_error_in_ctx=*/true,
-      "MOSS transcribe failed" },
+      "MOSS transcribe failed",
+      nullptr, nullptr, starling_ggml_moss_describe },
     { STARLING_GGML_ARK, "ark",
       starling_ggml_ark_load, starling_ggml_ark_free,
       starling_ggml_ark_decode,
       "starling_ggml_transcribe_pcm: ARK expects 16 kHz",
       /*rate_error_in_ctx=*/true,
-      "ARK transcribe failed" },
+      "ARK transcribe failed",
+      nullptr, nullptr, starling_ggml_ark_describe },
     { STARLING_GGML_GRANITE, "granite",
       starling_ggml_granite_load, starling_ggml_granite_free,
       starling_ggml_granite_decode,
       "starling_ggml_transcribe_pcm: GRANITE expects 16 kHz",
       /*rate_error_in_ctx=*/true,
-      "GRANITE transcribe failed" },
+      "GRANITE transcribe failed",
+      nullptr, nullptr, starling_ggml_granite_describe },
     { STARLING_GGML_QWEN3, "qwen3",
       starling_ggml_qwen3_load, starling_ggml_qwen3_free,
       starling_ggml_qwen3_decode,
       "starling_ggml_transcribe_pcm: QWEN3 expects 16 kHz",
       /*rate_error_in_ctx=*/true,
-      "QWEN3 transcribe failed" },
+      "QWEN3 transcribe failed",
+      nullptr, nullptr, starling_ggml_qwen3_describe },
     { STARLING_GGML_S1, "s1",
       starling_ggml_s1_load, starling_ggml_s1_free,
       starling_ggml_s1_decode,
@@ -115,7 +124,8 @@ constexpr ModelDescriptor kRegistry[] = {
       starling_ggml_ark_decode,
       "starling_ggml_transcribe_pcm: ARK expects 16 kHz",
       /*rate_error_in_ctx=*/true,
-      "ARK transcribe failed" },
+      "ARK transcribe failed",
+      nullptr, nullptr, starling_ggml_ark_describe },
     // Qwen3-ASR-0.6B-hf rides the QWEN3 engine unchanged (identical frontend,
     // tokenizer and chat template; every dim comes from qwen3.* GGUF metadata,
     // validated at load — including the 0.6B's 2048-wide attention over a
@@ -126,7 +136,8 @@ constexpr ModelDescriptor kRegistry[] = {
       starling_ggml_qwen3_decode,
       "starling_ggml_transcribe_pcm: QWEN3 expects 16 kHz",
       /*rate_error_in_ctx=*/true,
-      "QWEN3 transcribe failed" },
+      "QWEN3 transcribe failed",
+      nullptr, nullptr, starling_ggml_qwen3_describe },
     { STARLING_GGML_COHERE2, "cohere2",
       starling_ggml_cohere2_load, starling_ggml_cohere2_free,
       starling_ggml_cohere2_decode,
