@@ -418,6 +418,7 @@ struct AudioLlmEngine::Impl {
     // skipped. STARLING_NPU=0 disables it; any NPU error drops back to the
     // GPU encoder for good.
 #if defined(STARLING_HAVE_NPU)
+    std::shared_ptr<npu::EncoderStatus> status;
     std::unique_ptr<npu::TpuModel> npu;
     // The artifact's hashing, open and warm-up, started before the GPU weight
     // load and joined on first use (npu_ready).
@@ -433,6 +434,7 @@ struct AudioLlmEngine::Impl {
                 npu = std::move(r.first);
                 npu_note = std::move(r.second);
             } catch (const std::exception& e) {   // the GPU encoder stays in charge
+                status->publish(npu::PieceState::Error);
                 npu.reset();
                 npu_note = std::string("open failed: ") + e.what();
             }
@@ -482,6 +484,7 @@ using NpuResult = std::pair<std::unique_ptr<npu::TpuModel>, std::string>;
 struct NpuStart {
     std::string note;
 #if defined(STARLING_HAVE_NPU)
+    std::shared_ptr<npu::EncoderStatus> status;
     std::future<void> hashed;
     std::future<NpuResult> fut;
 #endif
@@ -489,6 +492,7 @@ struct NpuStart {
 
 #if defined(STARLING_HAVE_NPU)
 struct NpuJob {
+    std::shared_ptr<npu::EncoderStatus> status;
     std::string tag, key, model, gguf, dirs;
     uint32_t nm = 0, frames = 0, tokens = 0, eout = 0;
     bool verbose = false;
@@ -504,6 +508,7 @@ NpuResult npu_open(const NpuJob& j, uint64_t h) {
     };
     const std::string name = npu::qwen3_enc_artifact_name(h);
     auto report = [&](npu::PieceState st, const std::string& msg) {
+        j.status->publish(st);
         npu::report_piece("qwen3-asr-enc", h, j.gguf, j.model, st, msg);
     };
     std::string path;
@@ -529,7 +534,10 @@ NpuResult npu_open(const NpuJob& j, uint64_t h) {
     const std::vector<uint64_t> out_bytes = {(uint64_t)j.tokens * j.eout * 4};
     if (info.key != j.key || info.model_hash != h || info.in_bytes != in_bytes || info.out_bytes != out_bytes)
         return stale(path + " was built by another exporter version ('" + info.key + "')");
-    if (!npu::load_southbound(err)) return finish("TPU runtime unavailable: " + err);
+    if (!npu::load_southbound(err)) {
+        j.status->publish(npu::PieceState::Error);
+        return finish("TPU runtime unavailable: " + err);
+    }
     const std::string vendor = npu::vendor_version();
     if (info.vendor != vendor)
         return stale(path + " was compiled for TPU firmware " + info.vendor + ", this phone has " + vendor);
@@ -588,6 +596,7 @@ NpuStart npu_start(const Spec& sp, const ggml::ModelLoader& ml) {
     std::promise<void> hashed;
     r.hashed = hashed.get_future();
     r.note = "checking the TPU artifact";
+    j.status = r.status = std::make_shared<npu::EncoderStatus>();
     auto work = [j, tensor, meta = std::move(meta), &ml, hashed = std::move(hashed)]() mutable {
         const auto t0 = std::chrono::steady_clock::now();
         uint64_t h = 0;
@@ -599,13 +608,17 @@ NpuStart npu_start(const Spec& sp, const ggml::ModelLoader& ml) {
             e = x.what();
         }
         hashed.set_value();   // the model's tensors are not read after this
-        if (!ok) return NpuResult{nullptr, "no model fingerprint: " + e};
+        if (!ok) {
+            j.status->publish(npu::PieceState::Error);
+            return NpuResult{nullptr, "no model fingerprint: " + e};
+        }
         if (j.verbose) std::fprintf(stderr, "[fast-%s] npu: encoder digest %.1f ms\n", j.tag.c_str(), ms_since(t0));
         return npu_open(j, h);
     };
     try {
         r.fut = std::async(std::launch::async, std::move(work));
     } catch (const std::system_error& e) {   // no thread: the GPU encoder stays in charge
+        r.status->publish(npu::PieceState::Error);
         r.hashed = {};
         return note(std::string("no worker thread: ") + e.what());
     }
@@ -653,6 +666,7 @@ std::unique_ptr<AudioLlmEngine> AudioLlmEngine::create(const q3::Qwen3Model& m, 
     if (!I) return nullptr;
     I->npu_note = std::move(ns.note);
 #if defined(STARLING_HAVE_NPU)
+    I->status = std::move(ns.status);
     I->npu_pending = std::move(ns.fut);
 #endif
     std::unique_ptr<AudioLlmEngine> e(new AudioLlmEngine());
@@ -703,6 +717,13 @@ size_t release_host_weights(const ggml::ModelLoader& loader, const std::vector<s
     (void)prefixes;
 #endif
     return released;
+}
+
+const char* AudioLlmEngine::accelerator_status() const noexcept {
+#if defined(STARLING_HAVE_NPU)
+    if (impl_->status) return impl_->status->get();
+#endif
+    return "Vulkan GPU";
 }
 
 std::string AudioLlmEngine::describe() const {
@@ -2246,6 +2267,9 @@ bool AudioLlmEngine::generate(const float* pcm, size_t n, uint32_t budget, std::
         int windows = 0;
         std::string nerr;
         if (I.npu_encode(mel, T, (uint32_t)A, rows, windows, nerr)) {
+#if defined(STARLING_HAVE_NPU)
+            I.status->used();
+#endif
             const double t_enc = ms_since(t0);
             if (!I.ensure(0, 0, S, err)) return false;
             Impl::Rec* rec =
@@ -2275,6 +2299,7 @@ bool AudioLlmEngine::generate(const float* pcm, size_t n, uint32_t budget, std::
         std::fprintf(stderr, "[fast-%s] npu: %s; the GPU encoder takes over\n", tag, nerr.c_str());
         I.npu_note = "failed: " + nerr;
 #if defined(STARLING_HAVE_NPU)
+        I.status->publish(npu::PieceState::Error);
         I.npu.reset();
 #endif
     }

@@ -95,6 +95,10 @@ void * starling_ggml_moss_load(const char * gguf_path, const char ** err_out) {
     return starling::ggml::lib::load_engine<MossCtx>(gguf_path, "MOSS", err_out);
 }
 
+const char * starling_ggml_moss_describe(void * handle) noexcept {
+    return starling::ggml::lib::fast_accelerator<MossCtx>(handle);
+}
+
 void starling_ggml_moss_free(void * handle) {
     try {
         delete static_cast<MossCtx *>(handle);

@@ -166,13 +166,13 @@ class ChunkStreamerTest {
         val streamer = streamer()
         val tx = ScriptedTranscriber(rate) { "w$it" }
         val samples = FloatArray(300)
-        // Preview [0, 30); the flush finalizes [0, 120) and its tail [90, 120)
+        // Preview [0, 40); the flush finalizes [0, 120) and its tail [90, 130)
         // has the old preview's length but different audio.
-        streamer.step(samples, 30, now = 0.0, tx = tx)
-        streamer.flush(samples, 120, tx)
+        streamer.step(samples, 40, now = 0.0, tx = tx)
+        streamer.flush(samples, 130, tx)
 
         assertFalse(streamer.flushReusedTail)
-        assertEquals(listOf(0 to 30, 0 to 120, 90 to 30), tx.calls)
+        assertEquals(listOf(0 to 40, 0 to 120, 90 to 40), tx.calls)
     }
 
     @Test
@@ -189,6 +189,98 @@ class ChunkStreamerTest {
         streamer.flush(samples, 40, tx)
         assertTrue(streamer.flushReusedTail)
         assertEquals(emptyList<Pair<Int, Int>>(), tx.calls)
+    }
+
+    @Test
+    fun commitShowsTextImmediatelyAndRequiresOneFreshSecondForPreview() {
+        val streamer = streamer()
+        val tx = ScriptedTranscriber(rate) { "w$it" }
+        val samples = FloatArray(130)
+        val committed = (0 until 12).joinToString(" ") { "w$it" }
+
+        assertEquals(committed, streamer.step(samples, 120, 0.0, tx))
+        assertEquals(90, streamer.boundary)
+        assertNull(streamer.step(samples, 129, 2.0, tx))
+        assertEquals("$committed w12", streamer.step(samples, 130, 2.1, tx))
+        assertEquals(listOf(0 to 120, 90 to 40), tx.calls)
+    }
+
+    @Test
+    fun commitDoesNotBypassOrRestartPreviewThrottle() {
+        val streamer = streamer()
+        val tx = ScriptedTranscriber(rate) { "w$it" }
+        val samples = FloatArray(140)
+        streamer.step(samples, 110, 0.0, tx)
+        val committed = (0 until 12).joinToString(" ") { "w$it" }
+        assertEquals(committed, streamer.step(samples, 130, 0.5, tx))
+        assertEquals(listOf(0 to 110, 0 to 120), tx.calls)
+        assertEquals("$committed w12", streamer.step(samples, 130, 1.0, tx))
+        assertEquals(ChunkStreamer.CallKind.PREVIEW, tx.kinds.last())
+    }
+
+    @Test
+    fun slowPreviewDutyLimitSurvivesCatchUpAndRebase() {
+        var clock = 0.0
+        val streamer = ChunkStreamer(sampleRate = rate, clock = { clock })
+        val samples = FloatArray(220)
+        val tx = ChunkStreamer.Transcriber { _, _, _, kind ->
+            if (kind == ChunkStreamer.CallKind.PREVIEW) clock += 3.0
+            kind.label
+        }
+        assertEquals("preview", streamer.step(samples, 100, 0.0, tx))
+        assertEquals("window window", streamer.catchUp(samples, 210, tx))
+        streamer.rebase(180)
+        assertNull(streamer.step(samples, 40, 5.9, tx))
+        assertEquals("window window preview", streamer.step(samples, 40, 6.0, tx))
+    }
+
+    @Test
+    fun overlapOnlyIsNeverPreviewedOrFlushedEvenAtZeroMinimum() {
+        val streamer = ChunkStreamer(sampleRate = rate, minSeconds = 0.0)
+        val tx = ScriptedTranscriber(rate) { "w$it" }
+        val samples = FloatArray(120)
+        val committed = streamer.step(samples, 120, 0.0, tx)
+        streamer.rebase(90)
+        assertNull(streamer.step(samples, 30, 2.0, tx))
+        assertEquals(committed, streamer.flush(samples, 30, tx))
+        assertEquals(30, streamer.boundary)
+        assertFalse(streamer.flushReusedTail)
+        assertEquals(listOf(0 to 120), tx.calls)
+    }
+
+    @Test
+    fun stopOnAWindowEndNeedsNoSeparateTail() {
+        val streamer = streamer()
+        val tx = ScriptedTranscriber(rate) { "w$it" }
+        val samples = FloatArray(210)
+        assertEquals((0 until 21).joinToString(" ") { "w$it" }, streamer.flush(samples, 210, tx))
+        assertEquals(listOf(0 to 120, 90 to 120), tx.calls)
+        assertEquals(210, streamer.boundary)
+    }
+
+    @Test
+    fun catchUpAndPartialRebasePreserveEvenOneNewFinalSample() {
+        val streamer = streamer()
+        val tx = ScriptedTranscriber(rate) { "w$it" }
+        val samples = FloatArray(220)
+        streamer.catchUp(samples, 211, tx)
+        streamer.rebase(100)
+        assertNull(streamer.step(samples, 111, 1.0, tx))
+        streamer.flush(samples, 111, tx)
+        assertEquals(listOf(0 to 120, 90 to 120, 80 to 31), tx.calls)
+        assertEquals(ChunkStreamer.CallKind.FLUSH_TAIL, tx.kinds.last())
+        assertFalse(streamer.flushReusedTail)
+    }
+
+    @Test
+    fun failedWindowDoesNotCountAsCovered() {
+        val streamer = streamer()
+        val tx = ScriptedTranscriber(rate) { "w$it" }.apply { failing = true }
+        val samples = FloatArray(120)
+        assertNull(streamer.flush(samples, 120, tx))
+        tx.failing = false
+        assertEquals((0 until 12).joinToString(" ") { "w$it" }, streamer.flush(samples, 120, tx))
+        assertEquals(listOf(0 to 120, 0 to 120), tx.calls)
     }
 
     @Test

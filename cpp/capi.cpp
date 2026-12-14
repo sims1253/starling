@@ -34,6 +34,8 @@ struct starling_ggml_ctx {
     starling_ggml_model kind = (starling_ggml_model)0;
     void* model = nullptr;   // the per-model handle (ParakeetCtx*, ...)
     std::string last_error;
+    lib::ModelDescribeFn describe = nullptr;
+    const char* backend = nullptr;  // static runtime name for ggml handles
 };
 
 namespace {
@@ -207,8 +209,22 @@ starling_ggml_ctx * starling_ggml_load(starling_ggml_model model,
         }
         ctx->kind = model;
         ctx->model = handle;
+        if (d->describe_fn && d->describe_fn(handle)) {
+            ctx->describe = d->describe_fn;
+        } else {
+            const char* device = starling_ggml_backend_name();
+            ctx->backend = device ? device : "unknown";
+            if (std::strcmp(ctx->backend, "cpu") == 0) ctx->backend = "CPU";
+        }
         return ctx.release();
     });
+}
+
+const char * starling_ggml_describe(starling_ggml_ctx * ctx) {
+    // Deliberately outside api_call: no runtime lock, device access or
+    // future.get(). The choice of fast vs ggml is fixed at load time.
+    if (!ctx) return nullptr;
+    return ctx->describe ? ctx->describe(ctx->model) : ctx->backend;
 }
 
 void starling_ggml_free(starling_ggml_ctx * ctx) {

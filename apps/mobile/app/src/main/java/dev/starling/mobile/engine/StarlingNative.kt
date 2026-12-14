@@ -43,6 +43,9 @@ object StarlingNative {
     /** [lastError] of a call [transcribeCancellable] stopped (cpp/runtime/call_abort.hpp). */
     const val CANCELLED_ERROR = "cancelled"
 
+    /** Non-blocking encoder status for this loaded handle. */
+    external fun describe(handle: Long): String?
+
     external fun free(handle: Long)
 
     external fun lastError(handle: Long): String?

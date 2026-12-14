@@ -61,9 +61,10 @@ class ModelLifetime(
          */
         fun preload(allowed: (model: String) -> Boolean): String?
         fun releaseIfIdle(generation: Long): Boolean
+        fun refreshAccelerator()
     }
 
-    /** Delayed tasks for the idle timer. */
+    /** Delayed worker tasks for the idle timer and asynchronous TPU status. */
     fun interface Scheduler {
         fun schedule(delayMs: Long, task: Runnable): Cancellable
     }
@@ -80,7 +81,7 @@ class ModelLifetime(
         data class Loading(val model: String) : State
 
         /** [model] is resident and warmed up. */
-        data class Ready(val model: String) : State
+        data class Ready(val model: String, val accelerator: String? = null) : State
 
         /** The last load of [model] failed. A recording still tries again. */
         data class Failed(val model: String?, val reason: String) : State
@@ -204,10 +205,28 @@ class ModelLifetime(
         }
     }
 
-    override fun loaded(model: String) {
+    override fun loaded(model: String, accelerator: String?) {
         update { current ->
             if (failedModel == model) failedModel = null
-            if (current is State.DriverFailed) current else State.Ready(model)
+            if (current is State.DriverFailed) current else State.Ready(model, accelerator)
+        }
+        // TPU setup may outlast warmup. Refresh only while that same load
+        // is pending, off the UI thread, without touching its idle timer.
+        val ready = state() as? State.Ready ?: return
+        if (ready.accelerator == "Vulkan GPU (TPU checking)") refreshWhileChecking(ready)
+    }
+
+    private fun refreshWhileChecking(ready: State.Ready) {
+        scheduler.schedule(500L) {
+            if (state() !== ready) return@schedule
+            engine.refreshAccelerator()
+            if (state() === ready) refreshWhileChecking(ready)
+        }
+    }
+
+    override fun acceleratorChanged(accelerator: String) {
+        update { current ->
+            if (current is State.Ready) current.copy(accelerator = accelerator) else current
         }
     }
 

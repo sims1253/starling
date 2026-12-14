@@ -41,6 +41,7 @@ public:
     bool encode(const float* pcm, size_t n, std::vector<float>& enc, int& Tp, std::string& err);
 
     std::string describe() const;
+    const char* accelerator_status() const noexcept;
 
 private:
     ParakeetEngine();

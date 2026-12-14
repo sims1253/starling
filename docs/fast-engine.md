@@ -258,14 +258,25 @@ adb"), and `describe()` carries the stale note.
 
 **Pixel TPU encoder (Parakeet-TDT and its fine-tunes).** Parakeet's whole
 FastConformer encoder (subsampling, 24 conformer layers, joint encoder
-projection) runs on the TPU for inputs of up to one TPU window, 416
-subsampled frames (~33 s; the app's 32 s windows fit); the TDT decoder stays
-on the CPU, and the GPU encoder stays loaded for longer inputs,
-`STARLING_NPU=0` and any TPU error. `npu_compile_all.sh` builds it like
-Qwen3-ASR's (the engine reports `status-parakeet-enc-<model hash>.txt`); by
-hand, `npu_compile.sh MODEL.gguf` exports five graphs with
-`scripts/npu/export_parakeet.py` and compiles each into
-`parakeet-enc-<model hash>-<piece>.stnpu`:
+projection) runs on the TPU for inputs that fit one window. The default
+416-frame batch window (~33 s) fits the app's 32 s batch calls. For live
+dictation, `scripts/npu/npu_compile_all.sh --rows 156` or
+`scripts/npu/npu_compile.sh MODEL.gguf --rows 156` builds a 156-frame window
+(12.48 s, six chunks) for the app's 12 s calls. The live graphs have passed
+host validation. On-device compilation and timing still need verification.
+
+On load, the engine prefers a complete working live set, falling back to
+the batch set. Only one set of conformer weights is resident. Installing
+`--rows 416` leaves any live segments in place. The GPU encoder handles
+inputs longer than the resident window, `STARLING_NPU=0` and TPU errors.
+The TDT decoder stays on the CPU. The model's `status-parakeet-enc-<model hash>.txt`
+records the selected row count. The non-blocking `starling_ggml_describe(ctx)`
+reports the accelerator for that handle. For example, `TPU (156f)` means the
+last encoder call ran on the live window. `Vulkan GPU (TPU ready, 156f)`
+means that window is available for the next call that fits.
+
+`scripts/npu/export_parakeet.py` exports five graphs. The phone compiles
+each into `parakeet-enc-<model hash>-<piece>.stnpu`.
 
 * `sub`, one subsampling chunk: 26 output frames from a 215-row mel window
   (the 7-row halos included) with convolutions that are VALID in time, and
@@ -275,8 +286,10 @@ hand, `npu_compile.sh MODEL.gguf` exports five graphs with
   line). Batching the 16 chunks into one call compiles but returns wrong rows;
   the whole 32 s mel in one call does not fit on-chip memory;
 * `l0-6` .. `l18-24`, six conformer layers each (~300 MB of fp16 weights) over
-  all 416 rows, the last one with the joint encoder projection. Inputs: the
-  rows, a row mask (the GPU path's `row_valid`: rows past the valid length
+  all rows, the last one with the joint encoder projection. Live segments
+  use the suffix `-r156` and layout `[4, 39, 1024]`. Both sets share the
+  original `sub` artifact and key. Each segment takes the rows, a row mask
+  (the GPU path's `row_valid`: rows past the valid length
   are bias-only, their attention and GLU output zero) and the additive key
   mask.
 
@@ -337,7 +350,7 @@ over 20 runs, so load and warm-up cancel; mean of 2 rounds.
 
 Per 32 s window the rails split as CPU 2.43 / GPU 4.40 / DRAM 0.26 J on the
 GPU path against CPU 0.67 / TPU 0.48 / DRAM 0.09 J with the TPU encoder; the
-TPU graph has a fixed 416-frame window, so a short clip pays most of it
+measured TPU graph has a fixed 416-frame window, so a short clip pays most of it
 (subsampling only runs for chunks with frames; the conformer segments take
 ~165 ms whatever the length). FLEURS en_us 100 on the phone (WER through
 `compare_wer.py`): Parakeet q4pw 5.37 % GPU → 5.37 % TPU (paired clip-WER
@@ -383,7 +396,7 @@ before the compile: once on a 4 MB probe graph (four 256-row slices of a
 `[1, 1024, 1024]` input, each through a linear layer, concatenated:
 "pslice-1024"), once on MOSS's adapter alone (`[1, 104, 2048]` → 8192 →
 2048, 100 MB). Neither size nor free memory predicts it. The compile scripts
-therefore build only the graphs with a clean record (the Qwen3-ASR encoder,
+therefore restrict compilation to a fixed list (the Qwen3-ASR encoder,
 Parakeet-TDT 0.6B's five pieces), with fixed shapes and the exact operator
 signature `npu_compile_phone.sh` knows, refuse graphs larger than they have been
 (640 MB for 0.6B, 1300 MB for 1.7B, 340 MB per Parakeet segment), and refuse to compile with less than 4 GB available

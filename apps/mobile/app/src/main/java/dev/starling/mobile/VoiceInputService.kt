@@ -438,14 +438,15 @@ class VoiceInputService : InputMethodService() {
         current.target = null
     }
 
-    /** Shows where the on-device model stands; hidden when it is ready or unused. */
+    /** Shows where the on-device model stands; includes the resident encoder when ready. */
     private fun renderModelState(state: ModelLifetime.State) {
         val view = modelStatusView ?: return
         val text = when (state) {
             is ModelLifetime.State.Loading -> getString(R.string.model_status_loading)
             is ModelLifetime.State.Failed -> getString(R.string.model_status_failed, state.reason)
             is ModelLifetime.State.DriverFailed -> getString(R.string.model_status_driver_failed, state.reason)
-            is ModelLifetime.State.Ready, ModelLifetime.State.Unloaded -> null
+            is ModelLifetime.State.Ready -> state.accelerator
+            ModelLifetime.State.Unloaded -> null
         }
         view.text = text
         view.visibility = if (text == null) View.GONE else View.VISIBLE

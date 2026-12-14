@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Phone half of npu_compile.sh (run under the phone lock):
-#   npu_compile_phone.sh NPU_TOOL TFLITE HASH KEY DIR APPS WORKDIR
+#   npu_compile_phone.sh NPU_TOOL TFLITE HASH KEY DIR APPS WORKDIR [--rows 156|416]
 # compiles TFLITE, a Qwen3-ASR audio encoder window from export_encoder.py
 # or one Parakeet-TDT encoder piece from export_parakeet.py, into the artifact
 # qwen3-asr-enc-<HASH>.stnpu or parakeet-enc-<HASH>-<piece>.stnpu. The phone's compiler can
@@ -21,13 +21,18 @@
 #  * the phone has at least NPU_MIN_MEM_MB (default 4096) available and TFLITE
 #    is no larger than its window's graph has been (Qwen3-ASR 0.6B: 640 MB;
 #    1.7B, which exports with f32 weights: 1300 MB; Parakeet segment: 340 MB;
-#    all compiled cleanly).
+#    same caps for the live bucket).
 # APPS: comma-separated packages; a debuggable one gets the artifact in
 # files/npu (run-as), any other in its external files dir
 # (/sdcard/Android/data/<pkg>/files/npu). Both are on the engine's
 # STARLING_NPU_DIR (NativeSupport). Env: PY (python3 for the graph check).
 set -euo pipefail
-[ $# -eq 7 ] || { sed -n 2,28p "$0" >&2; exit 2; }
+ROWS=416
+if [ "$#" -eq 9 ] && [ "$8" = --rows ]; then
+  case $9 in 156|416) ROWS=$9 ;; *) echo "--rows must be 156 or 416" >&2; exit 2 ;; esac
+elif [ "$#" -ne 7 ]; then
+  sed -n 2,28p "$0" >&2; exit 2
+fi
 NPU_TOOL=$1; TFL=$2; HASH=$3; KEY=$4; DIR=$5; APPS=$6; T=$7
 PY=${PY:-python3}
 IFS=, read -r -a PKGS <<<"$APPS"
@@ -66,6 +71,15 @@ HC=$(canon "$HASH")
 # updated (and the graph compiled once with care: see docs/fast-engine.md,
 # Pixel TPU encoder).
 PK="mels=128 chunk=26 rows=416 d=1024 L=24 H=8 ff=4096 ck=9 sc=256 jh=640"   # Parakeet-TDT 0.6B v3
+# The shared subsampler keeps its original key. All four 156-row segments
+# exported from pk-q4pw.gguf (0x0f2812c9375238b0) with the versions above
+# matched the 416-row tensor counts and operator histograms on the host.
+# The live shapes still need on-device validation.
+SUFFIX=""
+if [ "$ROWS" = 156 ]; then SUFFIX=-r156; fi
+SEG_KEY=${PK/rows=416/rows=$ROWS}
+BLOCK=$((ROWS / 4))
+SEG_IN="4,$BLOCK,1024;4,$BLOCK,1;1,1,1,$ROWS"
 PK_SEG="1463 1203 0:180 4:6 6:146 9:150 14:60 18:186 22:241 25:6 39:48 40:60 41:36 76:30 99:30 126:24"
 case $KEY in
   "qwen3-asr-enc/2 mels=128 frames=800 tokens=104 d=896 L=18 H=14 ff=3584 ds=480 out=1024")
@@ -79,10 +93,10 @@ case $KEY in
   "parakeet-enc/1 piece=sub $PK")
     MAXMB=16 SHAPES_IN="1,1,215,128;1,1,107,1;1,1,53,1;1,26,1" SHAPES_OUT="1,26,1024"
     GRAPH="46 24 0:1 3:2 4:3 6:6 9:1 18:3 22:4 34:3 39:1" ;;
-  "parakeet-enc/1 piece=l0-6 $PK"|"parakeet-enc/1 piece=l6-12 $PK"|"parakeet-enc/1 piece=l12-18 $PK")
-    MAXMB=340 SHAPES_IN="4,104,1024;4,104,1;1,1,1,416" SHAPES_OUT="4,104,1024" GRAPH=$PK_SEG ;;
-  "parakeet-enc/1 piece=l18-24 $PK")
-    MAXMB=340 SHAPES_IN="4,104,1024;4,104,1;1,1,1,416" SHAPES_OUT="4,104,640"
+  "parakeet-enc/1 piece=l0-6$SUFFIX $SEG_KEY"|"parakeet-enc/1 piece=l6-12$SUFFIX $SEG_KEY"|"parakeet-enc/1 piece=l12-18$SUFFIX $SEG_KEY")
+    MAXMB=340 SHAPES_IN="$SEG_IN" SHAPES_OUT="4,$BLOCK,1024" GRAPH=$PK_SEG ;;
+  "parakeet-enc/1 piece=l18-24$SUFFIX $SEG_KEY")
+    MAXMB=340 SHAPES_IN="$SEG_IN" SHAPES_OUT="4,$BLOCK,640"
     GRAPH="1464 1203 0:179 4:6 6:147 9:151 14:60 18:185 22:241 25:6 39:48 40:60 41:36 76:30 99:30 126:24" ;;
   *) echo "refusing '$KEY': only the Qwen3-ASR 0.6B/1.7B encoder windows and Parakeet-TDT 0.6B's encoder pieces compile safely on the phone" >&2; exit 2 ;;
 esac

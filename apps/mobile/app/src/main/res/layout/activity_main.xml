@@ -94,6 +94,14 @@
             android:layout_marginTop="4dp"
             android:textAppearance="@style/TextAppearance.Starling.Meta" />
 
+        <TextView
+            android:id="@+id/accelerator_status"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:textAppearance="@style/TextAppearance.Starling.Meta"
+            android:visibility="gone" />
+
         <!-- Filled by MainActivity.renderInstalledModels; hidden when none is installed. -->
         <TextView
             android:id="@+id/installed_models_heading"

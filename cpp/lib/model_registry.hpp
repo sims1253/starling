@@ -45,6 +45,10 @@ using ModelDecodeWordsFn = char * (*)(void * handle, const float * pcm, int64_t 
                                       starling_ggml_word ** words, int64_t * n_words,
                                       const char ** err_out);
 
+// Returns a static fast-engine status, or nullptr for the ggml backend.
+// May run concurrently with decode. Only read immutable or atomic fields.
+using ModelDescribeFn = const char * (*)(void * handle) noexcept;
+
 struct ModelDescriptor {
     starling_ggml_model kind;  // public enum value (starling_ggml.h)
     const char * slug;         // serve CLI/HTTP name ("parakeet", ...)
@@ -74,6 +78,7 @@ struct ModelDescriptor {
 
     // Word timestamps (issue #357). Null for engines without them.
     ModelDecodeWordsFn decode_words_fn = nullptr;
+    ModelDescribeFn describe_fn = nullptr;
 };
 
 // The table, one row per model in enum order. |out_n| receives the row count.

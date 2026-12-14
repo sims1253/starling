@@ -214,6 +214,26 @@ void test_parakeet() {
           "Parakeet: contract key (= export_parakeet.py piece_key)");
     check(parakeet_enc_artifact_name(0x0f2812c9375238b0ull, "sub") == "parakeet-enc-0f2812c9375238b0-sub.stnpu",
           "Parakeet: artifact name");
+    const auto live = parakeet_enc_pieces(24, kParakeetTpuLiveRows);
+    check(live == std::vector<std::string>{"sub", "l0-6-r156", "l6-12-r156", "l12-18-r156", "l18-24-r156"},
+          "Parakeet: live segments have distinct names and share sub");
+    check(parakeet_enc_pieces(24, 416) == pieces && parakeet_enc_pieces(24, 160).empty(),
+          "Parakeet: only supported windows");
+    check(parakeet_enc_key(live[0], 128, 1024, 24, 8, 4096, 9, 256, 640) ==
+              "parakeet-enc/1 piece=sub mels=128 chunk=26 rows=416 d=1024 L=24 H=8 ff=4096 ck=9 sc=256 jh=640",
+          "Parakeet: shared sub keeps its original contract");
+    check(parakeet_enc_key(live[1], 128, 1024, 24, 8, 4096, 9, 256, 640) ==
+              "parakeet-enc/1 piece=l0-6-r156 mels=128 chunk=26 rows=156 d=1024 L=24 H=8 ff=4096 ck=9 sc=256 jh=640",
+          "Parakeet: live contract key");
+    check(parakeet_enc_artifact_name(0x0f2812c9375238b0ull, live.back()) ==
+              "parakeet-enc-0f2812c9375238b0-l18-24-r156.stnpu",
+          "Parakeet: live artifact name");
+    for (size_t i = 1; i < live.size(); ++i) {
+        parakeet_enc_io(live[i], 128, 1024, 24, 640, in, out);
+        check(in == std::vector<uint64_t>{638976, 624, 624} &&
+                  out == std::vector<uint64_t>{i == 4 ? 399360u : 638976u},
+              "Parakeet: live segment I/O " + live[i]);
+    }
     for (auto& p : path) std::remove(p);
 }
 

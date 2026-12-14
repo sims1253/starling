@@ -22,6 +22,19 @@ template<class Model, class Tokenizer> struct EngineContext {
     int last_completion = 0;
 };
 
+// All fast-capable contexts keep the engine fixed from load to free.
+// A null result tells the registry to use the ggml device name.
+template<class Context>
+const char* fast_accelerator(void* handle) noexcept {
+#if defined(STARLING_HAVE_FAST)
+    const auto& fast = static_cast<Context*>(handle)->fast;
+    return fast ? fast->accelerator_status() : nullptr;
+#else
+    (void)handle;
+    return nullptr;
+#endif
+}
+
 // The error must outlive an unsuccessful load, whose context is destroyed.
 // Each engine's instantiation keeps its own thread-local error storage.
 template<class Context>

@@ -78,6 +78,7 @@ public:
                            const uint16_t* mel_bf16, int64_t mel_T, uint32_t budget,
                            std::vector<int32_t>& ids, bool& eos, std::string& err);
     std::string describe() const;
+    const char* accelerator_status() const noexcept;
 
     struct Impl;   // opaque; public only so the factories' helper can build one
 

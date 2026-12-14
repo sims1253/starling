@@ -138,6 +138,14 @@ Java_dev_starling_mobile_engine_StarlingNative_transcribeCancellable(
   return transcribe(env, handle, samples, sample_rate);
 }
 
+extern "C" JNIEXPORT jstring JNICALL
+Java_dev_starling_mobile_engine_StarlingNative_describe(JNIEnv* env, jclass,
+                                                        jlong handle) {
+  return toJString(env, starling_ggml_describe(
+                            reinterpret_cast<starling_ggml_ctx*>(handle)),
+                   /* owned = */ false);
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_dev_starling_mobile_engine_StarlingNative_free(JNIEnv*, jclass,
                                                     jlong handle) {

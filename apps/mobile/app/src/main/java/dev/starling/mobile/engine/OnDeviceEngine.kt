@@ -99,7 +99,10 @@ class OnDeviceEngine(
         fun loading(model: String) = Unit
 
         /** [model] is resident and warmed up. */
-        fun loaded(model: String) = Unit
+        fun loaded(model: String, accelerator: String? = null) = Unit
+
+        /** The resident handle's encoder after a use or asynchronous TPU setup. */
+        fun acceleratorChanged(accelerator: String) = Unit
 
         /** A load failed; [reason] is the user-facing explanation. */
         fun loadFailed(model: String?, reason: String) = Unit
@@ -836,7 +839,7 @@ class OnDeviceEngine(
             // Any other warmup failure is left to the first real request,
             // which reports its own error (the pre-#229 behavior).
         }
-        observer.loaded(modelFile.name)
+        observer.loaded(modelFile.name, acceleratorLocked())
         return null
     }
 
@@ -850,8 +853,21 @@ class OnDeviceEngine(
         try {
             return block()
         } finally {
+            refreshAccelerator()
             reportIdleLocked()
         }
+    }
+
+    /** Called on a worker. Holding the engine lock keeps the handle alive through JNI. */
+    fun refreshAccelerator() = synchronized(lock) {
+        if (handle != 0L) acceleratorLocked()?.let(observer::acceleratorChanged)
+    }
+
+    // Diagnostics are optional at ABI 12. An older JNI build may lack describe.
+    private fun acceleratorLocked(): String? = try {
+        StarlingNative.describe(handle)
+    } catch (_: UnsatisfiedLinkError) {
+        null
     }
 
     /**

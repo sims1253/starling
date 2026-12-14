@@ -9,6 +9,9 @@
 // exactly what the loaded models need ("missing" / "stale").
 #pragma once
 
+#include "encoder_contract.hpp"
+
+#include <atomic>
 #include <cstdint>
 #include <string>
 
@@ -16,7 +19,33 @@ namespace starling::npu {
 
 enum class PieceState { Ok, Missing, Stale, Error };
 
-// piece: "qwen3-asr-enc".
+// Shared by the setup worker and its engine. Readers never touch the
+// future, runtime lock, or mutable diagnostics. Every label has static lifetime.
+class EncoderStatus {
+public:
+    const char* get() const noexcept { return label_.load(std::memory_order_relaxed); }
+
+    void publish(PieceState state, uint32_t rows = 0) noexcept {
+        switch (state) {
+            case PieceState::Missing: label_ = "Vulkan GPU (TPU missing)"; break;
+            case PieceState::Stale:   label_ = "Vulkan GPU (TPU stale)"; break;
+            case PieceState::Error:   label_ = "Vulkan GPU (TPU error)"; break;
+            case PieceState::Ok:
+                label_ = rows == kParakeetTpuLiveRows ? "Vulkan GPU (TPU ready, 156f)" :
+                         rows == kParakeetTpuRows ? "Vulkan GPU (TPU ready, 416f)" : "Vulkan GPU (TPU ready)";
+                break;
+        }
+    }
+
+    void used(uint32_t rows = 0) noexcept {
+        label_ = rows == kParakeetTpuLiveRows ? "TPU (156f)" : rows == kParakeetTpuRows ? "TPU (416f)" : "TPU";
+    }
+
+private:
+    std::atomic<const char*> label_{"Vulkan GPU (TPU checking)"};
+};
+
+// piece: "qwen3-asr-enc" or "parakeet-enc".
 // model_hash: the artifact's model hash (names the artifact and the status
 // file); gguf: the GGUF file the engine loaded (where the compile script can
 // fetch it from, if the host has no copy).
