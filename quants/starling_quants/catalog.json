@@ -22,6 +22,7 @@
     {"id":"ark06-kds8-phone","model":"ark06","recipe":"ark06-kds8.recipe","status":"measured","requires_imatrix":true,"flags":[]},
     {"id":"ark-3b-q4k","model":"ark","recipe":"ark-3b-q4k.recipe","status":"measured","requires_imatrix":true,"flags":[]},
     {"id":"ark-3b-q5k","model":"ark","recipe":"ark-3b-q5k.recipe","status":"measured","requires_imatrix":true,"flags":[]},
+    {"id":"cohere2-nano-q4pw-q8-phone","model":"cohere2","recipe":"cohere2-nano-q4pw-q8.recipe","status":"experimental","requires_imatrix":true,"flags":["--f32-1d"]},
     {"id":"s1-mini-q4-k-m","model":"s1-mini","recipe":"s1-mini-q4_k_m.recipe","status":"experimental","requires_imatrix":true,"flags":[]}
   ]
 }
