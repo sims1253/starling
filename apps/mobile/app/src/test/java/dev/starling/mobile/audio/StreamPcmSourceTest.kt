@@ -81,4 +81,17 @@ class StreamPcmSourceTest {
         assertEquals(PcmSource.EOF, source.read(ByteArray(8), 8))
         assertEquals(2, polls)
     }
+
+    @Test
+    fun pollHangupReturnsCleanEofWithoutCallingRead() {
+        val neverReads = object : InputStream() {
+            override fun read(): Int = throw AssertionError("read should not be called after POLLHUP-only EOF")
+        }
+        val source = StreamPcmSource(
+            stream = neverReads,
+            closeHandle = {},
+            waitForReadable = { StreamPcmSource.POLL_EOF },
+        )
+        assertEquals(PcmSource.EOF, source.read(ByteArray(8), 8))
+    }
 }
