@@ -48,5 +48,10 @@ int main() {
         if (!check(768, 28, frames)) return 1;
     }
     if (!check(33, 16, 5) || !check(32, 17, 5)) return 1;
-    std::puts("PASS: Cohere BF16 projections match ggml");
+#if defined(__ANDROID__) && defined(__aarch64__)
+    const char* path = (getauxval(AT_HWCAP2) & HWCAP2_BF16) ? "arm64-bfdot" : "ggml-fallback";
+#else
+    const char* path = "ggml-fallback";
+#endif
+    std::printf("PASS: Cohere BF16 projections match ggml (%s)\n", path);
 }

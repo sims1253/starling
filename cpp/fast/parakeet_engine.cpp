@@ -408,13 +408,13 @@ private:
             for (;;) {
                 const uint32_t r0 = next_row_.fetch_add(kTileRows, std::memory_order_relaxed);
                 if (r0 >= total) break;
+                const uint32_t r1 = std::min(r0 + kTileRows, total);
                 if (r0 < job_N_) {
-                    const uint32_t r1 = std::min(r0 + kTileRows, job_N_);
-                    pk_gemv_slice(*job_W_, *job_x_, job_bias_, job_y_, r0, r1);
-                } else {
-                    const uint32_t b0 = r0 - job_N_;
-                    const uint32_t b1 = std::min(b0 + kTileRows, job_N2_);
-                    pk_gemv_slice(*job_W2_, *job_x2_, job_bias2_, job_y2_, b0, b1);
+                    pk_gemv_slice(*job_W_, *job_x_, job_bias_, job_y_, r0, std::min(r1, job_N_));
+                }
+                if (r1 > job_N_) {
+                    const uint32_t b0 = r0 > job_N_ ? r0 - job_N_ : 0;
+                    pk_gemv_slice(*job_W2_, *job_x2_, job_bias2_, job_y2_, b0, r1 - job_N_);
                 }
             }
         } else {
