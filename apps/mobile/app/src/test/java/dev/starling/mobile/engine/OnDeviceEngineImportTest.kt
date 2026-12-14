@@ -817,6 +817,27 @@ class OnDeviceEngineImportTest {
     }
 
     @Test
+    fun importsBothCohereSizesWithTheirDisplayNames() {
+        val directory = tempDir()
+        try {
+            val engine = OnDeviceEngine(directory)
+            for ((size, label) in listOf(768L to "Cohere Transcribe 2 Nano", 1280L to "Cohere Transcribe 2")) {
+                val bytes = ModelKindTest.gguf(
+                    "general.architecture" to "cohere2",
+                    uints = mapOf("cohere2.enc.hidden_size" to size),
+                )
+                val source = sparseModelFile(directory, "source.part", bytes)
+                val name = "model-$size.gguf"
+                val result = engine.importModel(source.inputStream(), name)
+                assertEquals(OnDeviceEngine.ImportResult.Imported(source.length(), name, label), result)
+                assertEquals(name, engine.activeModelName())
+            }
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
     fun everySpeechModelKindImportsAndAnS1TextModelDoesNot() {
         val directory = tempDir()
         try {
@@ -825,6 +846,7 @@ class OnDeviceEngineImportTest {
                 "moss_transcribe" to "MOSS-Transcribe",
                 "ark" to "ARK-ASR",
                 "granite" to "Granite Speech",
+                "cohere2" to "Cohere Transcribe 2",
                 "qwen3" to "Qwen3-ASR",
             )) {
                 val source = sparseModelFile(directory, "source.part", ggufBytes("general.architecture" to architecture))

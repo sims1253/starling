@@ -59,7 +59,11 @@ object GgufMetadata {
     private const val ARCHITECTURE_KEY = "general.architecture"
 
     /** u32 values retained from the KV section (model sizes, for display). */
-    private val RETAINED_UINT32_KEYS = setOf(ModelKind.ARK_HIDDEN_SIZE_KEY, ModelKind.QWEN3_HIDDEN_SIZE_KEY)
+    private val RETAINED_UINT32_KEYS = setOf(
+        ModelKind.ARK_HIDDEN_SIZE_KEY,
+        ModelKind.QWEN3_HIDDEN_SIZE_KEY,
+        ModelKind.COHERE2_HIDDEN_SIZE_KEY,
+    )
 
     /** The engine sizes the data section on this KV when present; it must be u32. */
     private const val ALIGNMENT_KEY = "general.alignment"

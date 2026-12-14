@@ -98,6 +98,26 @@ def test_llm_embedding_rejects_unlisted_types(quantize):
     assert "embedding recipe supports only" in error.value.stderr
 
 
+def test_cohere2_nano_recipe(quantize):
+    q4 = ["enc.blk.0.conv.pw1.weight", "enc.blk.23.conv.pw2.weight", "enc.blk.0.ffn1.up.weight"]
+    q8 = ["enc.sub.out.weight", "proj.weight", "dec.embed.weight", "dec.blk.1.ffn.up.weight",
+          "align.ctc.weight"]
+    tensors = {name: (64, 256) for name in q4 + q8}
+    tensors["enc.blk.0.conv.dw.weight"] = (256, 1, 9)
+
+    implicit, _ = quantize("cohere2", tensors, "default q4_0\n")
+    recipe = (ROOT / "quants/recipes/cohere2-nano-q4pw-q8.recipe").read_text()
+    explicit, _ = quantize("cohere2", tensors, recipe)
+    other, _ = quantize("qwen3", tensors, recipe)
+    for name in ("dec.embed.weight", "enc.blk.0.conv.pw1.weight", "enc.blk.23.conv.pw2.weight"):
+        assert implicit[name][0] == other[name][0] == TYPES.F32
+    for name in q4:
+        assert explicit[name] == (TYPES.Q4_0, (256, 64))
+    for name in q8:
+        assert explicit[name] == (TYPES.Q8_0, (256, 64))
+    assert explicit["enc.blk.0.conv.dw.weight"] == (TYPES.F32, (9, 1, 256))
+
+
 PARAKEET = {PW1: (512, 256, 1), "encoder.layers.0.feed_forward1.linear1.weight": (64, 256)}
 
 

@@ -212,12 +212,15 @@ const std::vector<OptIn>& opt_ins() {
          {GGML_TYPE_Q8_0, GGML_TYPE_F32}},
         {"moss_transcribe", "^llm\\.embed\\.weight$", "embedding", kEmbedTypes},
         {"qwen3", "^llm\\.embed\\.weight$", "embedding", kEmbedTypes},
+        {"cohere2", "^dec\\.embed\\.weight$", "embedding", kEmbedTypes},
         {"granite", "^llm\\.embed\\.weight$", "embedding", kEmbedTypes},
         {"ark", "^llm\\.embed\\.weight$", "embedding", kEmbedTypes},
         {"voxtral", "^llm\\.embed\\.weight$", "embedding", kEmbedTypes},
         {"moss_transcribe", "^enc\\.conv_out\\.weight$", "linear", kLinearTypes},
         {"granite", "^enc\\.blk\\.[0-9]+\\.conv_(up|down)\\.weight$", "linear",
          kLinearTypes},
+        // The Cohere converter already squeezes the unit kernel dimension.
+        {"cohere2", "^enc\\.blk\\.[0-9]+\\.conv\\.pw[12]\\.weight$", "linear", kLinearTypes},
         // Conformer pointwise convs: ~27 % of a q4 Parakeet file at F16.
         // Q4_0/Q8_0 map losslessly onto the phone fast engine's W4/W8.
         {"parakeet_tdt", "^encoder\\.layers\\.[0-9]+\\.conv\\.pointwise_conv[12]\\.weight$",

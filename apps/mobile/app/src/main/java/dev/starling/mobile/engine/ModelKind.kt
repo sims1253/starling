@@ -40,6 +40,7 @@ enum class ModelKind(
 
     // Likewise for Qwen3-ASR-0.6B and the QWEN3_06 alias.
     QWEN3(7, "Qwen3-ASR", LLM_DECODER_WORKING_SET_BYTES),
+    COHERE2(13, "Cohere Transcribe 2", LLM_DECODER_WORKING_SET_BYTES),
     ;
 
     /** Free memory a load of a [modelBytes] file of this kind asks for (see [workingSetBytes]). */
@@ -58,6 +59,7 @@ enum class ModelKind(
         /** u32 metadata values [detect] reads to tell model sizes apart (retained by [GgufMetadata]). */
         const val ARK_HIDDEN_SIZE_KEY = "ark.llm.hidden_size"
         const val QWEN3_HIDDEN_SIZE_KEY = "qwen3.llm.hidden_size"
+        const val COHERE2_HIDDEN_SIZE_KEY = "cohere2.enc.hidden_size"
 
         private const val ARCHITECTURE_KEY = "general.architecture"
 
@@ -70,6 +72,7 @@ enum class ModelKind(
             "ark" to ARK,
             "granite" to GRANITE,
             "qwen3" to QWEN3,
+            "cohere2" to COHERE2,
         )
 
         /**
@@ -98,7 +101,7 @@ enum class ModelKind(
             return Detection.Unsupported("This GGUF ($shown) is not a supported speech model.")
         }
 
-        /** [kind]'s label with its size, for the two kinds whose sizes share an engine. */
+        /** [kind]'s label with its size for models that share an engine. */
         private fun displayName(kind: ModelKind, uints: Map<String, Long>): String = when (kind) {
             ARK -> when (uints[ARK_HIDDEN_SIZE_KEY]) {
                 2048L -> "${kind.label} 3B"
@@ -110,6 +113,7 @@ enum class ModelKind(
                 1024L -> "${kind.label} 0.6B"
                 else -> kind.label
             }
+            COHERE2 -> if (uints[COHERE2_HIDDEN_SIZE_KEY] == 768L) "${kind.label} Nano" else kind.label
             else -> kind.label
         }
     }

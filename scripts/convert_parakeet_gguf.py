@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Convert nvidia/parakeet-tdt-0.6b-v3 to Starling GGUF.
+"""Convert Parakeet TDT checkpoints to Starling GGUF.
 
 Parakeet-tdt is a FastConformer + TDT (token-and-duration transducer) model.
 Unlike the Whisper-mel models (moss, ark, qwen3), parakeet has its own mel
@@ -25,6 +25,9 @@ Usage::
         --model-id nvidia/parakeet-tdt-0.6b-v3 \\
         --output models/parakeet-tdt-0.6b-v3-bf16-exact.gguf
 
+For ``--model-id moondream/parakeet-ultra``, the converter defaults to F16
+and uses the NVIDIA v3 processor for the mel frontend and tokenizer.
+
 The ConwayResearch Bark 3.0 family are fine-tunes of the same architecture.
 Bark 3.0 Pro is a stock safetensors checkpoint (``--model-id
 ConwayResearch/Underdog-Bark-3.0-Pro``, bf16 exact). Bark 3.0, Plus and Clean
@@ -43,7 +46,6 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import torch
 
 try:
     import gguf
@@ -52,6 +54,7 @@ except ImportError:
 
 REPO = Path(__file__).resolve().parents[1]
 DEFAULT_MODEL_ID = "nvidia/parakeet-tdt-0.6b-v3"
+ULTRA_MODEL_ID = "moondream/parakeet-ultra"
 DEFAULT_OUTPUT = REPO / "models" / "parakeet-tdt-0.6b-v3-bf16-exact.gguf"
 
 # ---------------------------------------------------------------------------
@@ -72,6 +75,11 @@ def map_key(src: str) -> str | None:
     s = src
     if s.startswith("model."):
         s = s[len("model."):]
+
+    # Keep BatchNorm running statistics, but drop the training counter before
+    # the conformer mapping. Ultra's auxiliary VAD head is unused by TDT.
+    if s.endswith(".num_batches_tracked") or s.startswith("vad_head."):
+        return None
 
     # ---- subsampling (ConvSubsampler) ----
     # transformers: encoder.pre_encoder.conv_layers.model.{i}.weight
@@ -193,12 +201,6 @@ def map_key(src: str) -> str | None:
         return "joint.enc." + s[len("encoder_projector."):]
     if s.startswith("encoder.proj."):
         return "joint.enc." + s[len("encoder.proj."):]
-
-    # ---- known non-weight keys to skip ----
-    # Actually, running_mean/var ARE needed for batch_norm. Don't skip them.
-    # Only skip num_batches_tracked.
-    if s.endswith(".num_batches_tracked"):
-        return None
 
     # If it starts with known prefixes but we couldn't map it, raise.
     if any(s.startswith(p) for p in ("encoder.", "decoder.", "joint.")):
@@ -379,9 +381,9 @@ def extract_tokenizer_pieces(processor: Any) -> list[str]:
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
-def main() -> int:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(
-        description="Convert nvidia/parakeet-tdt-0.6b-v3 to Starling GGUF.")
+        description="Convert Parakeet TDT checkpoints to Starling GGUF.")
     ap.add_argument("--model-id", default=DEFAULT_MODEL_ID,
                     help=f"HuggingFace model id (default: {DEFAULT_MODEL_ID})")
     ap.add_argument("--output", type=Path, default=DEFAULT_OUTPUT,
@@ -389,19 +391,28 @@ def main() -> int:
     ap.add_argument("--bark", type=Path, default=None,
                     help="Read weights and config from a ConwayResearch model.bark "
                          "file instead of --model-id (processor from --processor-id)")
-    ap.add_argument("--processor-id", default=DEFAULT_MODEL_ID,
-                    help="HuggingFace id for the mel frontend + tokenizer when using --bark "
-                         f"(default: {DEFAULT_MODEL_ID}; the Bark fine-tunes keep its tokenizer)")
+    ap.add_argument("--processor-id",
+                    help="HuggingFace id for the mel frontend + tokenizer "
+                         f"(default: {DEFAULT_MODEL_ID} for Ultra and Bark, otherwise --model-id)")
     ap.add_argument("--dtype", choices=["bf16", "f16", "f32"], default=None,
                     help="Linear weight dtype: bf16 (default, byte-exact for bf16 "
-                         "checkpoints), f16 (default with --bark: exact for fp16-valued "
+                         "checkpoints), f16 (default for Ultra and --bark: exact for fp16-valued "
                          "weights; tensors that do not round-trip stay F32) or f32")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
+    ultra = args.model_id == ULTRA_MODEL_ID
+    if args.processor_id is None:
+        bark = args.bark is not None or args.model_id.startswith("ConwayResearch/Underdog-Bark-")
+        args.processor_id = DEFAULT_MODEL_ID if ultra or bark else args.model_id
     if args.dtype is None:
-        args.dtype = "f16" if args.bark is not None else "bf16"
+        args.dtype = "f16" if ultra or args.bark is not None else "bf16"
     elif args.bark is not None and args.dtype == "bf16":
         sys.exit("--bark weights are fp16 levels, which bf16 rounds: use --dtype f16 (the default) or f32")
+    return args
 
+
+def main() -> int:
+    args = parse_args()
+    import torch
     from transformers import AutoModelForTDT, AutoProcessor
 
     if args.bark is not None:
@@ -414,13 +425,12 @@ def main() -> int:
         bark_sd, bark_config = read_bark(args.bark)
         state_dict = {k: torch.from_numpy(v) for k, v in bark_sd.items()}
         config = ParakeetTDTConfig.from_dict(bark_config)
-        processor = AutoProcessor.from_pretrained(args.processor_id)
     else:
         print(f"[convert_parakeet] loading {args.model_id} via transformers ...")
         model = AutoModelForTDT.from_pretrained(args.model_id)
-        processor = AutoProcessor.from_pretrained(args.model_id)
         config = model.config
         state_dict = model.state_dict()
+    processor = AutoProcessor.from_pretrained(args.processor_id)
     print(f"[convert_parakeet] state_dict has {len(state_dict)} tensors")
 
     # Extract mel filterbank + window.
