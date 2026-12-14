@@ -14,6 +14,7 @@ import android.view.inputmethod.InputContentInfo
 import dev.starling.mobile.processing.InsertionBoundary.Change
 import dev.starling.mobile.ui.BoundaryDelivery
 import dev.starling.mobile.ui.EditorField
+import java.util.Locale
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -195,6 +196,11 @@ class BoundaryDeliveryTest {
             policy = BoundaryDelivery.Policy.PRESERVE_CASE,
         )
         assertEquals(" Termin", liveAdjusted)
+
+        assertEquals(BoundaryDelivery.Policy.PRESERVE_CASE, BoundaryDelivery.policyForLocale(Locale.GERMAN, verbatim = false))
+        assertEquals(BoundaryDelivery.Policy.PRESERVE_CASE, BoundaryDelivery.policyForLocale(Locale.GERMANY, verbatim = false))
+        assertEquals(BoundaryDelivery.Policy.STANDARD, BoundaryDelivery.policyForLocale(Locale.ENGLISH, verbatim = false))
+        assertEquals(BoundaryDelivery.Policy.VERBATIM, BoundaryDelivery.policyForLocale(Locale.GERMAN, verbatim = true))
     }
 
     @Test

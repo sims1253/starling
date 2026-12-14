@@ -153,6 +153,7 @@ jobs:
             device_cache_clear_test greedy_termination_test tdt_graph_budget_test \
             tdt_slice_argmax_test \
             speculative_verifier_test s1_copy_draft_test \
+            cohere2_abort_test accelerator_status_test \
             host_conv_test npu_artifact_test npu_fingerprint_test npu_provenance_test
 
       - name: Quantizer storage and recipe regressions
@@ -178,7 +179,8 @@ jobs:
           for t in device_cache_clear_test greedy_termination_test tdt_graph_budget_test \
                    tdt_slice_argmax_test \
                    speculative_verifier_test granite_ctc_proposer_test \
-                   granite_ctc_entry_test s1_copy_draft_test; do
+                   granite_ctc_entry_test s1_copy_draft_test \
+                   cohere2_abort_test accelerator_status_test; do
             "./build/$t"
           done
 

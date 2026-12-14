@@ -61,4 +61,24 @@ class StreamPcmSourceTest {
         assertTrue(stream.closed)
         assertEquals(PcmSource.EOF, source.read(ByteArray(8), 8))
     }
+
+    @Test
+    fun stalledWriterUnblocksOnPollTimeoutWhenStopped() {
+        var polls = 0
+        lateinit var source: StreamPcmSource
+        val neverReturnsStream = object : InputStream() {
+            override fun read(): Int = throw AssertionError("read should not block before poll signals readiness")
+        }
+        source = StreamPcmSource(
+            stream = neverReturnsStream,
+            closeHandle = {},
+            waitForReadable = {
+                polls += 1
+                if (polls == 2) source.stop()
+                0
+            },
+        )
+        assertEquals(PcmSource.EOF, source.read(ByteArray(8), 8))
+        assertEquals(2, polls)
+    }
 }

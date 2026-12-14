@@ -47,6 +47,7 @@ import dev.starling.mobile.transcription.TakeRecorder
 import dev.starling.mobile.ui.BoundaryDelivery
 import dev.starling.mobile.ui.EditorField
 import dev.starling.mobile.ui.InputTargetGuard
+import java.util.Locale
 
 /**
  * Lightweight voice keyboard. Two text paths exist, both guarded by the
@@ -517,7 +518,12 @@ class VoiceInputService : InputMethodService() {
                         if (!current.composing) {
                             current.liveBoundary = if (verbatim) null else BoundaryDelivery.context(connection, current.field)
                         }
-                        val composed = BoundaryDelivery.adjust(shown, current.liveBoundary, verbatim)
+                        val composed = BoundaryDelivery.adjust(
+                            shown,
+                            current.liveBoundary,
+                            verbatim,
+                            policy = BoundaryDelivery.policyForLocale(Locale.getDefault(), verbatim),
+                        )
                         connection.setComposingText(composed, 1)
                         current.composing = composed.isNotEmpty()
                         current.composedText = composed
@@ -722,6 +728,7 @@ class VoiceInputService : InputMethodService() {
             verbatim,
             composing = current.composedText.takeIf { current.composing },
             anchored = !current.composing || if (text.isEmpty()) emptyCommitSafe else cursorAtComposingEnd,
+            policy = BoundaryDelivery.policyForLocale(Locale.getDefault(), verbatim),
         )
         if (result.skipped == BoundaryDelivery.Skip.UNREADABLE || result.skipped == BoundaryDelivery.Skip.CURSOR_MOVED) {
             // The reason only; the field's text is never logged.

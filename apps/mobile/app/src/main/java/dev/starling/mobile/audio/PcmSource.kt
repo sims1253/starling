@@ -2,6 +2,10 @@ package dev.starling.mobile.audio
 
 import android.media.AudioRecord
 import android.os.ParcelFileDescriptor
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
+import android.system.StructPollfd
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
@@ -39,10 +43,19 @@ internal interface PcmSource {
  * read end of a keyboard's `ParcelFileDescriptor.createReliablePipe()`).
  * Preserves 2-byte PCM16 sample alignment across arbitrary stream chunk
  * boundaries and translates clean stream closure into [PcmSource.EOF].
+ *
+ * When [waitForReadable] is provided (always set for Android pipe FDs via
+ * `Os.poll`), reads wait in bounded slices and recheck [stopped], so [stop]
+ * unblocks promptly even if a stalled writer never closes the write end.
  */
 internal class StreamPcmSource(
     private val stream: InputStream,
     private val closeHandle: () -> Unit = { runCatching { stream.close() } },
+    /**
+     * Polls briefly for readability or hangup: returns `> 0` when ready to
+     * read, `0` on poll timeout (recheck [stopped]), or `< 0` on error.
+     */
+    private val waitForReadable: (() -> Int)? = null,
 ) : PcmSource {
     @Volatile
     private var stopped = false
@@ -55,6 +68,14 @@ internal class StreamPcmSource(
         if (stopped) return PcmSource.EOF
         val limit = minOf(buffer.size, count)
         if (limit < WavWriter.BYTES_PER_SAMPLE) return 0
+        if (waitForReadable != null) {
+            while (!stopped) {
+                val ready = waitForReadable.invoke()
+                if (ready > 0) break
+                if (ready < 0) return if (stopped) PcmSource.EOF else AudioRecord.ERROR_INVALID_OPERATION
+            }
+            if (stopped) return PcmSource.EOF
+        }
         var offset = 0
         if (hasCarry) {
             buffer[0] = carryByte
@@ -90,9 +111,27 @@ internal class StreamPcmSource(
     }
 
     companion object {
+        private const val POLL_TIMEOUT_MS = 50
+
         fun fromParcelFileDescriptor(pfd: ParcelFileDescriptor): StreamPcmSource {
+            val fd = pfd.fileDescriptor
             val stream = ParcelFileDescriptor.AutoCloseInputStream(pfd)
-            return StreamPcmSource(stream) { runCatching { stream.close() } }
+            val pollEvents = (OsConstants.POLLIN or OsConstants.POLLHUP or OsConstants.POLLERR).toShort()
+            return StreamPcmSource(
+                stream = stream,
+                closeHandle = { runCatching { stream.close() } },
+                waitForReadable = {
+                    val p = StructPollfd().apply {
+                        this.fd = fd
+                        events = pollEvents
+                    }
+                    try {
+                        Os.poll(arrayOf(p), POLL_TIMEOUT_MS)
+                    } catch (e: ErrnoException) {
+                        if (e.errno == OsConstants.EINTR) 0 else -1
+                    }
+                },
+            )
         }
     }
 }

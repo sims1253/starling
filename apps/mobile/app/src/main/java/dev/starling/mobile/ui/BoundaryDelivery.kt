@@ -2,6 +2,7 @@ package dev.starling.mobile.ui
 
 import android.view.inputmethod.InputConnection
 import dev.starling.mobile.processing.InsertionBoundary
+import java.util.Locale
 
 /**
  * One delivery of dictated text into the focused field with the
@@ -30,6 +31,13 @@ object BoundaryDelivery {
         STANDARD,
         PRESERVE_CASE,
         VERBATIM,
+    }
+
+    /** Selects the default delivery policy for [locale] (German preserves noun case). */
+    fun policyForLocale(locale: Locale, verbatim: Boolean): Policy = when {
+        verbatim -> Policy.VERBATIM
+        locale.language.equals("de", ignoreCase = true) -> Policy.PRESERVE_CASE
+        else -> Policy.STANDARD
     }
 
     /** Why the rules were not applied. */
