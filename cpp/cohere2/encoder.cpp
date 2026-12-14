@@ -3,6 +3,7 @@
 // word-boundary head).
 #include "encoder.hpp"
 
+#include "bf16.hpp"
 #include "lib/graph_helpers.hpp"
 #include "runtime/backend.hpp"
 #include "runtime/graph.hpp"
@@ -87,7 +88,7 @@ ggml_tensor* clone_dev_leaf(ggml_context* ctx, ggml_tensor* src) {
 inline ggml_tensor* linear_f32(ggml_context* c, const ModelLoader& ml, ggml_tensor* x,
                                const std::string& base, bool bias) {
     ggml_tensor* w = lib::weight(c, ml, base + ".weight");
-    ggml_tensor* y = ggml_mul_mat(c, w, x);
+    ggml_tensor* y = projection_matmul(c, w, x);
     if (bias) y = ggml_add(c, y, lib::f32(c, lib::weight(c, ml, base + ".bias")));
     return y;
 }
@@ -95,7 +96,7 @@ inline ggml_tensor* linear_f32(ggml_context* c, const ModelLoader& ml, ggml_tens
 inline ggml_tensor* linear_nobias_f32(ggml_context* c, const ModelLoader& ml,
                                       ggml_tensor* x, const std::string& weight_name) {
     ggml_tensor* w = lib::weight(c, ml, weight_name);
-    return ggml_mul_mat(c, w, x);
+    return projection_matmul(c, w, x);
 }
 
 inline ggml_tensor* rms_f32(ggml_context* c, const ModelLoader& ml, ggml_tensor* x,
