@@ -41,6 +41,10 @@ class TakeRecorder internal constructor(
                 attributionContext: Context?, output: File, chunks: AudioChunkListener?, ended: () -> Unit,
                 diskWarned: Boolean, diskLow: (Long) -> Unit, source: PcmSource?,
             ) = audio.start(attributionContext ?: context, output, chunks, ended, diskWarned, diskLow, source)
+            override fun start(
+                attributionContext: Context?, output: File, chunks: AudioChunkListener?, ended: () -> Unit,
+                diskWarned: Boolean, diskLow: (Long) -> Unit, source: PcmSource?, inputEnded: (() -> Unit)?,
+            ) = audio.start(attributionContext ?: context, output, chunks, ended, diskWarned, diskLow, source, inputEnded)
             override fun stop(done: (CaptureResult) -> Unit) = audio.stop(done)
         },
     )
@@ -85,6 +89,7 @@ class TakeRecorder internal constructor(
             diskWarned,
             { minutes -> if (active === take && take.capturing) onDiskLow(minutes) },
             source,
+            session?.let { it::endInput },
         )
         if (error != null) {
             session?.close()
@@ -200,6 +205,11 @@ class TakeRecorder internal constructor(
             attributionContext: Context?, output: File, chunks: AudioChunkListener?, ended: () -> Unit,
             diskWarned: Boolean, diskLow: (Long) -> Unit, source: PcmSource? = null,
         ): String?
+        fun start(
+            attributionContext: Context?, output: File, chunks: AudioChunkListener?, ended: () -> Unit,
+            diskWarned: Boolean, diskLow: (Long) -> Unit, source: PcmSource? = null,
+            inputEnded: (() -> Unit)?,
+        ): String? = start(attributionContext, output, chunks, ended, diskWarned, diskLow, source)
         fun stop(done: (CaptureResult) -> Unit)
     }
 

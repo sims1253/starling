@@ -26,13 +26,28 @@
 #endif
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <future>
+#include <limits>
 #include <map>
+#include <mutex>
+#include <thread>
+
+#if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
+#include <arm_neon.h>
+#include <sys/auxv.h>
+#ifndef HWCAP_ASIMDDP
+#define HWCAP_ASIMDDP (1 << 20)
+#endif
+#define PK_HAVE_NEON 1
+#endif
 
 namespace starling::fast {
 
@@ -65,6 +80,7 @@ struct Layer {
 // The opened TPU pieces: the subsampling chunk and the conformer segments.
 struct PkTpu {
     uint32_t tpu_rows = 0;
+    bool chained = false;   // segs[i>0] share segs[i-1]'s output AHWB and segs[0]'s mask AHWBs zero-copy
     std::unique_ptr<npu::TpuModel> sub;
     std::vector<std::unique_ptr<npu::TpuModel>> segs;
 };
@@ -74,6 +90,417 @@ struct PkTpuResult {
     std::string message;
 };
 #endif
+
+// ---- Multi-threaded TDT decoder kernels (4-thread GEMV + fused argmax + NEON LSTM) ----
+void pk_cpu_relax() {
+#if defined(__aarch64__)
+    asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+    asm volatile("pause" ::: "memory");
+#endif
+}
+
+#if defined(PK_HAVE_NEON)
+bool pk_have_dotprod() {
+    static const bool ok = (getauxval(AT_HWCAP) & HWCAP_ASIMDDP) != 0;
+    return ok;
+}
+
+// Fast NEON expf (Cephes/Estrin degree-5 polynomial on [-ln2/2, ln2/2], max rel err < 1e-6).
+inline float32x4_t pk_exp_f32x4(float32x4_t x) {
+    x = vmaxq_f32(vminq_f32(x, vdupq_n_f32(88.37626266f)), vdupq_n_f32(-87.33654475f));
+    const float32x4_t log2e = vdupq_n_f32(1.4426950408889634f);
+    const float32x4_t n = vrndnq_f32(vmulq_f32(x, log2e));
+    // Cody-Waite range reduction: r = x - n * ln2
+    float32x4_t r = vmlsq_f32(x, n, vdupq_n_f32(0.693359375f));
+    r = vmlaq_f32(r, n, vdupq_n_f32(2.12194440e-4f));
+    float32x4_t p = vdupq_n_f32(1.9875691500e-4f);
+    p = vmlaq_f32(vdupq_n_f32(1.3981999507e-3f), p, r);
+    p = vmlaq_f32(vdupq_n_f32(8.3334519073e-3f), p, r);
+    p = vmlaq_f32(vdupq_n_f32(4.1665795894e-2f), p, r);
+    p = vmlaq_f32(vdupq_n_f32(1.6666665459e-1f), p, r);
+    p = vmlaq_f32(vdupq_n_f32(5.0000001201e-1f), p, r);
+    const float32x4_t y = vaddq_f32(vmlaq_f32(r, vmulq_f32(r, r), p), vdupq_n_f32(1.0f));
+    const int32x4_t pow2n = vshlq_n_s32(vaddq_s32(vcvtq_s32_f32(n), vdupq_n_s32(127)), 23);
+    return vmulq_f32(y, vreinterpretq_f32_s32(pow2n));
+}
+
+inline float32x4_t pk_sigm_f32x4(float32x4_t x) {
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    return vdivq_f32(one, vaddq_f32(one, pk_exp_f32x4(vnegq_f32(x))));
+}
+
+inline float32x4_t pk_tanh_f32x4(float32x4_t x) {
+    // tanh(x) = 2 * sigmoid(2x) - 1, clamped to avoid overflow in 2x.
+    const float32x4_t xc = vmaxq_f32(vminq_f32(x, vdupq_n_f32(10.0f)), vdupq_n_f32(-10.0f));
+    const float32x4_t s = pk_sigm_f32x4(vaddq_f32(xc, xc));
+    return vsubq_f32(vaddq_f32(s, s), vdupq_n_f32(1.0f));
+}
+
+__attribute__((target("dotprod")))
+void pk_gemv_sdot(const CpuQ8& W, const cpu::QVec& x, const float* bias, float* y,
+                  uint32_t r0, uint32_t r1) {
+    const uint32_t K = W.K, G = K / 32;
+    const int8_t* xq = x.q.data();
+    const float* xs = x.s.data();
+    uint32_t n = r0;
+    for (; n + 4 <= r1; n += 4) {
+        float32x4_t acc4 = vdupq_n_f32(0.0f);
+        const int8_t* w0 = W.q.data() + (size_t)(n + 0) * K;
+        const int8_t* w1 = W.q.data() + (size_t)(n + 1) * K;
+        const int8_t* w2 = W.q.data() + (size_t)(n + 2) * K;
+        const int8_t* w3 = W.q.data() + (size_t)(n + 3) * K;
+        const float* ws0 = W.s.data() + (size_t)(n + 0) * G;
+        const float* ws1 = W.s.data() + (size_t)(n + 1) * G;
+        const float* ws2 = W.s.data() + (size_t)(n + 2) * G;
+        const float* ws3 = W.s.data() + (size_t)(n + 3) * G;
+        for (uint32_t g = 0; g < G; ++g) {
+            const int8x16_t x0 = vld1q_s8(xq + g * 32);
+            const int8x16_t x1 = vld1q_s8(xq + g * 32 + 16);
+            int32x4_t d0 = vdotq_s32(vdupq_n_s32(0), vld1q_s8(w0 + g * 32), x0);
+            d0 = vdotq_s32(d0, vld1q_s8(w0 + g * 32 + 16), x1);
+            int32x4_t d1 = vdotq_s32(vdupq_n_s32(0), vld1q_s8(w1 + g * 32), x0);
+            d1 = vdotq_s32(d1, vld1q_s8(w1 + g * 32 + 16), x1);
+            int32x4_t d2 = vdotq_s32(vdupq_n_s32(0), vld1q_s8(w2 + g * 32), x0);
+            d2 = vdotq_s32(d2, vld1q_s8(w2 + g * 32 + 16), x1);
+            int32x4_t d3 = vdotq_s32(vdupq_n_s32(0), vld1q_s8(w3 + g * 32), x0);
+            d3 = vdotq_s32(d3, vld1q_s8(w3 + g * 32 + 16), x1);
+            // Horizontal sum of each row's 4 int32 lanes into a single 4-row vector.
+            const int32x4_t s01 = vpaddq_s32(d0, d1);
+            const int32x4_t s23 = vpaddq_s32(d2, d3);
+            const int32x4_t s4 = vpaddq_s32(s01, s23);
+            const float wsf[4] = {ws0[g], ws1[g], ws2[g], ws3[g]};
+            const float32x4_t scale4 = vmulq_n_f32(vld1q_f32(wsf), xs[g]);
+            acc4 = vmlaq_f32(acc4, vcvtq_f32_s32(s4), scale4);
+        }
+        if (bias) acc4 = vaddq_f32(acc4, vld1q_f32(bias + n));
+        vst1q_f32(y + n, acc4);
+    }
+    for (; n < r1; ++n) {
+        float32x4_t acc = vdupq_n_f32(0);
+        const int8_t* w = W.q.data() + (size_t)n * K;
+        const float* ws = W.s.data() + (size_t)n * G;
+        for (uint32_t g = 0; g < G; ++g) {
+            int32x4_t d = vdotq_s32(vdupq_n_s32(0), vld1q_s8(w + g * 32), vld1q_s8(xq + g * 32));
+            d = vdotq_s32(d, vld1q_s8(w + g * 32 + 16), vld1q_s8(xq + g * 32 + 16));
+            acc = vmlaq_n_f32(acc, vcvtq_f32_s32(d), ws[g] * xs[g]);
+        }
+        y[n] = vaddvq_f32(acc) + (bias ? bias[n] : 0.0f);
+    }
+}
+
+__attribute__((target("dotprod")))
+void pk_gemv_argmax_sdot(const CpuQ8& W, const cpu::QVec& x, const float* bias,
+                         uint32_t r0, uint32_t r1, float& best_val, int& best_idx) {
+    const uint32_t K = W.K, G = K / 32;
+    const int8_t* xq = x.q.data();
+    const float* xs = x.s.data();
+    float bv = -std::numeric_limits<float>::infinity();
+    int bi = (int)r0;
+    uint32_t n = r0;
+    for (; n + 4 <= r1; n += 4) {
+        float32x4_t acc4 = vdupq_n_f32(0.0f);
+        const int8_t* w0 = W.q.data() + (size_t)(n + 0) * K;
+        const int8_t* w1 = W.q.data() + (size_t)(n + 1) * K;
+        const int8_t* w2 = W.q.data() + (size_t)(n + 2) * K;
+        const int8_t* w3 = W.q.data() + (size_t)(n + 3) * K;
+        const float* ws0 = W.s.data() + (size_t)(n + 0) * G;
+        const float* ws1 = W.s.data() + (size_t)(n + 1) * G;
+        const float* ws2 = W.s.data() + (size_t)(n + 2) * G;
+        const float* ws3 = W.s.data() + (size_t)(n + 3) * G;
+        for (uint32_t g = 0; g < G; ++g) {
+            const int8x16_t x0 = vld1q_s8(xq + g * 32);
+            const int8x16_t x1 = vld1q_s8(xq + g * 32 + 16);
+            int32x4_t d0 = vdotq_s32(vdupq_n_s32(0), vld1q_s8(w0 + g * 32), x0);
+            d0 = vdotq_s32(d0, vld1q_s8(w0 + g * 32 + 16), x1);
+            int32x4_t d1 = vdotq_s32(vdupq_n_s32(0), vld1q_s8(w1 + g * 32), x0);
+            d1 = vdotq_s32(d1, vld1q_s8(w1 + g * 32 + 16), x1);
+            int32x4_t d2 = vdotq_s32(vdupq_n_s32(0), vld1q_s8(w2 + g * 32), x0);
+            d2 = vdotq_s32(d2, vld1q_s8(w2 + g * 32 + 16), x1);
+            int32x4_t d3 = vdotq_s32(vdupq_n_s32(0), vld1q_s8(w3 + g * 32), x0);
+            d3 = vdotq_s32(d3, vld1q_s8(w3 + g * 32 + 16), x1);
+            const int32x4_t s01 = vpaddq_s32(d0, d1);
+            const int32x4_t s23 = vpaddq_s32(d2, d3);
+            const int32x4_t s4 = vpaddq_s32(s01, s23);
+            const float wsf[4] = {ws0[g], ws1[g], ws2[g], ws3[g]};
+            const float32x4_t scale4 = vmulq_n_f32(vld1q_f32(wsf), xs[g]);
+            acc4 = vmlaq_f32(acc4, vcvtq_f32_s32(s4), scale4);
+        }
+        if (bias) acc4 = vaddq_f32(acc4, vld1q_f32(bias + n));
+        float vals[4];
+        vst1q_f32(vals, acc4);
+        if (vals[0] > bv) { bv = vals[0]; bi = (int)(n + 0); }
+        if (vals[1] > bv) { bv = vals[1]; bi = (int)(n + 1); }
+        if (vals[2] > bv) { bv = vals[2]; bi = (int)(n + 2); }
+        if (vals[3] > bv) { bv = vals[3]; bi = (int)(n + 3); }
+    }
+    for (; n < r1; ++n) {
+        float32x4_t acc = vdupq_n_f32(0);
+        const int8_t* w = W.q.data() + (size_t)n * K;
+        const float* ws = W.s.data() + (size_t)n * G;
+        for (uint32_t g = 0; g < G; ++g) {
+            int32x4_t d = vdotq_s32(vdupq_n_s32(0), vld1q_s8(w + g * 32), vld1q_s8(xq + g * 32));
+            d = vdotq_s32(d, vld1q_s8(w + g * 32 + 16), vld1q_s8(xq + g * 32 + 16));
+            acc = vmlaq_n_f32(acc, vcvtq_f32_s32(d), ws[g] * xs[g]);
+        }
+        const float v = vaddvq_f32(acc) + (bias ? bias[n] : 0.0f);
+        if (v > bv) { bv = v; bi = (int)n; }
+    }
+    best_val = bv;
+    best_idx = bi;
+}
+#endif
+
+void pk_gemv_slice(const CpuQ8& W, const cpu::QVec& x, const float* bias, float* y, uint32_t r0, uint32_t r1) {
+#if defined(PK_HAVE_NEON)
+    if (pk_have_dotprod()) {
+        pk_gemv_sdot(W, x, bias, y, r0, r1);
+        return;
+    }
+#endif
+    cpu::gemv(W, x, bias, y, r0, r1);
+}
+
+void pk_gemv_argmax_slice(const CpuQ8& W, const cpu::QVec& x, const float* bias,
+                          uint32_t r0, uint32_t r1, float& best_val, int& best_idx) {
+#if defined(PK_HAVE_NEON)
+    if (pk_have_dotprod()) {
+        pk_gemv_argmax_sdot(W, x, bias, r0, r1, best_val, best_idx);
+        return;
+    }
+#endif
+    std::vector<float> tmp(r1 - r0);
+    cpu::gemv(W, x, bias, tmp.data() - r0, r0, r1);
+    float bv = tmp[0];
+    int bi = (int)r0;
+    for (uint32_t i = 1; i < r1 - r0; ++i) {
+        if (tmp[i] > bv) { bv = tmp[i]; bi = (int)(r0 + i); }
+    }
+    best_val = bv;
+    best_idx = bi;
+}
+
+class TdtPool {
+public:
+    static constexpr uint32_t kMaxThreads = 4;
+    static constexpr uint32_t kMaxWorkers = kMaxThreads - 1;
+
+    ~TdtPool() {
+        if (!started_) return;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            active_ = true;
+        }
+        seq_.store(kPoison, std::memory_order_seq_cst);
+        cv_.notify_all();
+        for (uint32_t i = 0; i < n_workers_; ++i)
+            if (workers_[i].joinable()) workers_[i].join();
+    }
+
+    void begin_decode() {
+        ensure_started();
+        if (n_workers_ == 0) return;
+        active_.store(true, std::memory_order_seq_cst);
+        if (parked_.load(std::memory_order_seq_cst) > 0) {
+            { std::lock_guard<std::mutex> lk(mu_); }
+            cv_.notify_all();
+        }
+    }
+
+    void end_decode() {
+        active_.store(false, std::memory_order_seq_cst);
+    }
+
+    void gemv(const CpuQ8& W, const cpu::QVec& x, const float* bias, float* y) {
+        const uint32_t N = W.N;
+        if (n_workers_ == 0 || (uint64_t)N * W.K < (1u << 20) || N < 256) {
+            pk_gemv_slice(W, x, bias, y, 0, N);
+            return;
+        }
+        job_mode_ = 0;
+        job_W_ = &W;
+        job_x_ = &x;
+        job_bias_ = bias;
+        job_y_ = y;
+        job_N_ = N;
+        dispatch();
+    }
+
+    // Runs two independent equal-height GEMVs concurrently (e.g. LSTM w_ih[l] and w_hh[l])
+    // with a single synchronization barrier instead of two.
+    void gemv_pair(const CpuQ8& Wa, const cpu::QVec& xa, const float* ba, float* ya,
+                   const CpuQ8& Wb, const cpu::QVec& xb, const float* bb, float* yb) {
+        if (n_workers_ == 0) {
+            pk_gemv_slice(Wa, xa, ba, ya, 0, Wa.N);
+            pk_gemv_slice(Wb, xb, bb, yb, 0, Wb.N);
+            return;
+        }
+        job_mode_ = 2;
+        job_W_ = &Wa;  job_x_ = &xa;  job_bias_ = ba;  job_y_ = ya;  job_N_ = Wa.N;
+        job_W2_ = &Wb; job_x2_ = &xb; job_bias2_ = bb; job_y2_ = yb; job_N2_ = Wb.N;
+        dispatch();
+    }
+
+    void gemv_argmax(const CpuQ8& W, const cpu::QVec& x, const float* bias,
+                     uint32_t token_count, uint32_t n_dur, int& best_tok, int& best_dur) {
+        if (n_workers_ == 0 || (uint64_t)token_count * W.K < (1u << 20)) {
+            float bv = -std::numeric_limits<float>::infinity();
+            pk_gemv_argmax_slice(W, x, bias, 0, token_count, bv, best_tok);
+        } else {
+            job_mode_ = 1;
+            job_W_ = &W;
+            job_x_ = &x;
+            job_bias_ = bias;
+            job_N_ = token_count;
+            dispatch();
+            float bv = -std::numeric_limits<float>::infinity();
+            int bi = 0;
+            const uint32_t nt = n_workers_ + 1;
+            for (uint32_t t = 0; t < nt; ++t) {
+                if (best_val_[t] > bv || (best_val_[t] == bv && best_idx_[t] < bi)) {
+                    bv = best_val_[t];
+                    bi = best_idx_[t];
+                }
+            }
+            best_tok = bi;
+        }
+        // Duration logits (tiny: 5 rows).
+        float dur_logits[32];
+        const uint32_t nd = std::min<uint32_t>(n_dur, 32);
+        cpu::gemv(W, x, bias, dur_logits - token_count, token_count, token_count + nd);
+        int dk = 0;
+        for (uint32_t i = 1; i < nd; ++i)
+            if (dur_logits[i] > dur_logits[dk]) dk = (int)i;
+        best_dur = dk;
+    }
+
+private:
+    static constexpr uint32_t kPoison = 0xffffffffu;
+    static constexpr uint32_t kTileRows = 256;
+
+    void ensure_started() {
+        if (started_) return;
+        started_ = true;
+        const unsigned hw = std::thread::hardware_concurrency();
+        uint32_t total = hw >= 2 ? 2u : 1u;
+        if (const char* e = std::getenv("STARLING_TDT_THREADS")) {
+            const int v = std::atoi(e);
+            if (v >= 1) total = std::min<uint32_t>((uint32_t)v, kMaxThreads);
+        }
+        n_workers_ = total - 1;
+        for (uint32_t i = 0; i < n_workers_; ++i) {
+            workers_[i] = std::thread([this, i] { worker_loop(i); });
+        }
+    }
+
+    void run_dynamic(uint32_t tid) {
+        const uint32_t rows = job_N_;
+        if (job_mode_ == 0) {
+            for (;;) {
+                const uint32_t r0 = next_row_.fetch_add(kTileRows, std::memory_order_relaxed);
+                if (r0 >= rows) break;
+                const uint32_t r1 = std::min(r0 + kTileRows, rows);
+                pk_gemv_slice(*job_W_, *job_x_, job_bias_, job_y_, r0, r1);
+            }
+        } else if (job_mode_ == 2) {
+            const uint32_t total = job_N_ + job_N2_;
+            for (;;) {
+                const uint32_t r0 = next_row_.fetch_add(kTileRows, std::memory_order_relaxed);
+                if (r0 >= total) break;
+                if (r0 < job_N_) {
+                    const uint32_t r1 = std::min(r0 + kTileRows, job_N_);
+                    pk_gemv_slice(*job_W_, *job_x_, job_bias_, job_y_, r0, r1);
+                } else {
+                    const uint32_t b0 = r0 - job_N_;
+                    const uint32_t b1 = std::min(b0 + kTileRows, job_N2_);
+                    pk_gemv_slice(*job_W2_, *job_x2_, job_bias2_, job_y2_, b0, b1);
+                }
+            }
+        } else {
+            float bv = -std::numeric_limits<float>::infinity();
+            int bi = (int)rows;
+            for (;;) {
+                const uint32_t r0 = next_row_.fetch_add(kTileRows, std::memory_order_relaxed);
+                if (r0 >= rows) break;
+                const uint32_t r1 = std::min(r0 + kTileRows, rows);
+                float tv = -std::numeric_limits<float>::infinity();
+                int ti = (int)r0;
+                pk_gemv_argmax_slice(*job_W_, *job_x_, job_bias_, r0, r1, tv, ti);
+                if (tv > bv || (tv == bv && ti < bi)) { bv = tv; bi = ti; }
+            }
+            best_val_[tid] = bv;
+            best_idx_[tid] = bi;
+        }
+    }
+
+    void dispatch() {
+        uint32_t s = seq_.load(std::memory_order_relaxed) + 1;
+        if (s == kPoison) s = 1;
+        next_row_.store(0, std::memory_order_relaxed);
+        done_.store(0, std::memory_order_relaxed);
+        seq_.store(s, std::memory_order_seq_cst);
+        if (parked_.load(std::memory_order_seq_cst) > 0) {
+            { std::lock_guard<std::mutex> lk(mu_); }
+            cv_.notify_all();
+        }
+        run_dynamic(0);
+        while (done_.load(std::memory_order_acquire) < n_workers_) pk_cpu_relax();
+    }
+
+    void worker_loop(uint32_t wid) {
+        const uint32_t tid = wid + 1;
+        uint32_t seen = 0;
+        for (;;) {
+            auto t0 = std::chrono::steady_clock::now();
+            for (uint32_t spin = 0; seq_.load(std::memory_order_acquire) == seen; ++spin) {
+                pk_cpu_relax();
+                if ((spin & 255u) == 255u && !active_.load(std::memory_order_relaxed) &&
+                    std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(200)) {
+                    std::unique_lock<std::mutex> lk(mu_);
+                    parked_.fetch_add(1, std::memory_order_seq_cst);
+                    cv_.wait(lk, [&] {
+                        return stop_ || seq_.load(std::memory_order_seq_cst) != seen ||
+                               active_.load(std::memory_order_seq_cst);
+                    });
+                    parked_.fetch_sub(1, std::memory_order_relaxed);
+                    t0 = std::chrono::steady_clock::now();
+                }
+            }
+            const uint32_t s = seq_.load(std::memory_order_acquire);
+            if (s == kPoison) return;
+            run_dynamic(tid);
+            seen = s;
+            done_.fetch_add(1, std::memory_order_release);
+        }
+    }
+
+    bool started_ = false;
+    bool stop_ = false;
+    uint32_t n_workers_ = 0;
+    std::array<std::thread, kMaxWorkers> workers_;
+    std::atomic<uint32_t> seq_{0};
+    std::atomic<uint32_t> next_row_{0};
+    std::atomic<uint32_t> done_{0};
+    std::atomic<uint32_t> parked_{0};
+    std::atomic<bool> active_{false};
+    std::mutex mu_;
+    std::condition_variable cv_;
+
+    int job_mode_ = 0;
+    const CpuQ8* job_W_ = nullptr;
+    const cpu::QVec* job_x_ = nullptr;
+    const float* job_bias_ = nullptr;
+    float* job_y_ = nullptr;
+    uint32_t job_N_ = 0;
+    const CpuQ8* job_W2_ = nullptr;
+    const cpu::QVec* job_x2_ = nullptr;
+    const float* job_bias2_ = nullptr;
+    float* job_y2_ = nullptr;
+    uint32_t job_N2_ = 0;
+    std::array<float, kMaxThreads> best_val_{};
+    std::array<int, kMaxThreads> best_idx_{};
+};
 
 } // namespace
 
@@ -106,7 +533,7 @@ struct ParakeetEngine::Impl {
     // (row V1-1 doubles as the start-of-sequence zero input). Same GEMV, so
     // bit-identical to computing it every step.
     std::vector<std::vector<float>> in0_cache;
-    cpu::GemvHelper gemv2;   // decoder's second GEMV thread (parks when idle)
+    TdtPool tdt_pool;        // 4-thread decoder GEMV + fused argmax (parks outside decode)
 
     // ---- runtime state ----
     int cap_T = 0;                         // scratch capacity (mel frames)
@@ -228,30 +655,89 @@ PkTpuResult pk_npu_open(const PkNpuJob& j, uint64_t h, uint32_t rows) {
     }
     auto tpu = std::make_unique<PkTpu>();
     tpu->tpu_rows = rows;
+    // Open all pieces in parallel so SQ container loading overlaps across cores.
+    struct OpenOut {
+        std::unique_ptr<npu::TpuModel> model;
+        std::string err;
+        bool stale_flag = false;
+    };
+    std::vector<std::future<OpenOut>> futs;
+    futs.reserve(pieces.size());
     for (size_t i = 0; i < pieces.size(); ++i) {
-        auto m = std::make_unique<npu::TpuModel>();
-        if (!m->open(paths[i], err))
-            return {nullptr, PieceState::Error, "open " + paths[i] + ": " + err};
-        const auto& info = m->info();
-        if (info.key != headers[i].key || info.model_hash != h || info.vendor != vendor ||
-            info.in_bytes != headers[i].in_bytes || info.out_bytes != headers[i].out_bytes)
-            return stale(paths[i] + " changed during load");
-        const auto& in_bytes = info.in_bytes;
-        // One zero call: the first invocation pays the weight transfer.
-        std::vector<float> z;
-        for (size_t k = 0; k < in_bytes.size() && err.empty(); ++k) {
-            z.assign(in_bytes[k] / 4, 0.0f);
-            if (!m->write_input(k, z.data(), in_bytes[k], err)) break;
+        futs.push_back(std::async(std::launch::async, [&, i]() -> OpenOut {
+            OpenOut o;
+            auto m = std::make_unique<npu::TpuModel>();
+            if (!m->open(paths[i], o.err)) {
+                o.err = "open " + paths[i] + ": " + o.err;
+                return o;
+            }
+            const auto& info = m->info();
+            if (info.key != headers[i].key || info.model_hash != h || info.vendor != vendor ||
+                info.in_bytes != headers[i].in_bytes || info.out_bytes != headers[i].out_bytes) {
+                o.stale_flag = true;
+                o.err = paths[i] + " changed during load";
+                return o;
+            }
+            if (!env_on("STARLING_NPU_KEEP_MAP")) m->drop_mapped_pages();
+            o.model = std::move(m);
+            return o;
+        }));
+    }
+    std::vector<std::unique_ptr<npu::TpuModel>> opened(pieces.size());
+    for (size_t i = 0; i < pieces.size(); ++i) {
+        OpenOut o = futs[i].get();
+        if (!o.model) {
+            return {nullptr, o.stale_flag ? PieceState::Stale : PieceState::Error, std::move(o.err)};
         }
-        if (!err.empty() || !m->run(err))
-            return {nullptr, PieceState::Error, "warm-up " + paths[i] + ": " + err};
-        if (!env_on("STARLING_NPU_KEEP_MAP")) m->drop_mapped_pages();
-        if (i == 0) tpu->sub = std::move(m);
-        else tpu->segs.push_back(std::move(m));
+        opened[i] = std::move(o.model);
+    }
+    tpu->sub = std::move(opened[0]);
+    for (size_t i = 1; i < opened.size(); ++i) tpu->segs.push_back(std::move(opened[i]));
+
+    // Chain conformer segments zero-copy via shared AHardwareBuffers:
+    // seg[i].in[0] = seg[i-1].out[0], seg[i].in[1..2] = seg[0].in[1..2].
+    if (tpu->segs.size() >= 2 && !env_on("STARLING_NPU_NO_CHAIN")) {
+        bool ok = true;
+        std::string cerr;
+        AHardwareBuffer* rm_buf = tpu->segs[0]->input_ahwb(1);
+        AHardwareBuffer* km_buf = tpu->segs[0]->input_ahwb(2);
+        for (size_t i = 1; i < tpu->segs.size() && ok; ++i) {
+            ok = tpu->segs[i]->bind_external_input(0, tpu->segs[i - 1]->output_ahwb(0), cerr) &&
+                 tpu->segs[i]->bind_external_input(1, rm_buf, cerr) &&
+                 tpu->segs[i]->bind_external_input(2, km_buf, cerr);
+        }
+        tpu->chained = ok;
+        if (!ok && j.verbose)
+            std::fprintf(stderr, "[fast-parakeet] TPU zero-copy chain unavailable (%s); using host copies\n",
+                         cerr.c_str());
+    }
+
+    // One zero warm-up call per piece: the first invocation pays the weight transfer.
+    auto warmup_piece = [&](npu::TpuModel& m, const std::string& p, bool write_inputs) -> bool {
+        if (write_inputs) {
+            for (size_t k = 0; k < m.info().in_bytes.size(); ++k) {
+                void* ptr = nullptr;
+                if (!m.lock_input(k, ptr, err)) return false;
+                std::memset(ptr, 0, (size_t)m.info().in_bytes[k]);
+                m.unlock_input(k);
+            }
+        }
+        if (!m.run(err)) {
+            err = "warm-up " + p + ": " + err;
+            return false;
+        }
+        if (!env_on("STARLING_NPU_KEEP_MAP")) m.drop_mapped_pages();
+        return true;
+    };
+    if (!warmup_piece(*tpu->sub, paths[0], true)) return {nullptr, PieceState::Error, err};
+    for (size_t i = 0; i < tpu->segs.size(); ++i) {
+        // When chained, seg[0] writes zeros to its inputs and seg[i>0] receives seg[i-1]'s output directly.
+        if (!warmup_piece(*tpu->segs[i], paths[i + 1], i == 0 || !tpu->chained))
+            return {nullptr, PieceState::Error, err};
     }
     if (j.verbose)
-        std::fprintf(stderr, "[fast-parakeet] TPU: %u frames, %zu pieces, load + warm-up %.1f ms\n",
-                     rows, pieces.size(), ms_since(t0));
+        std::fprintf(stderr, "[fast-parakeet] TPU: %u frames, %zu pieces%s, load + warm-up %.1f ms\n",
+                     rows, pieces.size(), tpu->chained ? " (chained)" : "", ms_since(t0));
     return {std::move(tpu), PieceState::Ok, paths[0]};
 }
 #endif
@@ -395,44 +881,91 @@ bool ParakeetEngine::Impl::npu_encode(const std::vector<float>& feats, int T, st
     // convs read zero padding past each stage's length). Chunks past the
     // last frame are not run: their rows are padding, masked below.
     const uint32_t LM = 8 * C + 7, L1 = 4 * C + 3, L2 = 2 * C + 1;
-    std::vector<float> x((size_t)R * D, 0.0f), mel((size_t)LM * NM), m1(L1), m2(L2), rmc(C);
+    // Write subsampling outputs directly into segs[0]'s input AHardwareBuffer
+    // (zero intermediate x vector and zero copy into segs[0]).
+    npu::TpuModel& seg0 = *npu->segs[0];
+    void* seg0_ptr = nullptr;
+    if (!seg0.lock_input(0, seg0_ptr, err)) return false;
+    float* seg0_x = static_cast<float*>(seg0_ptr);
     int chunks = 0;
     for (uint32_t k = 0; C * k < (uint32_t)T3; ++k, ++chunks) {
         const int g0 = (int)(8 * C * k) - 7, g1 = (int)(4 * C * k) - 3, g2 = (int)(2 * C * k) - 1;
-        for (uint32_t r = 0; r < LM; ++r) {
-            const int g = g0 + (int)r;
-            float* d = &mel[(size_t)r * NM];
-            if (g >= 0 && g < T) std::memcpy(d, &feats[(size_t)g * NM], NM * 4);
-            else std::fill(d, d + NM, 0.0f);
-        }
-        for (uint32_t r = 0; r < L1; ++r) m1[r] = (g1 + (int)r >= 0 && g1 + (int)r < T1) ? 1.0f : 0.0f;
-        for (uint32_t r = 0; r < L2; ++r) m2[r] = (g2 + (int)r >= 0 && g2 + (int)r < T2) ? 1.0f : 0.0f;
-        for (uint32_t r = 0; r < C; ++r) rmc[r] = (int)(C * k + r) < valid ? 1.0f : 0.0f;
         npu::TpuModel& s = *npu->sub;
-        if (!s.write_input(0, mel.data(), mel.size() * 4, err) || !s.write_input(1, m1.data(), m1.size() * 4, err) ||
-            !s.write_input(2, m2.data(), m2.size() * 4, err) || !s.write_input(3, rmc.data(), rmc.size() * 4, err) ||
-            !s.run(err) || !s.read_output(0, &x[(size_t)C * k * D], (size_t)C * D * 4, err))
+        void *p0 = nullptr, *p1 = nullptr, *p2 = nullptr, *p3 = nullptr;
+        if (!s.lock_input(0, p0, err)) { seg0.unlock_input(0); return false; }
+        float* mel = static_cast<float*>(p0);
+        // Copy valid mel rows in one contiguous memcpy; zero leading/trailing padding.
+        const int r_lo = std::max(0, -g0);
+        const int r_hi = std::min((int)LM, T - g0);
+        if (r_lo > 0) std::memset(mel, 0, (size_t)r_lo * NM * 4);
+        if (r_hi > r_lo) std::memcpy(mel + (size_t)r_lo * NM, &feats[(size_t)(g0 + r_lo) * NM], (size_t)(r_hi - r_lo) * NM * 4);
+        if (r_hi < (int)LM) std::memset(mel + (size_t)std::max(0, r_hi) * NM, 0, (size_t)((int)LM - std::max(0, r_hi)) * NM * 4);
+        s.unlock_input(0);
+
+        if (!s.lock_input(1, p1, err)) { seg0.unlock_input(0); return false; }
+        float* m1 = static_cast<float*>(p1);
+        for (uint32_t r = 0; r < L1; ++r) m1[r] = (g1 + (int)r >= 0 && g1 + (int)r < T1) ? 1.0f : 0.0f;
+        s.unlock_input(1);
+
+        if (!s.lock_input(2, p2, err)) { seg0.unlock_input(0); return false; }
+        float* m2 = static_cast<float*>(p2);
+        for (uint32_t r = 0; r < L2; ++r) m2[r] = (g2 + (int)r >= 0 && g2 + (int)r < T2) ? 1.0f : 0.0f;
+        s.unlock_input(2);
+
+        if (!s.lock_input(3, p3, err)) { seg0.unlock_input(0); return false; }
+        float* rmc = static_cast<float*>(p3);
+        for (uint32_t r = 0; r < C; ++r) rmc[r] = (int)(C * k + r) < valid ? 1.0f : 0.0f;
+        s.unlock_input(3);
+
+        if (!s.run(err) || !s.read_output(0, seg0_x + (size_t)C * k * D, (size_t)C * D * 4, err)) {
+            seg0.unlock_input(0);
             return false;
+        }
     }
+    const uint32_t written_rows = (uint32_t)chunks * C;
+    if (written_rows < R) {
+        std::memset(seg0_x + (size_t)written_rows * D, 0, (size_t)(R - written_rows) * D * 4);
+    }
+    seg0.unlock_input(0);
     const double t_sub = ms_since(t0);
-    // Conformer segments over all rows: row mask (valid frames) and additive
-    // key mask.
-    std::vector<float> rm(R), km(R);
-    for (uint32_t r = 0; r < R; ++r) {
-        rm[r] = (int)r < valid ? 1.0f : 0.0f;
-        km[r] = (int)r < valid ? 0.0f : -1e4f;
+
+    // Conformer segments over all rows: row mask (valid frames) and additive key mask.
+    {
+        void *prm = nullptr, *pkm = nullptr;
+        if (!seg0.lock_input(1, prm, err)) return false;
+        float* rm = static_cast<float*>(prm);
+        for (uint32_t r = 0; r < R; ++r) rm[r] = (int)r < valid ? 1.0f : 0.0f;
+        seg0.unlock_input(1);
+
+        if (!seg0.lock_input(2, pkm, err)) return false;
+        float* km = static_cast<float*>(pkm);
+        for (uint32_t r = 0; r < R; ++r) km[r] = (int)r < valid ? 0.0f : -1e4f;
+        seg0.unlock_input(2);
     }
-    std::vector<float> out((size_t)R * JH);
-    for (size_t i = 0; i < npu->segs.size(); ++i) {
-        npu::TpuModel& s = *npu->segs[i];
-        const bool last = i + 1 == npu->segs.size();
-        if (!s.write_input(0, x.data(), x.size() * 4, err) || !s.write_input(1, rm.data(), R * 4, err) ||
-            !s.write_input(2, km.data(), R * 4, err) || !s.run(err) ||
-            !s.read_output(0, last ? out.data() : x.data(), (last ? out.size() : x.size()) * 4, err))
-            return false;
+
+    if (npu->chained) {
+        for (size_t i = 0; i < npu->segs.size(); ++i) {
+            if (!npu->segs[i]->run(err)) return false;
+        }
+    } else {
+        std::vector<float> rm(R), km(R), x((size_t)R * D);
+        for (uint32_t r = 0; r < R; ++r) {
+            rm[r] = (int)r < valid ? 1.0f : 0.0f;
+            km[r] = (int)r < valid ? 0.0f : -1e4f;
+        }
+        for (size_t i = 0; i < npu->segs.size(); ++i) {
+            npu::TpuModel& s = *npu->segs[i];
+            const bool last = i + 1 == npu->segs.size();
+            if (i > 0 && (!s.write_input(0, x.data(), x.size() * 4, err) ||
+                          !s.write_input(1, rm.data(), R * 4, err) || !s.write_input(2, km.data(), R * 4, err)))
+                return false;
+            if (!s.run(err)) return false;
+            if (!last && !s.read_output(0, x.data(), x.size() * 4, err)) return false;
+        }
     }
     Tp = T3;
-    enc_out.assign(out.begin(), out.begin() + (size_t)T3 * JH);
+    enc_out.resize((size_t)T3 * JH);
+    if (!npu->segs.back()->read_output(0, enc_out.data(), (size_t)T3 * JH * 4, err)) return false;
     if (env_on("STARLING_FAST_TIMING"))
         std::fprintf(stderr, "[fast-parakeet] npu encoder: subsampling %d chunks %.1f ms, layers %.1f ms\n", chunks,
                      t_sub, ms_since(t0) - t_sub);
@@ -990,21 +1523,28 @@ bool ParakeetEngine::Impl::run_encoder(const std::vector<float>& feats, int T,
 // non-blank emission; its joint projection is cached with it.
 std::vector<int32_t> ParakeetEngine::Impl::tdt_greedy(const std::vector<float>& enc_proj, int T,
                                                       bool* aborted, pk::TdtTiming* timing) {
+    struct DecodeScope {
+        TdtPool& p;
+        explicit DecodeScope(TdtPool& pool) : p(pool) { p.begin_decode(); }
+        ~DecodeScope() { p.end_decode(); }
+    } scope(tdt_pool);
+
     const uint32_t PL = (uint32_t)w_ih.size();
     const int blank = (int)cfg.blank_id;
     const int max_symbols = (int)cfg.max_symbols;
     const int token_count = (int)V1;
     std::vector<std::vector<float>> hc(PL, std::vector<float>(PH, 0.0f)), cc = hc;   // committed
     std::vector<std::vector<float>> hn = hc, cn = hc;                                 // candidate
-    std::vector<float> xin(PH), z1(4 * PH), z2(4 * PH), pp(JH), f(JH), logits(jout.N);
-    cpu::QVec qx;
+    std::vector<float> xin(PH), z1(4 * PH), z2(4 * PH), pp(JH), f(JH);
+    cpu::QVec qx, qx2;
     int32_t last_token = blank;
     bool emitted_any = false, g_valid = false;
     std::vector<int32_t> hyp;
     if (timing) *timing = pk::TdtTiming{};
 
+    const bool do_time = std::getenv("STARLING_PARAKEET_TIMING") != nullptr;
     auto sigm = [](float v) { return 1.0f / (1.0f + std::exp(-v)); };
-    struct Acc { double pred = 0, joint = 0, arg = 0; } acc;
+    struct Acc { double pred = 0, joint = 0, arg = 0; int n_pred = 0, n_joint = 0, n_emit = 0; } acc;
     if (in0_cache.size() != V1 + 1) in0_cache.assign(V1 + 1, {});
     auto pred_step = [&]() {
         const float* layer_in = nullptr;
@@ -1017,31 +1557,50 @@ std::vector<int32_t> ParakeetEngine::Impl::tdt_greedy(const std::vector<float>& 
                     else std::fill(xin.begin(), xin.end(), 0.0f);
                     cpu::quantize(xin.data(), PH, qx);
                     z0.resize(4 * PH);
-                    gemv2.run(w_ih[0], qx, b_ih[0].data(), z0.data());
+                    tdt_pool.gemv(w_ih[0], qx, b_ih[0].data(), z0.data());
                 }
                 std::memcpy(z1.data(), z0.data(), 4 * PH * 4);
+                cpu::quantize(hc[l].data(), PH, qx);
+                tdt_pool.gemv(w_hh[l], qx, b_hh[l].data(), z2.data());
             } else {
                 cpu::quantize(layer_in, PH, qx);
-                gemv2.run(w_ih[l], qx, b_ih[l].data(), z1.data());
+                cpu::quantize(hc[l].data(), PH, qx2);
+                tdt_pool.gemv_pair(w_ih[l], qx, b_ih[l].data(), z1.data(),
+                                   w_hh[l], qx2, b_hh[l].data(), z2.data());
             }
-            cpu::quantize(hc[l].data(), PH, qx);
-            gemv2.run(w_hh[l], qx, b_hh[l].data(), z2.data());
-            for (uint32_t i = 0; i < PH; ++i) {
-                const float ig = sigm(z1[i] + z2[i]);
-                const float fg = sigm(z1[PH + i] + z2[PH + i]);
-                const float gg = std::tanh(z1[2 * PH + i] + z2[2 * PH + i]);
-                const float og = sigm(z1[3 * PH + i] + z2[3 * PH + i]);
-                cn[l][i] = fg * cc[l][i] + ig * gg;
-                hn[l][i] = og * std::tanh(cn[l][i]);
+            const float* z1p = z1.data();
+            const float* z2p = z2.data();
+            const float* ccp = cc[l].data();
+            float* cnp = cn[l].data();
+            float* hnp = hn[l].data();
+            uint32_t i = 0;
+#if defined(PK_HAVE_NEON)
+            for (; i + 4 <= PH; i += 4) {
+                const float32x4_t ig = pk_sigm_f32x4(vaddq_f32(vld1q_f32(z1p + i), vld1q_f32(z2p + i)));
+                const float32x4_t fg = pk_sigm_f32x4(vaddq_f32(vld1q_f32(z1p + PH + i), vld1q_f32(z2p + PH + i)));
+                const float32x4_t gg = pk_tanh_f32x4(vaddq_f32(vld1q_f32(z1p + 2 * PH + i), vld1q_f32(z2p + 2 * PH + i)));
+                const float32x4_t og = pk_sigm_f32x4(vaddq_f32(vld1q_f32(z1p + 3 * PH + i), vld1q_f32(z2p + 3 * PH + i)));
+                const float32x4_t c = vmlaq_f32(vmulq_f32(fg, vld1q_f32(ccp + i)), ig, gg);
+                vst1q_f32(cnp + i, c);
+                vst1q_f32(hnp + i, vmulq_f32(og, pk_tanh_f32x4(c)));
+            }
+#endif
+            for (; i < PH; ++i) {
+                const float ig = sigm(z1p[i] + z2p[i]);
+                const float fg = sigm(z1p[PH + i] + z2p[PH + i]);
+                const float gg = std::tanh(z1p[2 * PH + i] + z2p[2 * PH + i]);
+                const float og = sigm(z1p[3 * PH + i] + z2p[3 * PH + i]);
+                cnp[i] = fg * ccp[i] + ig * gg;
+                hnp[i] = og * std::tanh(cnp[i]);
             }
             layer_in = hn[l].data();
         }
         cpu::quantize(hn[PL - 1].data(), PH, qx);
-        gemv2.run(jpred, qx, jpred_b.data(), pp.data());
+        tdt_pool.gemv(jpred, qx, jpred_b.data(), pp.data());
     };
 
     int t = 0;
-    auto tpt = std::chrono::steady_clock::now();
+    const auto tpt = do_time ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     while (t < T) {
         if (aborted && ggml::call_abort_requested()) {
             *aborted = true;
@@ -1050,25 +1609,27 @@ std::vector<int32_t> ParakeetEngine::Impl::tdt_greedy(const std::vector<float>& 
         int symbols_added = 0, skip = 0;
         bool need_loop = true;
         while (need_loop && symbols_added < max_symbols) {
-            {
-                const auto t0 = std::chrono::steady_clock::now();
-                if (!g_valid) { pred_step(); g_valid = true; }
-                acc.pred += ms_since(t0);
+            if (!g_valid) {
+                const auto t0 = do_time ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                pred_step();
+                g_valid = true;
+                if (do_time) { acc.pred += ms_since(t0); ++acc.n_pred; }
             }
-            const auto tj0 = std::chrono::steady_clock::now();
+            const auto tj0 = do_time ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             const float* e = enc_proj.data() + (size_t)t * JH;
-            for (uint32_t i = 0; i < JH; ++i) f[i] = std::max(e[i] + pp[i], 0.0f);
+            uint32_t i = 0;
+#if defined(PK_HAVE_NEON)
+            const float32x4_t vzero = vdupq_n_f32(0.0f);
+            for (; i + 4 <= JH; i += 4) {
+                vst1q_f32(f.data() + i, vmaxq_f32(vaddq_f32(vld1q_f32(e + i), vld1q_f32(pp.data() + i)), vzero));
+            }
+#endif
+            for (; i < JH; ++i) f[i] = std::max(e[i] + pp[i], 0.0f);
             cpu::quantize(f.data(), JH, qx);
-            gemv2.run(jout, qx, jout_b.data(), logits.data());
-            acc.joint += ms_since(tj0);
-            const auto ta0 = std::chrono::steady_clock::now();
-            int k = 0;
-            for (int i = 1; i < token_count; ++i) if (logits[i] > logits[k]) k = i;
-            int dk_ = 0;
-            for (int i = 1; i < (int)n_dur; ++i)
-                if (logits[token_count + i] > logits[token_count + dk_]) dk_ = i;
+            int k = 0, dk_ = 0;
+            tdt_pool.gemv_argmax(jout, qx, jout_b.data(), (uint32_t)token_count, n_dur, k, dk_);
             skip = cfg.tdt_durations[(size_t)dk_];
-            acc.arg += ms_since(ta0);
+            if (do_time) { acc.joint += ms_since(tj0); ++acc.n_joint; }
             hyp.push_back(k);
             if (timing) {
                 timing->frame.push_back(t);
@@ -1080,6 +1641,7 @@ std::vector<int32_t> ParakeetEngine::Impl::tdt_greedy(const std::vector<float>& 
                 cc.swap(cn);
                 emitted_any = true;
                 g_valid = false;
+                if (do_time) ++acc.n_emit;
             }
             symbols_added += 1;
             t += skip;
@@ -1088,9 +1650,9 @@ std::vector<int32_t> ParakeetEngine::Impl::tdt_greedy(const std::vector<float>& 
         if (skip == 0) skip = 1;
         if (symbols_added == max_symbols) t += 1;
     }
-    if (std::getenv("STARLING_PARAKEET_TIMING"))
-        std::fprintf(stderr, "[fast-parakeet] decode split: pred %.1f ms, joint %.1f ms, argmax %.1f ms (total %.1f)\n",
-                     acc.pred, acc.joint, acc.arg, ms_since(tpt));
+    if (do_time)
+        std::fprintf(stderr, "[fast-parakeet] decode split: pred %.1f ms (%d), joint+argmax %.1f ms (%d) (total %.1f) [PL=%u PH=%u JH=%u V1=%u n_dur=%u emit=%d]\n",
+                     acc.pred, acc.n_pred, acc.joint, acc.n_joint, ms_since(tpt), PL, PH, JH, V1, n_dur, acc.n_emit);
     return hyp;
 }
 
@@ -1121,13 +1683,6 @@ bool ParakeetEngine::encode(const float* pcm, size_t n, std::vector<float>& enc,
 bool ParakeetEngine::decode_ids(const float* pcm, size_t n, std::vector<int32_t>& ids, std::string& err,
                                 pk::TdtTiming* timing) {
     Impl& I = *impl_;
-    // Keep the decoder's GEMV worker busy (and on a big core) from here on;
-    // it parks again once this transcription is done.
-    struct Hold {
-        cpu::GemvHelper& g;
-        explicit Hold(cpu::GemvHelper& h) : g(h) { g.hold(true); }
-        ~Hold() { g.hold(false); }
-    } hold(I.gemv2);
     const bool print_timing = env_on("STARLING_FAST_TIMING");
     const auto t0 = std::chrono::steady_clock::now();
     // A cancelled call (ggml::call_abort_requested) stops at the next stage

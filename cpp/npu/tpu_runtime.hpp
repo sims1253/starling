@@ -48,6 +48,14 @@ public:
     // into Vulkan as external memory).
     bool write_input(size_t i, const void* data, size_t bytes, std::string& err);
     bool read_output(size_t i, void* data, size_t bytes, std::string& err);
+    bool lock_input(size_t i, void*& ptr, std::string& err);
+    void unlock_input(size_t i);
+    bool lock_output(size_t i, void*& ptr, std::string& err);
+    void unlock_output(size_t i);
+    // Replaces input `i`'s backing buffer with an external AHardwareBuffer
+    // (acquired by this model) so chained TPU pieces share DMA-BUFs zero-copy.
+    bool bind_external_input(size_t i, AHardwareBuffer* ahwb, std::string& err);
+    AHardwareBuffer* input_ahwb(size_t i) const { return i < in_.size() ? in_[i].ahwb : nullptr; }
     AHardwareBuffer* output_ahwb(size_t i) const { return i < out_.size() ? out_[i].ahwb : nullptr; }
     bool run(std::string& err);   // synchronous: prepare, invoke, wait
     // Drops this process's resident pages of the mapped artifact (madvise

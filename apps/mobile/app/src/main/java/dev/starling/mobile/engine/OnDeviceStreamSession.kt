@@ -233,12 +233,20 @@ class OnDeviceStreamSession(
         return openBacklog != null
     }
 
-    override fun finish(): CommitOutcome {
-        trace?.stopRequested()
+    override fun endInput() {
+        var signaled = false
         lock.withLock {
-            inputEnded = true
-            changed.signalAll()
+            if (!inputEnded && !closed) {
+                inputEnded = true
+                signaled = true
+                changed.signalAll()
+            }
         }
+        if (signaled) trace?.stopRequested()
+    }
+
+    override fun finish(): CommitOutcome {
+        endInput()
         // The worker settles on every path, including crashes; the bound only
         // guards against a native call that never returns, so Stop cannot
         // hang forever (the WS client caps its wait the same way).

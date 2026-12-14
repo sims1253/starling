@@ -132,7 +132,12 @@ class DictationService : Service() {
         }
     }
 
-    override fun onBind(intent: Intent?): IBinder = binder
+    override fun onBind(intent: Intent?): IBinder {
+        // Warm the active on-device model as soon as a companion keyboard binds,
+        // overlapping load/TPU setup with mic open and the Binder handshake.
+        application.modelLifetime.preload()
+        return binder
+    }
 
     override fun onDestroy() {
         mainHandler.post { sessions.teardown() }
