@@ -6,7 +6,9 @@ import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import android.system.StructPollfd
+import android.util.Log
 import java.io.File
+import java.io.FileInputStream
 import java.io.IOException
 import java.io.InputStream
 
@@ -71,6 +73,7 @@ internal class StreamPcmSource(
         if (waitForReadable != null) {
             while (!stopped) {
                 val ready = waitForReadable.invoke()
+                if (ready == POLL_EOF) return PcmSource.EOF
                 if (ready > 0) break
                 if (ready < 0) return if (stopped) PcmSource.EOF else AudioRecord.ERROR_INVALID_OPERATION
             }
@@ -84,7 +87,8 @@ internal class StreamPcmSource(
         }
         val n = try {
             stream.read(buffer, offset, limit - offset)
-        } catch (_: IOException) {
+        } catch (e: IOException) {
+            if (!stopped) runCatching { Log.w(TAG, "PCM pipe read failed: ${e.message}") }
             return if (stopped) PcmSource.EOF else AudioRecord.ERROR_INVALID_OPERATION
         }
         if (n < 0) {
@@ -111,24 +115,51 @@ internal class StreamPcmSource(
     }
 
     companion object {
+        private const val TAG = "StarlingPcm"
         private const val POLL_TIMEOUT_MS = 50
+        internal const val POLL_EOF = 2
 
         fun fromParcelFileDescriptor(pfd: ParcelFileDescriptor): StreamPcmSource {
             val fd = pfd.fileDescriptor
-            val stream = ParcelFileDescriptor.AutoCloseInputStream(pfd)
-            val pollEvents = (OsConstants.POLLIN or OsConstants.POLLHUP or OsConstants.POLLERR).toShort()
+            // Use FileInputStream directly rather than AutoCloseInputStream: on a
+            // reliable pipe whose read copy was closed by the sender after Binder
+            // transfer, AutoCloseInputStream.read() invokes checkError() at EOF
+            // and throws IOException instead of returning -1.
+            val stream = FileInputStream(fd)
+            val pollEvents = OsConstants.POLLIN.toShort()
             return StreamPcmSource(
                 stream = stream,
-                closeHandle = { runCatching { stream.close() } },
+                closeHandle = {
+                    runCatching { stream.close() }
+                    runCatching { pfd.close() }
+                },
                 waitForReadable = {
                     val p = StructPollfd().apply {
                         this.fd = fd
                         events = pollEvents
                     }
                     try {
-                        Os.poll(arrayOf(p), POLL_TIMEOUT_MS)
+                        val rc = Os.poll(arrayOf(p), POLL_TIMEOUT_MS)
+                        if (rc <= 0) {
+                            0
+                        } else {
+                            val revents = p.revents.toInt()
+                            when {
+                                (revents and OsConstants.POLLIN) != 0 -> 1
+                                (revents and OsConstants.POLLHUP) != 0 -> POLL_EOF
+                                else -> {
+                                    runCatching { Log.w(TAG, "PCM pipe poll revents=0x${revents.toString(16)}") }
+                                    -1
+                                }
+                            }
+                        }
                     } catch (e: ErrnoException) {
-                        if (e.errno == OsConstants.EINTR) 0 else -1
+                        if (e.errno == OsConstants.EINTR) {
+                            0
+                        } else {
+                            runCatching { Log.w(TAG, "PCM pipe poll errno=${e.errno}: ${e.message}") }
+                            -1
+                        }
                     }
                 },
             )
