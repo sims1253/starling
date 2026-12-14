@@ -20,6 +20,18 @@ object BoundaryDelivery {
     /** Characters read before the boundary; the rules only need the end of that text. */
     const val WINDOW = 128
 
+    /**
+     * How insertion-boundary rules are applied to dictated text.
+     * [PRESERVE_CASE] retains [InsertionBoundary.Change.LEADING_SPACE] while
+     * leaving the first letter's case intact, so mid-sentence German nouns
+     * (e.g. `Milch`, `Termin`) are never lowercased.
+     */
+    enum class Policy {
+        STANDARD,
+        PRESERVE_CASE,
+        VERBATIM,
+    }
+
     /** Why the rules were not applied. */
     enum class Skip {
         /** A password or incognito field: its text is not read. */
@@ -99,6 +111,7 @@ object BoundaryDelivery {
         composing: String? = null,
         /** False when the boundary is known to be lost (see [cursorAtComposingEnd]): nothing is read. */
         anchored: Boolean = true,
+        policy: Policy = if (verbatim) Policy.VERBATIM else Policy.STANDARD,
     ): Result {
         // An empty text has no boundary; nothing is read for it. It is only
         // written to replace the take's own composing region, and only while
@@ -109,13 +122,14 @@ object BoundaryDelivery {
             val committed = composing.isNullOrEmpty() || !anchored || connection.commitText(raw, 1)
             return Result(committed, raw, emptyList(), null)
         }
+        val effectivePolicy = if (verbatim) Policy.VERBATIM else policy
         val read = when {
             field.sensitive -> Read.Unknown(Skip.PROTECTED)
-            verbatim -> Read.Unknown(Skip.VERBATIM)
+            effectivePolicy == Policy.VERBATIM -> Read.Unknown(Skip.VERBATIM)
             !anchored -> Read.Unknown(Skip.CURSOR_MOVED)
             else -> read(connection, composing.orEmpty())
         }
-        val adjusted = (read as? Read.Known)?.let { InsertionBoundary.adjust(raw, it.context, verbatim = false) }
+        val adjusted = (read as? Read.Known)?.let { applyPolicy(raw, it.context, effectivePolicy) }
             ?: InsertionBoundary.Adjustment(raw, emptyList())
         val committed = connection.commitText(adjusted.text, 1)
         return Result(committed, adjusted.text, adjusted.changes, (read as? Read.Unknown)?.reason)
@@ -140,6 +154,31 @@ object BoundaryDelivery {
         selStart == selEnd && cursorAtComposingEnd(selStart, selEnd, candidatesStart, candidatesEnd)
 
     /** The rules applied to [raw] without writing anything, for live composing text. */
-    fun adjust(raw: String, context: InsertionBoundary.Context?, verbatim: Boolean): String =
-        if (context == null) raw else InsertionBoundary.adjust(raw, context, verbatim).text
+    fun adjust(
+        raw: String,
+        context: InsertionBoundary.Context?,
+        verbatim: Boolean,
+        policy: Policy = if (verbatim) Policy.VERBATIM else Policy.STANDARD,
+    ): String {
+        if (context == null) return raw
+        val effectivePolicy = if (verbatim) Policy.VERBATIM else policy
+        return applyPolicy(raw, context, effectivePolicy).text
+    }
+
+    internal fun applyPolicy(
+        raw: String,
+        context: InsertionBoundary.Context,
+        policy: Policy,
+    ): InsertionBoundary.Adjustment = when (policy) {
+        Policy.VERBATIM -> InsertionBoundary.Adjustment(raw, emptyList())
+        Policy.STANDARD -> InsertionBoundary.adjust(raw, context, verbatim = false)
+        Policy.PRESERVE_CASE -> {
+            val standard = InsertionBoundary.adjust(raw, context, verbatim = false)
+            if (InsertionBoundary.Change.LEADING_SPACE in standard.changes) {
+                InsertionBoundary.Adjustment(" $raw", listOf(InsertionBoundary.Change.LEADING_SPACE))
+            } else {
+                InsertionBoundary.Adjustment(raw, emptyList())
+            }
+        }
+    }
 }

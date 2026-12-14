@@ -162,6 +162,42 @@ class BoundaryDeliveryTest {
     }
 
     @Test
+    fun preserveCasePolicyKeepsGermanNounsMidSentenceWhileAddingSpace() {
+        val connection = FakeConnection("Ich kaufe")
+        val result = BoundaryDelivery.deliver(
+            connection = connection,
+            field = field(),
+            raw = "Milch",
+            verbatim = false,
+            policy = BoundaryDelivery.Policy.PRESERVE_CASE,
+        )
+        assertTrue(result.committed)
+        assertEquals("Ich kaufe Milch", connection.text)
+        assertEquals(" Milch", result.text)
+        assertEquals(listOf(Change.LEADING_SPACE), result.changes)
+        assertNull(result.skipped)
+
+        val spacedConnection = FakeConnection("Das ist ein ")
+        val spaced = BoundaryDelivery.deliver(
+            connection = spacedConnection,
+            field = field(),
+            raw = "Problem",
+            verbatim = false,
+            policy = BoundaryDelivery.Policy.PRESERVE_CASE,
+        )
+        assertEquals("Das ist ein Problem", spacedConnection.text)
+        assertEquals(emptyList<Change>(), spaced.changes)
+
+        val liveAdjusted = BoundaryDelivery.adjust(
+            raw = "Termin",
+            context = BoundaryDelivery.context(FakeConnection("Unser nächster"), field()),
+            verbatim = false,
+            policy = BoundaryDelivery.Policy.PRESERVE_CASE,
+        )
+        assertEquals(" Termin", liveAdjusted)
+    }
+
+    @Test
     fun anEmptyFieldWithAHintIsAFieldStart() {
         // The connection reports the content, not the placeholder.
         val connection = FakeConnection("")

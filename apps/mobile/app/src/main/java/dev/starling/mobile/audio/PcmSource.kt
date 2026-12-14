@@ -1,7 +1,10 @@
 package dev.starling.mobile.audio
 
 import android.media.AudioRecord
+import android.os.ParcelFileDescriptor
 import java.io.File
+import java.io.IOException
+import java.io.InputStream
 
 /**
  * Where a capture reads its 16 kHz mono PCM16 from: the microphone, or in
@@ -16,6 +19,9 @@ internal interface PcmSource {
     fun release()
 
     companion object {
+        /** Clean end-of-stream sentinel, distinct from AudioRecord negative error codes (-1..-6). */
+        const val EOF = Int.MIN_VALUE
+
         /**
          * Debug builds only (StarlingApplication sets it): a stand-in for the
          * microphone, consulted at every capture start; null opens the mic.
@@ -25,6 +31,69 @@ internal interface PcmSource {
          */
         @Volatile
         var debugSource: (() -> PcmSource?)? = null
+    }
+}
+
+/**
+ * Reads 16 kHz mono little-endian PCM16 from a pipe or stream (such as the
+ * read end of a keyboard's `ParcelFileDescriptor.createReliablePipe()`).
+ * Preserves 2-byte PCM16 sample alignment across arbitrary stream chunk
+ * boundaries and translates clean stream closure into [PcmSource.EOF].
+ */
+internal class StreamPcmSource(
+    private val stream: InputStream,
+    private val closeHandle: () -> Unit = { runCatching { stream.close() } },
+) : PcmSource {
+    @Volatile
+    private var stopped = false
+    private var hasCarry = false
+    private var carryByte: Byte = 0
+
+    override fun start() = Unit
+
+    override fun read(buffer: ByteArray, count: Int): Int {
+        if (stopped) return PcmSource.EOF
+        val limit = minOf(buffer.size, count)
+        if (limit < WavWriter.BYTES_PER_SAMPLE) return 0
+        var offset = 0
+        if (hasCarry) {
+            buffer[0] = carryByte
+            hasCarry = false
+            offset = 1
+        }
+        val n = try {
+            stream.read(buffer, offset, limit - offset)
+        } catch (_: IOException) {
+            return if (stopped) PcmSource.EOF else AudioRecord.ERROR_INVALID_OPERATION
+        }
+        if (n < 0) {
+            return PcmSource.EOF
+        }
+        val total = offset + n
+        if (total == 0) return 0
+        if (total % WavWriter.BYTES_PER_SAMPLE != 0) {
+            carryByte = buffer[total - 1]
+            hasCarry = true
+            return total - 1
+        }
+        return total
+    }
+
+    override fun stop() {
+        stopped = true
+        closeHandle()
+    }
+
+    override fun release() {
+        stopped = true
+        closeHandle()
+    }
+
+    companion object {
+        fun fromParcelFileDescriptor(pfd: ParcelFileDescriptor): StreamPcmSource {
+            val stream = ParcelFileDescriptor.AutoCloseInputStream(pfd)
+            return StreamPcmSource(stream) { runCatching { stream.close() } }
+        }
     }
 }
 
