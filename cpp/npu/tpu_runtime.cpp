@@ -413,6 +413,65 @@ bool TpuModel::read_output(size_t i, void* data, size_t bytes, std::string& err)
     return true;
 }
 
+bool TpuModel::lock_input(size_t i, void*& ptr, std::string& err) {
+    if (i >= in_.size() || !in_[i].ahwb) {
+        err = "lock_input: bad index";
+        return false;
+    }
+    if (AHardwareBuffer_lock(in_[i].ahwb, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, nullptr, &ptr) != 0) {
+        err = "AHardwareBuffer_lock(input) failed";
+        return false;
+    }
+    return true;
+}
+
+void TpuModel::unlock_input(size_t i) {
+    if (i < in_.size() && in_[i].ahwb) AHardwareBuffer_unlock(in_[i].ahwb, nullptr);
+}
+
+bool TpuModel::lock_output(size_t i, void*& ptr, std::string& err) {
+    if (i >= out_.size() || !out_[i].ahwb) {
+        err = "lock_output: bad index";
+        return false;
+    }
+    if (AHardwareBuffer_lock(out_[i].ahwb, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, nullptr, &ptr) != 0) {
+        err = "AHardwareBuffer_lock(output) failed";
+        return false;
+    }
+    return true;
+}
+
+void TpuModel::unlock_output(size_t i) {
+    if (i < out_.size() && out_[i].ahwb) AHardwareBuffer_unlock(out_[i].ahwb, nullptr);
+}
+
+bool TpuModel::bind_external_input(size_t i, AHardwareBuffer* ahwb, std::string& err) {
+    if (i >= in_.size() || !ahwb || !ictx_ || !ctx_ || !sb_) {
+        err = "bind_external_input: bad state/index";
+        return false;
+    }
+    auto* ctx = static_cast<ThrContext*>(ctx_);
+    auto* ic = static_cast<ThrInvocationContext*>(ictx_);
+    ThrBufferHandle new_handle = 0;
+    const size_t bytes = in_[i].bytes;
+    if (sb_->register_buffer_with_offset(ctx, kThrBufferTypeAHardwareBuffer, ahwb, 0, bytes, &new_handle) !=
+        kThrStatusSuccess) {
+        err = "thrRegisterBufferWithOffset(external AHWB) failed";
+        return false;
+    }
+    if (sb_->invocation_context_attach_buffer(ic, ctx, edge_name(edge_names_, i), new_handle) != kThrStatusSuccess) {
+        sb_->unregister_buffer(ctx, new_handle);
+        err = "attach external buffer to " + edge_names_[i] + " failed";
+        return false;
+    }
+    AHardwareBuffer_acquire(ahwb);
+    if (in_[i].handle) sb_->unregister_buffer(ctx, in_[i].handle);
+    if (in_[i].ahwb) AHardwareBuffer_release(in_[i].ahwb);
+    in_[i].ahwb = ahwb;
+    in_[i].handle = new_handle;
+    return true;
+}
+
 void TpuModel::drop_mapped_pages() {
     if (map_) madvise(map_, map_len_, MADV_DONTNEED);
 }

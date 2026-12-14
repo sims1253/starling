@@ -24,6 +24,14 @@ interface StreamSession {
     fun onAudio(bytes: ByteArray, count: Int)
 
     /**
+     * Signals that no more audio chunks will be forwarded to [onAudio], so
+     * the session can begin flushing its remaining tail immediately while the
+     * capture finalizes and commits the durable WAV. Safe to call from the
+     * capture thread; idempotent and a no-op if already closed or finished.
+     */
+    fun endInput() = Unit
+
+    /**
      * Finalizes the buffered audio and blocks until its transcript or a
      * failure. Call on a worker thread, after the WAV has been made durable:
      * [CommitOutcome.Fallback] means the session failed at some point and

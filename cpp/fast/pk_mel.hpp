@@ -32,8 +32,9 @@ private:
     double preemph_, guard_, mag_power_;
     bool per_feature_;
     std::vector<float> window_;
-    std::vector<uint32_t> bitrev_;
-    std::vector<double> tw_re_, tw_im_;         // per-stage twiddles, concatenated
+    std::vector<uint32_t> bitrev_half_;         // bit-reversal for n_fft/2 complex FFT
+    std::vector<float> tw_re_, tw_im_;          // per-stage twiddles for n_fft/2 FFT
+    std::vector<float> unpack_re_, unpack_im_;  // real-FFT unpack twiddles W_N^k (k=0..n_fft/4)
     std::vector<uint32_t> fb_lo_, fb_hi_;       // nonzero bin range per filter
     std::vector<float> fb_;                     // [n_mels][n_bins]
 };

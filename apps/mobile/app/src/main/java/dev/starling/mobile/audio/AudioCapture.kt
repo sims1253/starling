@@ -109,6 +109,7 @@ class AudioCapture(
         diskWarned: Boolean = false,
         onDiskLow: ((minutesLeft: Long) -> Unit)? = null,
         source: PcmSource? = null,
+        onInputEnded: (() -> Unit)? = null,
     ): String? = synchronized(lock) {
         if (state != State.IDLE || worker?.isAlive == true) {
             return@synchronized "A recording is already stopping"
@@ -117,10 +118,10 @@ class AudioCapture(
         // Explicit source (e.g. a keyboard PCM pipe) takes precedence; debug
         // builds may otherwise stand a test WAV in for the microphone.
         val injectedSource = source ?: PcmSource.debugSource?.invoke()
-        val bufferSize: Int
+        val readChunkSize: Int
         val audioRecord: PcmSource
         if (injectedSource != null) {
-            bufferSize = WavWriter.SAMPLE_RATE / 2
+            readChunkSize = WavWriter.SAMPLE_RATE / 2
             audioRecord = injectedSource
         } else {
             val minBuffer = AudioRecord.getMinBufferSize(
@@ -130,8 +131,12 @@ class AudioCapture(
             )
             if (minBuffer <= 0) return@synchronized "This device does not support 16 kHz microphone capture"
 
-            bufferSize = maxOf(minBuffer * 2, WavWriter.SAMPLE_RATE / 2)
-            audioRecord = openMicrophone(context, bufferSize) ?: return@synchronized "Unable to initialize the microphone"
+            // Keep AudioRecord's internal ring buffer generous (250 ms+) to
+            // avoid overruns, while reading in 40 ms slices so live streaming
+            // and stop latency stay responsive.
+            val ringBufferSize = maxOf(minBuffer * 2, WavWriter.SAMPLE_RATE / 2)
+            readChunkSize = minOf(ringBufferSize, MIC_READ_CHUNK_BYTES)
+            audioRecord = openMicrophone(context, ringBufferSize) ?: return@synchronized "Unable to initialize the microphone"
         }
 
         val wavWriter = try {
@@ -176,7 +181,7 @@ class AudioCapture(
             },
         )
         worker = Thread(
-            { captureLoop(audioRecord, wavWriter, bufferSize, onChunk, onEnded, token, diskWatch) },
+            { captureLoop(audioRecord, wavWriter, readChunkSize, onChunk, onEnded, onInputEnded, token, diskWatch) },
             "starling-audio-capture",
         ).also { it.start() }
         null
@@ -449,6 +454,7 @@ class AudioCapture(
         bufferSize: Int,
         onChunk: AudioChunkListener?,
         onEnded: (() -> Unit)?,
+        onInputEnded: (() -> Unit)?,
         token: Long,
         diskWatch: Thread,
     ) {
@@ -498,6 +504,10 @@ class AudioCapture(
                 }
             }
         } finally {
+            // Signal live streaming that no more audio will arrive before
+            // paying the two WAV finish() fsyncs and AudioRecord release, so
+            // tail transcription overlaps with disk durability.
+            if (onInputEnded != null) runCatching { onInputEnded() }
             // The take is over: its watch can no longer stop anything.
             lowDisk.close(token)
             diskWatch.interrupt()
@@ -531,6 +541,9 @@ class AudioCapture(
          * actually completed (see WavWriter).
          */
         const val CHECKPOINT_INTERVAL_MILLIS = 1_000L
+
+        /** 40 ms of 16 kHz mono PCM16 (1280 bytes): keeps live chunk and stop latency low. */
+        private const val MIC_READ_CHUNK_BYTES = WavWriter.SAMPLE_RATE * WavWriter.BYTES_PER_SAMPLE / 25
 
         /**
          * How long the single stop-executor thread may idle before it

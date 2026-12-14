@@ -93,22 +93,18 @@ void compute_mel(const Cohere2Model& model, const float* pcm, size_t S,
     const float preemph = fe.preemphasis;
     const double log_guard = (double)fe.log_zero_guard;
 
-    // 1. Preemphasis in double
-    std::vector<double> pre(S);
+    // Preemphasize directly into the zero-padded STFT input.
+    const size_t pad = n_fft / 2;
+    std::vector<double> padded(S + n_fft, 0.0);
     if (S > 0) {
-        pre[0] = (double)pcm[0];
+        padded[pad] = pcm[0];
         for (size_t t = 1; t < S; ++t) {
-            pre[t] = (double)pcm[t] - (double)preemph * (double)pcm[t - 1];
+            padded[pad + t] = (double)pcm[t] - (double)preemph * (double)pcm[t - 1];
         }
     }
 
-    const size_t valid_len = (S > 0) ? (S / hop) : 0;
-    const size_t pad = n_fft / 2;
-    const size_t padded_len = S + n_fft;
-    std::vector<double> padded(padded_len, 0.0);
-    for (size_t t = 0; t < S; ++t) padded[pad + t] = pre[t];
-
-    const size_t T = 1 + (padded_len - n_fft) / hop;
+    const size_t valid_len = S / hop;
+    const size_t T = 1 + valid_len;
     out.n_frames = (int)T;
     out.valid_frames = (int)std::min(valid_len, T);
     out.n_mels = (int)n_mels;
@@ -120,7 +116,19 @@ void compute_mel(const Cohere2Model& model, const float* pcm, size_t S,
     // Store temporarily feat-major for clean CMVN over valid frames
     std::vector<double> feat_major((size_t)n_mels * T, 0.0);
 
-    for (size_t t = 0; t < T; ++t) {
+    // Slaney triangles cover only a few adjacent bins. Trim zero tails
+    // once per chunk, retaining the dense sum's order within each band.
+    std::vector<std::pair<uint32_t, uint32_t>> bands(n_mels);
+    for (uint32_t m = 0; m < n_mels; ++m) {
+        const float* row = model.mel_filters.data() + (size_t)m * n_bins;
+        uint32_t first = 0, end = n_bins;
+        while (first < end && row[first] == 0) ++first;
+        while (end > first && row[end - 1] == 0) --end;
+        bands[m] = {first, end};
+    }
+
+    // CMVN ignores the final padded frame, which stays zero in out.data.
+    for (size_t t = 0; t < valid_len; ++t) {
         const size_t off = t * hop;
         for (uint32_t k = 0; k < n_fft; ++k) {
             fft_buf[k] = std::complex<double>((double)(float)(padded[off + k] * (double)model.mel_window[k]), 0.0);
@@ -134,7 +142,8 @@ void compute_mel(const Cohere2Model& model, const float* pcm, size_t S,
         for (uint32_t m = 0; m < n_mels; ++m) {
             const float* fb_row = model.mel_filters.data() + (size_t)m * n_bins;
             double acc = 0.0;
-            for (uint32_t b = 0; b < n_bins; ++b) {
+            const auto [first, end] = bands[m];
+            for (uint32_t b = first; b < end; ++b) {
                 acc += (double)fb_row[b] * power[b];
             }
             feat_major[(size_t)m * T + t] = std::log(acc + log_guard);

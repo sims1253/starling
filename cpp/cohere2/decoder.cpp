@@ -5,6 +5,7 @@
 //   - Backend::StepAlloc for single-token decode steps (no per-token re-plan)
 #include "decoder.hpp"
 
+#include "bf16.hpp"
 #include "lib/graph_helpers.hpp"
 #include "runtime/backend.hpp"
 #include "runtime/call_abort.hpp"
@@ -327,7 +328,7 @@ bool run_decoder(const Cohere2Model& model, const EncoderOutput& enc,
                                   ? dh
                                   : ggml_view_2d(c, dh, H_dec, 1, dh->nb[1], (size_t)(L - 1) * dh->nb[1]);
         // Tied lm_head = dec.embed.weight; return single argmax token ID as float (4 bytes!)
-        ggml_tensor* logits = ggml_mul_mat(c, embed_w, last_h);
+        ggml_tensor* logits = projection_matmul(c, embed_w, last_h);
         return ggml_cast(c, ggml_argmax(c, logits), GGML_TYPE_F32);
     };
 

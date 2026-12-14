@@ -116,7 +116,7 @@ internal class StreamPcmSource(
 
     companion object {
         private const val TAG = "StarlingPcm"
-        private const val POLL_TIMEOUT_MS = 50
+        private const val POLL_TIMEOUT_MS = 20
         internal const val POLL_EOF = 2
 
         fun fromParcelFileDescriptor(pfd: ParcelFileDescriptor): StreamPcmSource {
