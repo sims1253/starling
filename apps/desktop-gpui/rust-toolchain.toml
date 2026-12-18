@@ -2,5 +2,5 @@
 # bump it deliberately. rustup reads it for every cargo/rustc call under
 # apps/desktop-gpui.
 [toolchain]
-channel = "1.99.0"
+channel = "1.100.1"
 profile = "minimal"

@@ -14,7 +14,7 @@ use std::{
 
 use gpui::{
     AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable, Pixels, Render,
-    Subscription, Task, Timer, Window, div, prelude::*, px,
+    Subscription, Task, Window, div, prelude::*, px,
 };
 use starling_dictation::{
     client::{self, StarlingClient},
@@ -1154,7 +1154,9 @@ impl StarlingApp {
         let handle = self.playback.handle();
         cx.spawn(async move |this, cx| {
             loop {
-                Timer::after(Duration::from_millis(250)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
                 let notices = handle.take_notices();
                 let alive = this
                     .update(cx, |app, cx| {
@@ -2041,7 +2043,9 @@ impl StarlingApp {
     /// apart.
     fn schedule_export_notice_reset(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            Timer::after(Duration::from_millis(6_000)).await;
+            cx.background_executor()
+                .timer(Duration::from_millis(6_000))
+                .await;
             this.update(cx, |app, cx| {
                 app.export_notice = None;
                 cx.notify();
@@ -2061,7 +2065,9 @@ impl StarlingApp {
             EphemeralFlag::WavSaved(_) => 2_000,
         };
         cx.spawn(async move |this, cx| {
-            Timer::after(Duration::from_millis(delay)).await;
+            cx.background_executor()
+                .timer(Duration::from_millis(delay))
+                .await;
             this.update(cx, |app, cx| {
                 match &flag {
                     EphemeralFlag::Copied(owner) => {
@@ -2174,7 +2180,9 @@ impl StarlingApp {
         let generation = self.playback_generation;
         cx.spawn(async move |this, cx| {
             loop {
-                Timer::after(Duration::from_millis(250)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
                 // A failed update means the entity is destroyed: stop polling.
                 let watch = this
                     .update(cx, |app, cx| {
@@ -2257,10 +2265,13 @@ impl Render for StarlingApp {
 
         match self.pending_focus.take() {
             Some(PendingFocus::Staging) => match self.staging.as_ref() {
-                Some(staging) => window.focus(&staging.editor.focus_handle(cx)),
-                None => window.focus(&self.root_focus),
+                Some(staging) => {
+                    let focus = staging.editor.focus_handle(cx);
+                    window.focus(&focus, cx);
+                }
+                None => window.focus(&self.root_focus, cx),
             },
-            Some(PendingFocus::Root) => window.focus(&self.root_focus),
+            Some(PendingFocus::Root) => window.focus(&self.root_focus, cx),
             None => {}
         }
 

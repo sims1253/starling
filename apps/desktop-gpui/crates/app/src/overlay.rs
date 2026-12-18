@@ -605,14 +605,9 @@ impl StarlingApp {
                             };
                             place_overlay(&[monitor], None, overlay_size, 1.)
                         })
-                    })
-                    .ok()
-                    .flatten(),
+                    }),
             };
-            let display_id = cx
-                .update(|cx| cx.primary_display().map(|display| display.id()))
-                .ok()
-                .flatten();
+            let display_id = cx.update(|cx| cx.primary_display().map(|display| display.id()));
             let bounds = Bounds::new(
                 origin.unwrap_or_else(|| point(px(0.), px(0.))),
                 overlay_size,
@@ -636,6 +631,7 @@ impl StarlingApp {
                 window_min_size: None,
                 window_decorations: Some(WindowDecorations::Client),
                 tabbing_identifier: None,
+                ..Default::default()
             };
             // Hidden, re-moded or done while the placement was looked up:
             // never map a window nobody wants.
@@ -645,9 +641,11 @@ impl StarlingApp {
             if !current {
                 return;
             }
-            let opened = cx.open_window(options, |window, cx| {
-                cx.new(|cx| OverlayView::new(app, window, cx))
-            });
+            let opened = cx
+                .open_window(options, |window, cx| {
+                    cx.new(|cx| OverlayView::new(app, window, cx))
+                })
+                .await;
             let kept = this.update(cx, |this, cx| {
                 let current = this.overlay.generation == generation;
                 if current {

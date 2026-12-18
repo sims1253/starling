@@ -8,7 +8,8 @@ repository = "https://github.com/sims1253/starling"
 description = "Starling desktop dictation app built with gpui"
 
 [dependencies]
-gpui = "0.2.2"
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
 global-hotkey = "0.11"
 starling-dictation = { path = "../dictation" }
 starling-processing = { path = "../processing" }
@@ -41,7 +42,7 @@ windows = { version = "0.101", features = ["Win32_Foundation", "Win32_UI_Windows
 raw-window-handle = "0.6"
 
 [dev-dependencies]
-gpui = { version = "0.2.2", features = ["test-support"] }
+gpui = { version = "0.3.0", features = ["test-support"] }
 tempfile = "3"
 starling-insertion = { path = "../insertion", features = ["test-doubles"] }
 starling-runtime = { path = "../runtime", features = ["test-doubles"] }

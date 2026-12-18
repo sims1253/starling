@@ -30,7 +30,7 @@
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use gpui::{AppContext, Context, Timer};
+use gpui::{AppContext, Context};
 use starling_dictation::settings::{FeedbackSettings, PlaybackMode};
 
 use crate::activation::TakeId;
@@ -285,7 +285,7 @@ impl StarlingApp {
                 })
                 .unwrap_or(false);
             if played {
-                Timer::after(cue_length()).await;
+                cx.background_executor().timer(cue_length()).await;
             }
             this.update(cx, |app, _| app.begin_deferred_attenuation(take))
                 .ok();
@@ -344,7 +344,9 @@ impl StarlingApp {
         let preview = self.cue_gate.preview_started();
         self.play_cue(Cue::Start, volume);
         cx.spawn(async move |this, cx| {
-            Timer::after(cue_length() + Duration::from_millis(250)).await;
+            cx.background_executor()
+                .timer(cue_length() + Duration::from_millis(250))
+                .await;
             this.update(cx, |app, _| {
                 if app.cue_gate.preview_stop(preview)
                     && app.recording_take.is_none()
