@@ -80,14 +80,6 @@ struct SliderTrack {
     dragging: bool,
 }
 
-impl IntoElement for SliderTrack {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for SliderTrack {
     type RequestLayoutState = ();
     type PrepaintState = ();

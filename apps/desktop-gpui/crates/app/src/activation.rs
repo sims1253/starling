@@ -631,7 +631,7 @@ impl StarlingApp {
             // turn.
             let mut wait = POLL_INTERVAL;
             loop {
-                gpui::Timer::after(wait).await;
+                cx.background_executor().timer(wait).await;
                 match this.update(cx, |app, cx| app.poll_activation(cx)) {
                     Ok(next) => wait = next,
                     Err(_) => break,

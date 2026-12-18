@@ -28,8 +28,8 @@ mod views;
 use std::time::Instant;
 
 use gpui::{
-    AppContext, Application, Bounds, Size, TitlebarOptions, WindowBounds, WindowDecorations,
-    WindowOptions, px, size,
+    AppContext, Bounds, Size, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions, px,
+    size,
 };
 
 use crate::app::StarlingApp;
@@ -47,7 +47,7 @@ fn main() {
         .map(|value| value == "1")
         .unwrap_or(false);
 
-    Application::new()
+    gpui_platform::application()
         .with_assets(assets::Assets)
         .run(move |cx| {
             theme::register_fonts(cx);
@@ -77,7 +77,7 @@ fn main() {
                 ..Default::default()
             };
 
-            let window = cx.open_window(options, |_window, cx| {
+            let window = cx.open_window(options, move |_window, cx| {
                 cx.new(|cx| {
                     let mut app = StarlingApp::new(started, diagnostics, cx);
                     app.init(cx);
@@ -94,7 +94,7 @@ fn main() {
             // purpose.
             // The dictation overlay (#221) is a window too: only the main
             // window going away quits.
-            std::mem::forget(cx.on_window_closed(|cx| {
+            std::mem::forget(cx.on_window_closed(|cx, _window_id| {
                 if cx
                     .windows()
                     .into_iter()
@@ -104,10 +104,10 @@ fn main() {
                 }
             }));
 
-            match window {
+            cx.spawn(async move |cx| match window.await {
                 Ok(handle) => {
-                    if let Err(err) = handle.update(cx, |app, window, _cx| {
-                        window.focus(&app.root_focus);
+                    if let Err(err) = handle.update(cx, |app, window, cx| {
+                        window.focus(&app.root_focus, cx);
                     }) {
                         eprintln!("Could not focus the Starling window: {err}");
                     }
@@ -131,7 +131,8 @@ fn main() {
                 Err(err) => {
                     eprintln!("Could not open the Starling window: {err}");
                 }
-            }
+            })
+            .detach();
         });
 }
 

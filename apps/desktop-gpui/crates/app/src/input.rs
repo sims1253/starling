@@ -375,14 +375,6 @@ struct PrepaintState {
     selection: Option<PaintQuad>,
 }
 
-impl IntoElement for TextFieldElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for TextFieldElement {
     type RequestLayoutState = ();
     type PrepaintState = PrepaintState;
@@ -499,8 +491,15 @@ impl Element for TextFieldElement {
             window.paint_quad(selection)
         }
         if let Some(line) = prepaint.line.take() {
-            line.paint(bounds.origin, window.line_height(), window, cx)
-                .ok();
+            line.paint(
+                bounds.origin,
+                window.line_height(),
+                gpui::TextAlign::Left,
+                None,
+                window,
+                cx,
+            )
+            .ok();
 
             if focus_handle.is_focused(window)
                 && let Some(cursor) = prepaint.cursor.take()
@@ -592,6 +591,7 @@ impl Render for TextField {
                     offset: point(px(0.), px(0.)),
                     blur_radius: px(0.),
                     spread_radius: px(2.),
+                    inset: false,
                 }])
             })
             .child(TextFieldElement { input: cx.entity() })

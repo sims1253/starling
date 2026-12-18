@@ -858,7 +858,7 @@ impl StagingEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         let offset = self.index_for_mouse(event.position);
         self.goal_x = None;
         if event.click_count >= 2 {
@@ -1227,14 +1227,6 @@ struct EditorPrepaint {
     layout: Option<EditorLayout>,
     selections: Vec<PaintQuad>,
     cursor: Option<PaintQuad>,
-}
-
-impl IntoElement for EditorElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 /// The text runs for `[start, end)` of the text: one per region-kind

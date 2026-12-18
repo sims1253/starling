@@ -1203,6 +1203,7 @@ mod tests {
         host: &starling_runtime_host::HostHandle,
         server: SocketAddr,
     ) -> gpui::Entity<StarlingApp> {
+        cx.executor().allow_parking();
         let socket = host.socket_path().to_path_buf();
         let app = cx.new(|cx| {
             let mut app = StarlingApp::for_test(Some(store.clone()), cx);
