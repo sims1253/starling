@@ -2253,7 +2253,117 @@ pub fn flash_attention_gqa_plane_kernel(
         let mut m = scale * 0.0f32 - 3.4028235e38f32;
         let mut l = 0.0f32;
 
+        // 4-key tiled online softmax: 4× fewer output rescales, 4× K/V MLP, branchless inner loop.
+        let stride_kv = nkv * hd;
         let mut ki = 0u32;
+        while ki + 4u32 <= k_end {
+            let kb0 = (ki as usize * nkv + kvh) * hd;
+            let kb1 = kb0 + stride_kv;
+            let kb2 = kb1 + stride_kv;
+            let kb3 = kb2 + stride_kv;
+
+            let mut d_a0 = 0.0f32;
+            let mut d_a1 = 0.0f32;
+            let mut d_b0 = 0.0f32;
+            let mut d_b1 = 0.0f32;
+            let mut d_c0 = 0.0f32;
+            let mut d_c1 = 0.0f32;
+            let mut d_d0 = 0.0f32;
+            let mut d_d1 = 0.0f32;
+
+            if d0 < head_dim {
+                let du = d0 as usize;
+                d_a0 += q0 * k[kb0 + du];
+                d_b0 += q0 * k[kb1 + du];
+                d_c0 += q0 * k[kb2 + du];
+                d_d0 += q0 * k[kb3 + du];
+            }
+            if d1 < head_dim {
+                let du = d1 as usize;
+                d_a1 += q1 * k[kb0 + du];
+                d_b1 += q1 * k[kb1 + du];
+                d_c1 += q1 * k[kb2 + du];
+                d_d1 += q1 * k[kb3 + du];
+            }
+            if use_four_regs {
+                if d2 < head_dim {
+                    let du = d2 as usize;
+                    d_a0 += q2 * k[kb0 + du];
+                    d_b0 += q2 * k[kb1 + du];
+                    d_c0 += q2 * k[kb2 + du];
+                    d_d0 += q2 * k[kb3 + du];
+                }
+                if d3 < head_dim {
+                    let du = d3 as usize;
+                    d_a1 += q3 * k[kb0 + du];
+                    d_b1 += q3 * k[kb1 + du];
+                    d_c1 += q3 * k[kb2 + du];
+                    d_d1 += q3 * k[kb3 + du];
+                }
+            }
+
+            let s0 = plane_sum(d_a0 + d_a1) * scale;
+            let s1 = plane_sum(d_b0 + d_b1) * scale;
+            let s2 = plane_sum(d_c0 + d_c1) * scale;
+            let s3 = plane_sum(d_d0 + d_d1) * scale;
+
+            let m01 = if s0 > s1 { s0 } else { s1 };
+            let m23 = if s2 > s3 { s2 } else { s3 };
+            let m_tile = if m01 > m23 { m01 } else { m23 };
+            let m_new = if m_tile > m { m_tile } else { m };
+            let alpha = if m_new > m { (m - m_new).exp() } else { 1.0f32 };
+            let p0 = if s0 == m_new {
+                1.0f32
+            } else {
+                (s0 - m_new).exp()
+            };
+            let p1 = if s1 == m_new {
+                1.0f32
+            } else {
+                (s1 - m_new).exp()
+            };
+            let p2 = if s2 == m_new {
+                1.0f32
+            } else {
+                (s2 - m_new).exp()
+            };
+            let p3 = if s3 == m_new {
+                1.0f32
+            } else {
+                (s3 - m_new).exp()
+            };
+            m = m_new;
+            l = l * alpha + ((p0 + p1) + (p2 + p3));
+
+            if d0 < head_dim {
+                let du = d0 as usize;
+                let vo =
+                    (p0 * v[kb0 + du] + p1 * v[kb1 + du]) + (p2 * v[kb2 + du] + p3 * v[kb3 + du]);
+                o0 = o0 * alpha + vo;
+            }
+            if d1 < head_dim {
+                let du = d1 as usize;
+                let vo =
+                    (p0 * v[kb0 + du] + p1 * v[kb1 + du]) + (p2 * v[kb2 + du] + p3 * v[kb3 + du]);
+                o1 = o1 * alpha + vo;
+            }
+            if use_four_regs {
+                if d2 < head_dim {
+                    let du = d2 as usize;
+                    let vo = (p0 * v[kb0 + du] + p1 * v[kb1 + du])
+                        + (p2 * v[kb2 + du] + p3 * v[kb3 + du]);
+                    o2 = o2 * alpha + vo;
+                }
+                if d3 < head_dim {
+                    let du = d3 as usize;
+                    let vo = (p0 * v[kb0 + du] + p1 * v[kb1 + du])
+                        + (p2 * v[kb2 + du] + p3 * v[kb3 + du]);
+                    o3 = o3 * alpha + vo;
+                }
+            }
+            ki += 4u32;
+        }
+
         while ki < k_end {
             let kv_base = (ki as usize * nkv + kvh) * hd;
             let mut dot_p = 0.0f32;
@@ -2451,7 +2561,7 @@ pub fn launch_linear_dev(
                             client,
                             count,
                             dim,
-                            BufferArg::from_raw_parts(x.clone(), k),
+                            BufferArg::from_raw_parts(x.clone(), k / 4),
                             BufferArg::from_raw_parts(wh.clone(), n * k / 4),
                             BufferArg::from_raw_parts(b_h, b_len),
                             BufferArg::from_raw_parts(out.clone(), n),
@@ -2470,7 +2580,7 @@ pub fn launch_linear_dev(
                                 client,
                                 count,
                                 dim,
-                                BufferArg::from_raw_parts(x.clone(), k),
+                                BufferArg::from_raw_parts(x.clone(), k / 4),
                                 BufferArg::from_raw_parts(wh.clone(), n * k / 8),
                                 BufferArg::from_raw_parts(b_h, b_len),
                                 BufferArg::from_raw_parts(out.clone(), n),
@@ -2500,23 +2610,45 @@ pub fn launch_linear_dev(
                         }
                     }
                 }
-                GpuWeightKind::PackedQ8_0 { scales, qs_u32 } => unsafe {
-                    gemv_q8_0_plane_kernel::launch_unchecked(
-                        client,
-                        count,
-                        dim,
-                        BufferArg::from_raw_parts(x.clone(), k),
-                        BufferArg::from_raw_parts(scales.clone(), n * (k / 32)),
-                        BufferArg::from_raw_parts(qs_u32.clone(), n * (k / 4)),
-                        BufferArg::from_raw_parts(b_h, b_len),
-                        BufferArg::from_raw_parts(out.clone(), n),
-                        k as u32,
-                        n as u32,
-                        has_bias,
-                        add_r,
-                        ps,
-                    );
-                },
+                GpuWeightKind::PackedQ8_0 { scales, qs_u32 } => {
+                    if super::gpu_fast_gemm::supports_vec4_u32(client) && k.is_multiple_of(32) {
+                        unsafe {
+                            super::gpu_fast_gemm::gemv_q8_0_vec4_plane_kernel::launch_unchecked(
+                                client,
+                                count,
+                                dim,
+                                BufferArg::from_raw_parts(x.clone(), k / 4),
+                                BufferArg::from_raw_parts(scales.clone(), n * (k / 32)),
+                                BufferArg::from_raw_parts(qs_u32.clone(), n * (k / 16)),
+                                BufferArg::from_raw_parts(b_h, b_len),
+                                BufferArg::from_raw_parts(out.clone(), n),
+                                k as u32,
+                                n as u32,
+                                has_bias,
+                                add_r,
+                                ps,
+                            );
+                        }
+                    } else {
+                        unsafe {
+                            gemv_q8_0_plane_kernel::launch_unchecked(
+                                client,
+                                count,
+                                dim,
+                                BufferArg::from_raw_parts(x.clone(), k),
+                                BufferArg::from_raw_parts(scales.clone(), n * (k / 32)),
+                                BufferArg::from_raw_parts(qs_u32.clone(), n * (k / 4)),
+                                BufferArg::from_raw_parts(b_h, b_len),
+                                BufferArg::from_raw_parts(out.clone(), n),
+                                k as u32,
+                                n as u32,
+                                has_bias,
+                                add_r,
+                                ps,
+                            );
+                        }
+                    }
+                }
             }
             return;
         }
@@ -2819,6 +2951,64 @@ fn launch_ffn_swiglu_dev(
 ) {
     let k = gate.in_features;
     let n = gate.out_features;
+    if rows == 0 || n == 0 || k == 0 {
+        return;
+    }
+    assert_eq!(
+        (up.in_features, up.out_features),
+        (k, n),
+        "FFN gate/up shape mismatch"
+    );
+    // `gemv_q8_0_vec4_swiglu_plane_kernel` binds 8 storage buffers; CubeCL's
+    // `max_bindings` already accounts for wgpu's internal variable-length buffer.
+    if rows == 1
+        && k.is_multiple_of(32)
+        && client.properties().hardware.max_bindings >= 8
+        && super::gpu_fast_gemm::supports_vec4_u32(client)
+        && gate.bias.is_some() == up.bias.is_some()
+        && let Some(ps) = fixed_plane_size(client)
+        && let (
+            GpuWeightKind::PackedQ8_0 {
+                scales: gs,
+                qs_u32: gq,
+            },
+            GpuWeightKind::PackedQ8_0 {
+                scales: us,
+                qs_u32: uq,
+            },
+        ) = (&gate.kind, &up.kind)
+    {
+        let has_bias = u32::from(gate.bias.is_some());
+        let (bg, bg_len) = match &gate.bias {
+            Some(b) => (b.clone(), n),
+            None => (zero_bias.clone(), 1),
+        };
+        let (bu, bu_len) = match &up.bias {
+            Some(b) => (b.clone(), n),
+            None => (zero_bias.clone(), 1),
+        };
+        let cubes_x = n.div_ceil(GEMV_ROWS_PER_CUBE) as u32;
+        unsafe {
+            super::gpu_fast_gemm::gemv_q8_0_vec4_swiglu_plane_kernel::launch_unchecked(
+                client,
+                CubeCount::Static(cubes_x, 1, 1),
+                CubeDim::new_2d(ps, GEMV_ROWS_PER_CUBE as u32),
+                BufferArg::from_raw_parts(x.clone(), k / 4),
+                BufferArg::from_raw_parts(gs.clone(), n * (k / 32)),
+                BufferArg::from_raw_parts(gq.clone(), n * (k / 16)),
+                BufferArg::from_raw_parts(bg, bg_len),
+                BufferArg::from_raw_parts(us.clone(), n * (k / 32)),
+                BufferArg::from_raw_parts(uq.clone(), n * (k / 16)),
+                BufferArg::from_raw_parts(bu, bu_len),
+                BufferArg::from_raw_parts(out_act.clone(), n),
+                k as u32,
+                n as u32,
+                has_bias,
+                ps,
+            );
+        }
+        return;
+    }
     if rows > 1 {
         if let (GpuWeightKind::PackedF16(wg), GpuWeightKind::PackedF16(wu)) = (&gate.kind, &up.kind)
         {
@@ -3012,8 +3202,46 @@ impl GpuCohere2Session {
             conv6_b: up_f32(&sub.conv6_b),
             out: GpuWeight::upload_with_policy(&client, &sub.out, policy, false)?,
         };
+        let ec = &encoder.config;
+        let dc = &decoder.config;
+        let check_ffn = |name: &str,
+                         gate: &LinearWeight,
+                         up: &LinearWeight,
+                         in_d: usize,
+                         out_d: usize|
+         -> Result<()> {
+            if (gate.in_features(), gate.out_features()) != (in_d, out_d) {
+                return Err(EngineError::ShapeMismatch {
+                    name: format!("{name}.gate"),
+                    expected: vec![out_d, in_d],
+                    actual: vec![gate.out_features(), gate.in_features()],
+                });
+            }
+            if (up.in_features(), up.out_features()) != (in_d, out_d) {
+                return Err(EngineError::ShapeMismatch {
+                    name: format!("{name}.up"),
+                    expected: vec![out_d, in_d],
+                    actual: vec![up.out_features(), up.in_features()],
+                });
+            }
+            Ok(())
+        };
         let mut enc_layers = Vec::with_capacity(encoder.layers.len());
-        for l in &encoder.layers {
+        for (i, l) in encoder.layers.iter().enumerate() {
+            check_ffn(
+                &format!("enc.{i}.ffn1"),
+                &l.ffn1.gate,
+                &l.ffn1.up,
+                ec.hidden_size,
+                ec.intermediate_size,
+            )?;
+            check_ffn(
+                &format!("enc.{i}.ffn2"),
+                &l.ffn2.gate,
+                &l.ffn2.up,
+                ec.hidden_size,
+                ec.intermediate_size,
+            )?;
             enc_layers.push(GpuEncLayer {
                 ffn1_norm: up_f32(&l.ffn1.norm),
                 ffn1_gate: GpuWeight::upload_with_policy(&client, &l.ffn1.gate, policy, false)?,
@@ -3038,7 +3266,14 @@ impl GpuCohere2Session {
             });
         }
         let mut dec_layers = Vec::with_capacity(decoder.layers.len());
-        for l in &decoder.layers {
+        for (i, l) in decoder.layers.iter().enumerate() {
+            check_ffn(
+                &format!("dec.{i}.ffn"),
+                &l.ffn_gate,
+                &l.ffn_up,
+                dc.hidden_size,
+                dc.intermediate_size,
+            )?;
             dec_layers.push(GpuDecLayer {
                 self_norm: up_f32(&l.self_norm),
                 self_q: GpuWeight::upload_with_policy(&client, &l.self_q, policy, true)?,
@@ -3060,9 +3295,6 @@ impl GpuCohere2Session {
                 ffn_down: GpuWeight::upload_with_policy(&client, &l.ffn_down, policy, true)?,
             });
         }
-
-        let ec = &encoder.config;
-        let dc = &decoder.config;
         Ok(Self {
             zero_bias: client.create_from_slice(f32::as_bytes(&[0.0f32])),
             subsampler,
@@ -3613,11 +3845,41 @@ impl GpuCohere2Session {
             1.0,
         );
 
-        // Read back only requested alignment taps (if any).
+        // Batch read back all requested alignment taps in a single GPU sync barrier.
         let mut tapped = Vec::with_capacity(tapped_handles.len());
-        for (li, th) in tapped_handles {
+        if !tapped_handles.is_empty() {
             cancel.check()?;
-            tapped.push((li, self.read_f32(th, h_sz)?));
+            let handles: Vec<Handle> = tapped_handles.iter().map(|(_, h)| h.clone()).collect();
+            let buffers = self
+                .client
+                .read(handles)
+                .map_err(|e| EngineError::Backend {
+                    backend: self.device_name.clone(),
+                    message: format!("GPU alignment tap readback failed: {e:?}"),
+                })?;
+            if buffers.len() != tapped_handles.len() {
+                return Err(EngineError::Backend {
+                    backend: self.device_name.clone(),
+                    message: format!(
+                        "GPU alignment tap readback count mismatch: got {}, expected {}",
+                        buffers.len(),
+                        tapped_handles.len()
+                    ),
+                });
+            }
+            for ((li, _), bytes) in tapped_handles.into_iter().zip(buffers) {
+                let slice = f32::from_bytes(&bytes);
+                if slice.len() < h_sz {
+                    return Err(EngineError::Backend {
+                        backend: self.device_name.clone(),
+                        message: format!(
+                            "truncated alignment tap readback: got {} floats, expected {h_sz}",
+                            slice.len()
+                        ),
+                    });
+                }
+                tapped.push((li, slice[..h_sz].to_vec()));
+            }
         }
         Ok((enc_proj, tapped))
     }
@@ -3975,29 +4237,19 @@ impl GpuCohere2Session {
                     1.0,
                 );
 
-                // SwiGLU MLP
+                // SwiGLU MLP (uses fused gate+up+SwiGLU GEMV for single-token Q8_0 decode)
                 launch_rmsnorm_dev(&self.client, &dh, &dl.ffn_norm, &u, l, h_dec, self.dec_eps);
-                launch_linear_dev(
+                launch_ffn_swiglu_dev(
                     &self.client,
                     &u,
                     l,
                     &dl.ffn_gate,
-                    &g,
-                    &self.zero_bias,
-                    false,
-                    1.0,
-                );
-                launch_linear_dev(
-                    &self.client,
-                    &u,
-                    l,
                     &dl.ffn_up,
+                    &g,
                     &fup,
+                    &fact,
                     &self.zero_bias,
-                    false,
-                    1.0,
                 );
-                launch_swiglu_dev(&self.client, &g, &fup, &fact, l * inter);
                 launch_linear_dev(
                     &self.client,
                     &fact,
