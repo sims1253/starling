@@ -1337,22 +1337,21 @@ impl AsrProvider for Cohere2Model {
                     } else {
                         Vec::new()
                     };
-                    // Run subsampler on CPU SIMD so its 1D activations aren't round-tripped
-                    // to GPU solely for SiLU before feeding the resident 24/48-layer GPU stack.
+                    // Run ConvSubsampler -> Encoder -> Decoder 100% resident on GPU (zero CPU round-trip).
                     let tp = std::time::Instant::now();
-                    let cpu_sub = crate::backend::CpuSimdBackend::new();
-                    let (sub_out, t_enc, valid_enc) = self.encoder.subsampler.forward(
-                        &cpu_sub,
+                    let (sub_h, t_enc, valid_enc) = gpu.run_subsampler_dev(
                         &mel.data,
                         mel.n_frames,
                         self.config.encoder.n_mels,
                         mel.valid_frames,
-                        cancel,
                     )?;
+                    if _profile {
+                        let _ = cubecl::future::block_on(gpu.client().sync());
+                    }
                     let sub_ms = tp.elapsed().as_secs_f64() * 1000.0;
                     let tp = std::time::Instant::now();
                     let (enc_proj_dev, tapped) =
-                        gpu.run_encoder_dev(&sub_out, t_enc, valid_enc, &taps, cancel)?;
+                        gpu.run_encoder_from_handle(sub_h, t_enc, valid_enc, &taps, cancel)?;
                     if _profile {
                         let _ = cubecl::future::block_on(gpu.client().sync());
                     }

@@ -8,8 +8,21 @@ use starling_engine::audio::{FrontendConfig, MelFrontend};
     feature = "rocm",
     feature = "cubecl-cpu"
 ))]
+use starling_engine::backend::gpu_fast_gemm::{
+    gemm_bf16_vec4_32x64_kernel, gemm_bf16_vec4_64x64_kernel, gemm_bf16_vec4_64x128_kernel,
+    gemm_f16_f32acc_64x128_kernel, gemm_f16_tileacc_32x64_kernel, gemm_f16_tileacc_64x128_kernel,
+    gemv_bf16_vec4_plane_kernel, gemv_q8_0_vec4_plane_kernel, supports_f16, supports_vec4_u32,
+};
+#[cfg(any(
+    feature = "wgpu",
+    feature = "vulkan",
+    feature = "metal",
+    feature = "cuda",
+    feature = "rocm",
+    feature = "cubecl-cpu"
+))]
 use starling_engine::backend::gpu_session::{
-    GpuWeight, argmax_dev_kernel, fixed_plane_size, flash_attention_gqa_dev_kernel,
+    GpuWeight, GpuWeightKind, argmax_dev_kernel, fixed_plane_size, flash_attention_gqa_dev_kernel,
     launch_flash_attention_dev, launch_linear_dev, rmsnorm_rope_neox_dev_kernel,
 };
 use starling_engine::backend::{ComputeBackend, CpuSimdBackend, default_backend, try_default_gpu};
@@ -422,6 +435,343 @@ fn main() {
                     );
                 },
             );
+
+            // Fast vectorized & FP16 GEMM/GEMV sweep
+            let has_f16 = supports_f16(client);
+            let has_v4 = supports_vec4_u32(client);
+            let ps = fixed_plane_size(client);
+            println!("-----------------------------------------------------------------------");
+            println!("Vectorized / FP16 sweep (f16={has_f16}, vec4_u32={has_v4}, plane={ps:?}):");
+            let GpuWeightKind::PackedBf16(ref w_bf16_h) = gw_bf16.kind else {
+                panic!("expected packed bf16");
+            };
+            let g32 =
+                cubecl::prelude::CubeCount::Static(2304u32.div_ceil(64), 100u32.div_ceil(32), 1);
+            let g64 =
+                cubecl::prelude::CubeCount::Static(2304u32.div_ceil(64), 100u32.div_ceil(64), 1);
+            let g128 =
+                cubecl::prelude::CubeCount::Static(2304u32.div_ceil(128), 100u32.div_ceil(64), 1);
+            bench_gpu_resident(
+                "bf16 vec4 32x64 (stream 24x)",
+                client,
+                10,
+                24.0,
+                || unsafe {
+                    for _ in 0..24 {
+                        gemm_bf16_vec4_32x64_kernel::launch_unchecked(
+                            client,
+                            g32.clone(),
+                            cubecl::prelude::CubeDim::new_1d(128),
+                            cubecl::prelude::BufferArg::from_raw_parts(x_h.clone(), 100 * 768),
+                            cubecl::prelude::BufferArg::from_raw_parts(
+                                w_bf16_h.clone(),
+                                2304 * 768 / 2,
+                            ),
+                            cubecl::prelude::BufferArg::from_raw_parts(zero_bias.clone(), 1),
+                            cubecl::prelude::BufferArg::from_raw_parts(y_h.clone(), 100 * 2304),
+                            100u32,
+                            768u32,
+                            2304u32,
+                            0u32,
+                            0u32,
+                            1.0f32,
+                        );
+                    }
+                },
+            );
+            bench_gpu_resident(
+                "bf16 vec4 64x64 (stream 24x)",
+                client,
+                10,
+                24.0,
+                || unsafe {
+                    for _ in 0..24 {
+                        gemm_bf16_vec4_64x64_kernel::launch_unchecked(
+                            client,
+                            g64.clone(),
+                            cubecl::prelude::CubeDim::new_1d(256),
+                            cubecl::prelude::BufferArg::from_raw_parts(x_h.clone(), 100 * 768),
+                            cubecl::prelude::BufferArg::from_raw_parts(
+                                w_bf16_h.clone(),
+                                2304 * 768 / 2,
+                            ),
+                            cubecl::prelude::BufferArg::from_raw_parts(zero_bias.clone(), 1),
+                            cubecl::prelude::BufferArg::from_raw_parts(y_h.clone(), 100 * 2304),
+                            100u32,
+                            768u32,
+                            2304u32,
+                            0u32,
+                            0u32,
+                            1.0f32,
+                        );
+                    }
+                },
+            );
+            bench_gpu_resident(
+                "bf16 vec4 64x128 (stream 24x)",
+                client,
+                10,
+                24.0,
+                || unsafe {
+                    for _ in 0..24 {
+                        gemm_bf16_vec4_64x128_kernel::launch_unchecked(
+                            client,
+                            g128.clone(),
+                            cubecl::prelude::CubeDim::new_1d(256),
+                            cubecl::prelude::BufferArg::from_raw_parts(x_h.clone(), 100 * 768),
+                            cubecl::prelude::BufferArg::from_raw_parts(
+                                w_bf16_h.clone(),
+                                2304 * 768 / 2,
+                            ),
+                            cubecl::prelude::BufferArg::from_raw_parts(zero_bias.clone(), 1),
+                            cubecl::prelude::BufferArg::from_raw_parts(y_h.clone(), 100 * 2304),
+                            100u32,
+                            768u32,
+                            2304u32,
+                            0u32,
+                            0u32,
+                            1.0f32,
+                        );
+                    }
+                },
+            );
+            if has_f16 {
+                bench_gpu_resident(
+                    "f16 f32acc 64x128 (stream 24x)",
+                    client,
+                    10,
+                    24.0,
+                    || unsafe {
+                        for _ in 0..24 {
+                            gemm_f16_f32acc_64x128_kernel::launch_unchecked(
+                                client,
+                                g128.clone(),
+                                cubecl::prelude::CubeDim::new_1d(256),
+                                cubecl::prelude::BufferArg::from_raw_parts(x_h.clone(), 100 * 768),
+                                cubecl::prelude::BufferArg::from_raw_parts(
+                                    w_bf16_h.clone(),
+                                    2304 * 768 / 2,
+                                ),
+                                cubecl::prelude::BufferArg::from_raw_parts(zero_bias.clone(), 1),
+                                cubecl::prelude::BufferArg::from_raw_parts(y_h.clone(), 100 * 2304),
+                                100u32,
+                                768u32,
+                                2304u32,
+                                0u32,
+                                0u32,
+                                1.0f32,
+                            );
+                        }
+                    },
+                );
+                bench_gpu_resident(
+                    "f16 tileacc 64x128 (stream 24x)",
+                    client,
+                    10,
+                    24.0,
+                    || unsafe {
+                        for _ in 0..24 {
+                            gemm_f16_tileacc_64x128_kernel::launch_unchecked(
+                                client,
+                                g128.clone(),
+                                cubecl::prelude::CubeDim::new_1d(256),
+                                cubecl::prelude::BufferArg::from_raw_parts(x_h.clone(), 100 * 768),
+                                cubecl::prelude::BufferArg::from_raw_parts(
+                                    w_bf16_h.clone(),
+                                    2304 * 768 / 2,
+                                ),
+                                cubecl::prelude::BufferArg::from_raw_parts(zero_bias.clone(), 1),
+                                cubecl::prelude::BufferArg::from_raw_parts(y_h.clone(), 100 * 2304),
+                                100u32,
+                                768u32,
+                                2304u32,
+                                0u32,
+                                0u32,
+                                1.0f32,
+                            );
+                        }
+                    },
+                );
+                bench_gpu_resident(
+                    "f16 tileacc 32x64 (stream 24x)",
+                    client,
+                    10,
+                    24.0,
+                    || unsafe {
+                        for _ in 0..24 {
+                            gemm_f16_tileacc_32x64_kernel::launch_unchecked(
+                                client,
+                                g32.clone(),
+                                cubecl::prelude::CubeDim::new_1d(128),
+                                cubecl::prelude::BufferArg::from_raw_parts(x_h.clone(), 100 * 768),
+                                cubecl::prelude::BufferArg::from_raw_parts(
+                                    w_bf16_h.clone(),
+                                    2304 * 768 / 2,
+                                ),
+                                cubecl::prelude::BufferArg::from_raw_parts(zero_bias.clone(), 1),
+                                cubecl::prelude::BufferArg::from_raw_parts(y_h.clone(), 100 * 2304),
+                                100u32,
+                                768u32,
+                                2304u32,
+                                0u32,
+                                0u32,
+                                1.0f32,
+                            );
+                        }
+                    },
+                );
+            }
+            if let (Some(p), true) = (ps, has_v4) {
+                let GpuWeightKind::PackedBf16(ref lm_bf16_h) = glm_bf16.kind else {
+                    panic!("expected packed bf16");
+                };
+                let GpuWeightKind::PackedQ8_0 {
+                    scales: ref lm_sc,
+                    qs_u32: ref lm_qs,
+                } = glm_q8.kind
+                else {
+                    panic!("expected packed q8");
+                };
+                let vcnt = cubecl::prelude::CubeCount::Static(16384u32.div_ceil(4), 1, 1);
+                let vdim = cubecl::prelude::CubeDim::new_2d(p, 4);
+                bench_gpu_resident(
+                    "gemv bf16 vec4 lm_head (1x1024->16384)",
+                    client,
+                    25,
+                    1.0,
+                    || unsafe {
+                        gemv_bf16_vec4_plane_kernel::launch_unchecked(
+                            client,
+                            vcnt.clone(),
+                            vdim,
+                            cubecl::prelude::BufferArg::from_raw_parts(xd_h.clone(), 1024),
+                            cubecl::prelude::BufferArg::from_raw_parts(
+                                lm_bf16_h.clone(),
+                                16384 * 1024 / 8,
+                            ),
+                            cubecl::prelude::BufferArg::from_raw_parts(zero_bias.clone(), 1),
+                            cubecl::prelude::BufferArg::from_raw_parts(yd_h.clone(), 16384),
+                            1024u32,
+                            16384u32,
+                            0u32,
+                            0u32,
+                            p,
+                        );
+                    },
+                );
+                bench_gpu_resident(
+                    "gemv q8_0 vec4 lm_head (1x1024->16384)",
+                    client,
+                    25,
+                    1.0,
+                    || unsafe {
+                        gemv_q8_0_vec4_plane_kernel::launch_unchecked(
+                            client,
+                            vcnt.clone(),
+                            vdim,
+                            cubecl::prelude::BufferArg::from_raw_parts(xd_h.clone(), 1024),
+                            cubecl::prelude::BufferArg::from_raw_parts(lm_sc.clone(), 16384 * 32),
+                            cubecl::prelude::BufferArg::from_raw_parts(
+                                lm_qs.clone(),
+                                16384 * 1024 / 16,
+                            ),
+                            cubecl::prelude::BufferArg::from_raw_parts(zero_bias.clone(), 1),
+                            cubecl::prelude::BufferArg::from_raw_parts(yd_h.clone(), 16384),
+                            1024u32,
+                            16384u32,
+                            0u32,
+                            0u32,
+                            p,
+                        );
+                    },
+                );
+            }
+
+            // 2B-model encoder projection shape: 100x1280 -> 3840 (983 MFLOPs)
+            let x2b_h = client.empty(100 * 1280 * 4);
+            let w2b_h = client.empty(3840 * 1280 * 2);
+            let y2b_h = client.empty(100 * 3840 * 4);
+            let g2b_128 =
+                cubecl::prelude::CubeCount::Static(3840u32.div_ceil(128), 100u32.div_ceil(64), 1);
+            let g2b_32 =
+                cubecl::prelude::CubeCount::Static(3840u32.div_ceil(64), 100u32.div_ceil(32), 1);
+            bench_gpu_resident(
+                "2B bf16 vec4 64x128 (100x1280->3840)",
+                client,
+                10,
+                1.0,
+                || unsafe {
+                    gemm_bf16_vec4_64x128_kernel::launch_unchecked(
+                        client,
+                        g2b_128.clone(),
+                        cubecl::prelude::CubeDim::new_1d(256),
+                        cubecl::prelude::BufferArg::from_raw_parts(x2b_h.clone(), 100 * 1280),
+                        cubecl::prelude::BufferArg::from_raw_parts(w2b_h.clone(), 3840 * 1280 / 2),
+                        cubecl::prelude::BufferArg::from_raw_parts(zero_bias.clone(), 1),
+                        cubecl::prelude::BufferArg::from_raw_parts(y2b_h.clone(), 100 * 3840),
+                        100u32,
+                        1280u32,
+                        3840u32,
+                        0u32,
+                        0u32,
+                        1.0f32,
+                    );
+                },
+            );
+            if has_f16 {
+                bench_gpu_resident(
+                    "2B f16 tileacc 32x64 (100x1280->3840)",
+                    client,
+                    10,
+                    1.0,
+                    || unsafe {
+                        gemm_f16_tileacc_32x64_kernel::launch_unchecked(
+                            client,
+                            g2b_32.clone(),
+                            cubecl::prelude::CubeDim::new_1d(128),
+                            cubecl::prelude::BufferArg::from_raw_parts(x2b_h.clone(), 100 * 1280),
+                            cubecl::prelude::BufferArg::from_raw_parts(
+                                w2b_h.clone(),
+                                3840 * 1280 / 2,
+                            ),
+                            cubecl::prelude::BufferArg::from_raw_parts(zero_bias.clone(), 1),
+                            cubecl::prelude::BufferArg::from_raw_parts(y2b_h.clone(), 100 * 3840),
+                            100u32,
+                            1280u32,
+                            3840u32,
+                            0u32,
+                            0u32,
+                            1.0f32,
+                        );
+                    },
+                );
+                bench_gpu_resident(
+                    "2B f16 tileacc 64x128 (100x1280->3840)",
+                    client,
+                    10,
+                    1.0,
+                    || unsafe {
+                        gemm_f16_tileacc_64x128_kernel::launch_unchecked(
+                            client,
+                            g2b_128.clone(),
+                            cubecl::prelude::CubeDim::new_1d(256),
+                            cubecl::prelude::BufferArg::from_raw_parts(x2b_h.clone(), 100 * 1280),
+                            cubecl::prelude::BufferArg::from_raw_parts(
+                                w2b_h.clone(),
+                                3840 * 1280 / 2,
+                            ),
+                            cubecl::prelude::BufferArg::from_raw_parts(zero_bias.clone(), 1),
+                            cubecl::prelude::BufferArg::from_raw_parts(y2b_h.clone(), 100 * 3840),
+                            100u32,
+                            1280u32,
+                            3840u32,
+                            0u32,
+                            0u32,
+                            1.0f32,
+                        );
+                    },
+                );
+            }
         }
     }
 }

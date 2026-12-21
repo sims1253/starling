@@ -18,6 +18,15 @@ pub mod cubecl_kernels;
     feature = "rocm",
     feature = "cubecl-cpu"
 ))]
+pub mod gpu_fast_gemm;
+#[cfg(any(
+    feature = "wgpu",
+    feature = "vulkan",
+    feature = "metal",
+    feature = "cuda",
+    feature = "rocm",
+    feature = "cubecl-cpu"
+))]
 pub mod gpu_session;
 
 use crate::tensor::LinearWeight;
