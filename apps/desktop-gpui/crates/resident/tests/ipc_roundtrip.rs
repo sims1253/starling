@@ -598,6 +598,17 @@ fn end_to_end_live_wav_silero_vad_engine_cleanup_flac_delivery_and_reprocess() {
     daemon.wait_and_cleanup();
 }
 
+fn wait_for_listening(cli: &mut ResidentClient) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match cli.send(ResidentCommand::Status).unwrap() {
+            ResidentReply::Status { status } if status.phase == DaemonPhase::Listening => return,
+            _ if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            other => panic!("daemon did not reach Listening before Stop: {other:?}"),
+        }
+    }
+}
+
 #[test]
 fn quiet_audio_still_transcribes_and_cancel_aborts_delivery() {
     let tmp = tempfile::tempdir().unwrap();
@@ -635,7 +646,7 @@ fn quiet_audio_still_transcribes_and_cancel_aborts_delivery() {
     sub.send(ResidentCommand::Subscribe).unwrap();
     let mut cli = ResidentClient::connect(&socket).unwrap();
     cli.send(ResidentCommand::Start).unwrap();
-    std::thread::sleep(Duration::from_millis(120));
+    wait_for_listening(&mut cli);
     cli.send(ResidentCommand::Stop).unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -688,7 +699,7 @@ fn quiet_audio_still_transcribes_and_cancel_aborts_delivery() {
         ResidentReply::Status { .. } => {}
         other => panic!("StartStaged(Scratch) failed after Cancel settled: {other:?}"),
     }
-    std::thread::sleep(Duration::from_millis(120));
+    wait_for_listening(&mut cli);
     cli.send(ResidentCommand::Stop).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut scratch_cid = None;
@@ -772,7 +783,7 @@ fn busy_rejects_overlapping_take_during_processing_and_config_persists_across_re
         target: StagedTarget::Test,
     })
     .unwrap();
-    std::thread::sleep(Duration::from_millis(120));
+    wait_for_listening(&mut cli);
     cli.send(ResidentCommand::Stop).unwrap();
 
     // While slow take is in Processing, a second Start MUST return `busy`.
