@@ -28,6 +28,7 @@ pub mod gpu_fast_gemm;
     feature = "cubecl-cpu"
 ))]
 pub mod gpu_session;
+pub mod weight_cache;
 
 use crate::tensor::LinearWeight;
 use crate::{EngineError, Result};

@@ -1178,3 +1178,123 @@ fn real_cohere2_nano_cpu_vs_gpu_parity_and_bench() {
     assert_eq!(gpu_warm.text, gpu_res.text);
     assert_eq!(cpu_res.text, gpu_res.text, "CPU vs GPU transcript mismatch");
 }
+
+#[test]
+#[ignore = "benchmarks cold vs warm mmap GPU weight cache on cohere-transcribe-2.0-nano; run with --release -- --ignored"]
+fn real_cohere2_nano_weight_cache_cold_vs_warm_and_parity() {
+    let Some(snapshot) = find_cached_cohere2_nano() else {
+        eprintln!("SKIP: cohere-transcribe-2.0-nano not found in HF cache");
+        return;
+    };
+    if try_default_gpu().is_none() {
+        eprintln!("SKIP: no GPU adapter available");
+        return;
+    }
+    let wav =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/2086-149220-0033.wav");
+    let (pcm, sr) = read_wav_f32(&wav);
+    assert_eq!(sr, 16_000);
+    let opts = AsrOptions {
+        language: None,
+        punctuation: true,
+        word_timestamps: false,
+        ..Default::default()
+    };
+
+    // Measure baseline load with cache disabled.
+    unsafe {
+        std::env::set_var("STARLING_GPU_CACHE", "0");
+    }
+    let t_base = std::time::Instant::now();
+    let base_model =
+        Cohere2Model::load_hf_snapshot_with_preference(&snapshot, BackendPreference::Gpu)
+            .expect("baseline load gpu");
+    let base_load_s = t_base.elapsed().as_secs_f64();
+    drop(base_model);
+    unsafe {
+        std::env::remove_var("STARLING_GPU_CACHE");
+    }
+
+    // Write cache to a temp directory so HF cache stays clean.
+    let cache_dir =
+        std::env::temp_dir().join(format!("starling-wcache-bench-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cache_dir);
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    // SAFETY: single-threaded ignored test sets test-scoped cache dir env var.
+    unsafe {
+        std::env::set_var("STARLING_GPU_CACHE_DIR", &cache_dir);
+    }
+
+    let t_cold = std::time::Instant::now();
+    let cold_model =
+        Cohere2Model::load_hf_snapshot_with_preference(&snapshot, BackendPreference::Gpu)
+            .expect("cold load gpu");
+    let cold_load_s = t_cold.elapsed().as_secs_f64();
+    assert!(!cold_model.loaded_gpu_cache(), "cold load must miss cache");
+    let cold_tx = cold_model
+        .transcribe(&pcm, &opts, &CancelToken::new())
+        .expect("cold transcribe");
+    let device = cold_model.active_device_name().to_owned();
+    let quant_policy = cold_model
+        .active_gpu_quant_policy()
+        .unwrap_or(GpuQuantPolicy::HybridF16EncQ8Dec);
+    drop(cold_model);
+
+    let cache_files: Vec<_> = std::fs::read_dir(&cache_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("wcache"))
+        .collect();
+    assert_eq!(
+        cache_files.len(),
+        1,
+        "expected 1 .wcache file for {quant_policy:?}, got {cache_files:?}"
+    );
+    let cache_mb = std::fs::metadata(&cache_files[0])
+        .expect("cache file should exist after cold load")
+        .len() as f64
+        / (1024.0 * 1024.0);
+
+    let t_warm1 = std::time::Instant::now();
+    let warm_model =
+        Cohere2Model::load_hf_snapshot_with_preference(&snapshot, BackendPreference::Gpu)
+            .expect("warm load gpu");
+    let warm1_load_s = t_warm1.elapsed().as_secs_f64();
+    assert!(
+        warm_model.loaded_gpu_cache(),
+        "warm1 load MUST hit mmap cache"
+    );
+    let warm_tx = warm_model
+        .transcribe(&pcm, &opts, &CancelToken::new())
+        .expect("warm transcribe");
+    drop(warm_model);
+
+    let t_warm2 = std::time::Instant::now();
+    let warm_model2 =
+        Cohere2Model::load_hf_snapshot_with_preference(&snapshot, BackendPreference::Gpu)
+            .expect("warm load gpu 2");
+    let warm2_load_s = t_warm2.elapsed().as_secs_f64();
+    assert!(
+        warm_model2.loaded_gpu_cache(),
+        "warm2 load MUST hit mmap cache"
+    );
+    drop(warm_model2);
+
+    eprintln!(
+        "[WCACHE {device}] cache={cache_mb:.1}MB base={base_load_s:.3}s cold_write={cold_load_s:.3}s warm1={warm1_load_s:.3}s warm2={warm2_load_s:.3}s base/warm1={:.2}x base/warm2={:.2}x cold_text={:?} warm_text={:?}",
+        base_load_s / warm1_load_s,
+        base_load_s / warm2_load_s,
+        cold_tx.text,
+        warm_tx.text
+    );
+    assert_eq!(
+        cold_tx.text, warm_tx.text,
+        "cold vs warm transcript mismatch"
+    );
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+    unsafe {
+        std::env::remove_var("STARLING_GPU_CACHE_DIR");
+    }
+}

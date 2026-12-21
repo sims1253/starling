@@ -28,6 +28,7 @@ USAGE:
     starling [--socket <path>] get-take <capture-id> [--json]
     starling [--socket <path>] delete-take <capture-id>
     starling [--socket <path>] dictionary [--json]
+    starling suggest-vocab [path] [--limit N] [--json]
     starling [--socket <path>] reprocess <capture-id> [--model <id>] [--mode <name>] [--tier <raw|polish|enhanced>] [--json]
     starling [--socket <path>] schema
     starling [--socket <path>] shutdown",
@@ -50,7 +51,7 @@ fn main() {
     let mut opt_mode: Option<String> = None;
     let mut opt_tier: Option<CleanupTier> = None;
     let mut opt_offset: usize = 0;
-    let mut opt_limit: usize = 25;
+    let mut opt_limit: Option<usize> = None;
 
     let set_flag = |slot: &mut Option<ResidentCommand>, cmd: ResidentCommand, name: &str| {
         if slot.is_some() {
@@ -85,7 +86,7 @@ fn main() {
             }
             "--limit" => {
                 let raw = args.next().unwrap_or_else(|| die("--limit requires a number"));
-                opt_limit = raw.parse().unwrap_or_else(|_| die(&format!("invalid --limit {raw:?}")));
+                opt_limit = Some(raw.parse().unwrap_or_else(|_| die(&format!("invalid --limit {raw:?}"))));
             }
             "--toggle" => set_flag(&mut flag_cmd, ResidentCommand::Toggle, "--toggle"),
             "--start" => set_flag(&mut flag_cmd, ResidentCommand::Start, "--start"),
@@ -176,7 +177,7 @@ fn main() {
             Some("unload-model") => ResidentCommand::UnloadModel,
             Some("history") => ResidentCommand::ListHistory {
                 offset: opt_offset,
-                limit: opt_limit,
+                limit: opt_limit.unwrap_or(25),
             },
             Some("get-take") => {
                 let capture_id = positional.get(1).unwrap_or_else(|| die("`get-take` requires a capture id"));
@@ -191,6 +192,47 @@ fn main() {
                 }
             }
             Some("dictionary") => ResidentCommand::GetDictionary,
+            Some("suggest-vocab") => {
+                let target = positional
+                    .get(1)
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("."));
+                let opts = starling_dictation::vocab_miner::VocabMineOptions {
+                    max_suggestions: opt_limit
+                        .unwrap_or(starling_dictation::vocab_miner::DEFAULT_MAX_SUGGESTIONS),
+                    ..Default::default()
+                };
+                match starling_dictation::vocab_miner::mine_repo_vocab(&target, &opts) {
+                    Ok(report) => {
+                        if json_out {
+                            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                        } else {
+                            println!(
+                                "Scanned {} files ({} skipped) in {} — opt-in suggestions only (dictionary not modified):",
+                                report.files_scanned,
+                                report.files_skipped,
+                                report.root.display()
+                            );
+                            for s in &report.suggestions {
+                                println!(
+                                    "  {:<32} [{:?}] ({} files, {} hits)  hint: \"{}\" -> \"{}\"",
+                                    s.term,
+                                    s.kind,
+                                    s.file_count,
+                                    s.occurrences,
+                                    s.hint.word,
+                                    s.hint.replacement
+                                );
+                            }
+                        }
+                        return;
+                    }
+                    Err(err) => {
+                        eprintln!("starling: suggest-vocab: {err}");
+                        std::process::exit(1);
+                    }
+                }
+            }
             Some("reprocess") => {
                 let capture_id = positional.get(1).unwrap_or_else(|| die("`reprocess` requires a capture id"));
                 ResidentCommand::ReprocessTake {

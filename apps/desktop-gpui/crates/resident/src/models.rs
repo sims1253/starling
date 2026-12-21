@@ -164,9 +164,19 @@ pub struct ResidentConfigFile {
     pub pill_theme: String,
     #[serde(default)]
     pub dictionary: Vec<DictionaryEntryDto>,
+    /// Opt-in: attenuate active non-Starling media streams during recording.
+    #[serde(default)]
+    pub duck_media_during_recording: bool,
+    /// Target media ducking attenuation in decibels (default `-15.0 dB`).
+    #[serde(default = "default_duck_attenuation_db")]
+    pub duck_attenuation_db: f32,
     /// Model id -> verified local checkpoint file (.gguf / .safetensors) or HF snapshot dir.
     #[serde(default)]
     pub model_paths: BTreeMap<String, PathBuf>,
+}
+
+fn default_duck_attenuation_db() -> f32 {
+    starling_platform::DEFAULT_DUCK_DB
 }
 
 fn default_mode() -> String {
@@ -191,6 +201,8 @@ impl Default for ResidentConfigFile {
             pill_enabled: true,
             pill_theme: default_theme(),
             dictionary: Vec::new(),
+            duck_media_during_recording: false,
+            duck_attenuation_db: default_duck_attenuation_db(),
             model_paths: BTreeMap::new(),
         }
     }

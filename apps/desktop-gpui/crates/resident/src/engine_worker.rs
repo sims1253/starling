@@ -45,6 +45,20 @@ pub struct CubeclAsrLoader;
 impl CubeclAsrLoader {
     fn resolve_backend(pref: BackendPreference) -> Result<(Arc<dyn ComputeBackend>, String), String> {
         if let Some(requested) = pref.to_backend_kind() {
+            if requested != BackendKind::CpuSimd {
+                // Probe explicit GPU backends in the isolated child process first so a
+                // flaky driver cannot crash or wedge `starlingd`.
+                let probe = crate::gpu_probe::probe_gpu_cached(pref);
+                if !probe.available {
+                    let detail = probe
+                        .error
+                        .unwrap_or_else(|| "adapter unavailable".to_string());
+                    return Err(format!(
+                        "requested backend {} failed isolated probe: {detail}",
+                        backend_kind_str(requested)
+                    ));
+                }
+            }
             let b = create_backend(requested).map_err(|err| {
                 format!(
                     "requested backend {} is unavailable: {err}",
@@ -54,9 +68,19 @@ impl CubeclAsrLoader {
             let name = b.device_name().to_string();
             return Ok((b, name));
         }
-        // `starling_engine::backend::default_backend()` returns `CpuSimdBackend`,
-        // which outperforms per-call GPU H2D/D2H transfers until device-resident
-        // sessions land. Users can opt into CubeCL GPU backends explicitly.
+        // `default_backend()` prefers a device-resident CubeCL GPU backend with
+        // automatic CPU SIMD fallback. Probe in a short-lived child process first
+        // so a flaky Vulkan/CUDA/Metal driver can never crash or wedge `starlingd`.
+        let probe = crate::gpu_probe::cached_gpu_probe();
+        if !probe.available {
+            if let Some(reason) = &probe.error {
+                log::warn!("GPU probe failed ({reason}); falling back to CPU SIMD");
+            }
+            let b: Arc<dyn ComputeBackend> =
+                Arc::new(starling_engine::backend::CpuSimdBackend::new());
+            let name = b.device_name().to_string();
+            return Ok((b, name));
+        }
         let backend = default_backend();
         let name = backend.device_name().to_string();
         Ok((backend, name))

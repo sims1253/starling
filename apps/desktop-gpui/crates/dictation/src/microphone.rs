@@ -31,6 +31,155 @@ pub struct InputDevice {
     pub is_default: bool,
 }
 
+impl InputDevice {
+    /// Returns `true` if this capture device name looks like a Bluetooth
+    /// HFP/HSP headset microphone (which drops system playback to 8 kHz call quality).
+    pub fn is_bluetooth_hfp(&self) -> bool {
+        is_bluetooth_hfp_name(&self.name)
+    }
+}
+
+/// Detects Bluetooth HFP/HSP headset microphone names across Linux
+/// (PipeWire/PulseAudio/BlueZ), macOS (CoreAudio), and Windows (WASAPI).
+pub fn is_bluetooth_hfp_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    const SUBSTRINGS: &[&str] = &[
+        "bluez_input",
+        "bluez_source",
+        "bluez_card",
+        "headset_head_unit",
+        "headset-head-unit",
+        "hands-free",
+        "handsfree",
+        "hands_free",
+        "bthhf",
+        "bt_hf",
+        "bluetooth_hfp",
+        "bluetooth-hfp",
+    ];
+    if SUBSTRINGS.iter().any(|needle| lower.contains(needle)) {
+        return true;
+    }
+    let has_bt_token = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| matches!(tok, "hfp" | "hsp" | "sco" | "bluez"));
+    if has_bt_token {
+        return true;
+    }
+    lower.contains("bluetooth")
+        && ["headset", "mic", "input", "source", "ag", "audio"]
+            .iter()
+            .any(|k| lower.contains(k))
+}
+
+fn is_monitor_or_virtual_alias(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".monitor")
+        || matches!(
+            lower.as_str(),
+            "default" | "pulse" | "pipewire" | "jack" | "null"
+        )
+}
+
+/// Chooses the default input device index from `devices`, preferring a concrete
+/// non-Bluetooth physical microphone when `avoid_bluetooth_hfp` is `true` and
+/// `default_is_bluetooth` is `true` (or the default device name matches
+/// [`is_bluetooth_hfp_name`]).
+///
+/// Never selects `.monitor` loopbacks or virtual sound-server aliases
+/// (`default`, `pulse`, `pipewire`, `jack`, `null`), which could silently loop
+/// back to the Bluetooth HFP source or record digital silence.
+///
+/// Returns `(selected_index, avoided_bluetooth_device_name)`.
+pub fn select_default_device(
+    devices: &[InputDevice],
+    avoid_bluetooth_hfp: bool,
+) -> Option<(usize, Option<String>)> {
+    select_default_device_with_override(devices, avoid_bluetooth_hfp, None)
+}
+
+/// Same as [`select_default_device`], accepting an external sound-server
+/// default source name (e.g. `pactl get-default-source` on Linux ALSA where
+/// CPAL only sees the `"default"` PCM alias).
+pub fn select_default_device_with_override(
+    devices: &[InputDevice],
+    avoid_bluetooth_hfp: bool,
+    resolved_default_source: Option<&str>,
+) -> Option<(usize, Option<String>)> {
+    if devices.is_empty() {
+        return None;
+    }
+    let default_idx = devices.iter().position(|d| d.is_default).unwrap_or(0);
+    let default_dev = &devices[default_idx];
+    if !avoid_bluetooth_hfp {
+        return Some((default_idx, None));
+    }
+    let bt_name = if is_bluetooth_hfp_name(&default_dev.name) {
+        Some(default_dev.name.clone())
+    } else if resolved_default_source.is_some_and(is_bluetooth_hfp_name) {
+        resolved_default_source.map(str::to_string)
+    } else {
+        None
+    };
+    let Some(avoided) = bt_name else {
+        return Some((default_idx, None));
+    };
+    // Only pick a concrete non-BT, non-monitor, non-alias physical microphone.
+    if let Some(alt_idx) = devices
+        .iter()
+        .position(|d| !is_bluetooth_hfp_name(&d.name) && !is_monitor_or_virtual_alias(&d.name))
+    {
+        return Some((alt_idx, Some(avoided)));
+    }
+    // No concrete non-BT mic available — keep the default so dictation still works.
+    Some((default_idx, None))
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_linux_default_source() -> Option<String> {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let mut child = Command::new("pactl")
+        .arg("get-default-source")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_millis(400);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut out = String::new();
+                if let Some(mut stdout) = child.stdout.take() {
+                    use std::io::Read;
+                    let _ = stdout.read_to_string(&mut out);
+                }
+                let trimmed = out.trim();
+                return (!trimmed.is_empty()).then(|| trimmed.to_string());
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn resolve_linux_default_source() -> Option<String> {
+    None
+}
+
 /// Why a take opened the device it did.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RouteReason {
@@ -38,6 +187,9 @@ pub enum RouteReason {
     FollowingDefault,
     /// The preferred device was listed and opened.
     Preferred,
+    /// System default was a Bluetooth HFP/HSP mic, so a non-Bluetooth
+    /// microphone was selected to preserve playback audio quality.
+    BluetoothAvoided { avoided: String },
     /// The preferred device was not listed (unplugged, renamed): the take
     /// uses the system default. The preference itself is unchanged.
     PreferredMissing,
@@ -86,6 +238,12 @@ impl InputRoute {
         let preferred = self.preferred.as_deref().unwrap_or("your microphone");
         match &self.reason {
             RouteReason::FollowingDefault | RouteReason::Preferred => None,
+            RouteReason::BluetoothAvoided { avoided } => Some(format!(
+                "Skipped Bluetooth headset mic ({avoided}) to keep playback audio out of \
+                 8 kHz call mode, using {} instead. Select {avoided} explicitly if you want \
+                 to use it.",
+                self.device
+            )),
             RouteReason::PreferredMissing => Some(format!(
                 "{preferred} is not connected, so this recording uses the system default \
                  input ({}). Your preferred microphone is kept and will be used again once it \
@@ -133,10 +291,19 @@ pub fn list_input_devices() -> Result<Vec<InputDevice>, String> {
 }
 
 /// Opens the device a preference resolves to now, with the route that
-/// explains it. A missing preferred device, or a failed listing, falls
-/// back to the system default.
+/// explains it. Avoids Bluetooth HFP/HSP default mics when a non-BT
+/// microphone is available (unless the user explicitly selected the BT mic).
 pub(crate) fn open_input(
     preferred: Option<&str>,
+) -> Result<(cpal::Device, InputRoute), InputProblem> {
+    open_input_with_policy(preferred, true)
+}
+
+/// Opens the device a preference resolves to with explicit Bluetooth HFP
+/// avoidance policy.
+pub(crate) fn open_input_with_policy(
+    preferred: Option<&str>,
+    avoid_bluetooth_hfp: bool,
 ) -> Result<(cpal::Device, InputRoute), InputProblem> {
     let host = cpal::default_host();
     let reason = match preferred {
@@ -160,20 +327,80 @@ pub(crate) fn open_input(
             Err(err) => RouteReason::ListingFailed(err.to_string()),
         },
     };
-    let device = host
-        .default_input_device()
-        .ok_or_else(|| InputProblem::NoDevice {
-            detail: match (&reason, preferred) {
-                (RouteReason::PreferredMissing, Some(name)) => format!(
-                    "{name} is not connected and there is no other microphone to fall back to."
-                ),
-                _ => "No microphone was found.".to_string(),
-            },
-        })?;
-    let name = device
-        .description()
-        .map(input_device_name)
-        .unwrap_or_else(|_| "system default input".to_string());
+    let default_device = host.default_input_device();
+    let default_desc = default_device.as_ref().and_then(|d| d.description().ok());
+    let default_name = default_desc.clone().map(input_device_name);
+    let default_friendly = default_desc.as_ref().map(|d| d.name().to_string());
+
+    if avoid_bluetooth_hfp && matches!(reason, RouteReason::FollowingDefault) {
+        let is_sound_server_alias = default_name
+            .as_deref()
+            .is_some_and(|n| matches!(n, "default" | "pulse" | "pipewire"));
+        let resolved_source = if is_sound_server_alias {
+            resolve_linux_default_source()
+        } else {
+            None
+        };
+        let default_is_bt = default_name.as_deref().is_some_and(is_bluetooth_hfp_name)
+            || default_friendly
+                .as_deref()
+                .is_some_and(is_bluetooth_hfp_name)
+            || resolved_source.as_deref().is_some_and(is_bluetooth_hfp_name);
+
+        if default_is_bt {
+            if let Ok(iter) = host.input_devices() {
+                let mut candidates: Vec<(cpal::Device, InputDevice)> = Vec::new();
+                for dev in iter {
+                    if let Ok(desc) = dev.description() {
+                        let friendly = desc.name().to_string();
+                        let name = input_device_name(desc);
+                        // Skip devices whose friendly description identifies them as BT HFP.
+                        if is_bluetooth_hfp_name(&friendly) {
+                            continue;
+                        }
+                        candidates.push((
+                            dev,
+                            InputDevice {
+                                is_default: default_name.as_deref() == Some(name.as_str()),
+                                name,
+                            },
+                        ));
+                    }
+                }
+                let infos: Vec<InputDevice> = candidates.iter().map(|(_, i)| i.clone()).collect();
+                let override_bt = resolved_source
+                    .as_deref()
+                    .filter(|s| is_bluetooth_hfp_name(s))
+                    .or(default_friendly
+                        .as_deref()
+                        .filter(|s| is_bluetooth_hfp_name(s)))
+                    .or(default_name.as_deref());
+                if let Some((idx, Some(avoided))) =
+                    select_default_device_with_override(&infos, true, override_bt)
+                {
+                    let (selected_dev, selected_info) = candidates.swap_remove(idx);
+                    return Ok((
+                        selected_dev,
+                        InputRoute {
+                            preferred: None,
+                            device: selected_info.name,
+                            reason: RouteReason::BluetoothAvoided { avoided },
+                        },
+                    ));
+                }
+            }
+        }
+    }
+
+    let device = default_device.ok_or_else(|| InputProblem::NoDevice {
+        detail: match (&reason, preferred) {
+            (RouteReason::PreferredMissing, Some(name)) => format!(
+                "{name} is not connected and there is no other microphone to fall back to."
+            ),
+            _ => "No microphone was found.".to_string(),
+        },
+    })?;
+    let name = default_name.unwrap_or_else(|| "system default input".to_string());
     Ok((
         device,
         InputRoute {
@@ -547,5 +774,122 @@ mod tests {
         assert!((meter_fill(-30.0) - 0.5).abs() < 1e-6);
         assert_eq!(meter_fill(0.0), 1.0);
         assert_eq!(meter_fill(6.0), 1.0);
+    }
+
+    #[test]
+    fn bluetooth_hfp_detection_and_default_selection() {
+        for bt in [
+            "bluez_input.AA_BB_CC_DD_EE_FF.headset-head-unit",
+            "bluez_source.11_22_33_44_55_66.0",
+            "WH-1000XM5 Hands-Free AG Audio",
+            "AirPods Pro (HFP)",
+            "BTHHFENUM\\BthHFPAudio",
+            "Bluetooth Headset Mic",
+        ] {
+            assert!(is_bluetooth_hfp_name(bt), "should detect BT HFP: {bt}");
+        }
+        for wired in [
+            "USB Headset Microphone",
+            "Built-in Audio Analog Stereo",
+            "Shure MV7 USB",
+            "hw:CARD=USB,DEV=0",
+            "MacBook Pro Microphone",
+        ] {
+            assert!(!is_bluetooth_hfp_name(wired), "false positive on: {wired}");
+        }
+
+        let devices = vec![
+            InputDevice {
+                name: "bluez_input.AA_BB_CC.headset-head-unit".into(),
+                is_default: true,
+            },
+            InputDevice {
+                name: "Built-in Audio.monitor".into(),
+                is_default: false,
+            },
+            InputDevice {
+                name: "USB Mic".into(),
+                is_default: false,
+            },
+        ];
+        let (idx, avoided) = select_default_device(&devices, true).unwrap();
+        assert_eq!(idx, 2);
+        assert_eq!(
+            avoided.as_deref(),
+            Some("bluez_input.AA_BB_CC.headset-head-unit")
+        );
+
+        // When avoidance is disabled (explicit override), keep default BT mic.
+        let (idx, avoided) = select_default_device(&devices, false).unwrap();
+        assert_eq!(idx, 0);
+        assert_eq!(avoided, None);
+
+        // When only BT mics exist, still return the BT mic rather than None.
+        let bt_only = vec![devices[0].clone()];
+        let (idx, avoided) = select_default_device(&bt_only, true).unwrap();
+        assert_eq!(idx, 0);
+        assert_eq!(avoided, None);
+
+        // Only BT + virtual aliases exist -> keep default rather than choosing "null" or looping back.
+        let alias_only = vec![
+            InputDevice {
+                name: "default".into(),
+                is_default: true,
+            },
+            InputDevice {
+                name: "null".into(),
+                is_default: false,
+            },
+            InputDevice {
+                name: "pipewire".into(),
+                is_default: false,
+            },
+        ];
+        let (idx, avoided) = select_default_device_with_override(
+            &alias_only,
+            true,
+            Some("bluez_input.AA_BB_CC.headset-head-unit"),
+        )
+        .unwrap();
+        assert_eq!(idx, 0);
+        assert_eq!(avoided, None);
+
+        // Resolved Linux sound-server BT source selects concrete physical non-BT mic.
+        let linux_devs = vec![
+            InputDevice {
+                name: "default".into(),
+                is_default: true,
+            },
+            InputDevice {
+                name: "null".into(),
+                is_default: false,
+            },
+            InputDevice {
+                name: "hw:CARD=USB,DEV=0".into(),
+                is_default: false,
+            },
+        ];
+        let (idx, avoided) = select_default_device_with_override(
+            &linux_devs,
+            true,
+            Some("bluez_input.AA_BB_CC.headset-head-unit"),
+        )
+        .unwrap();
+        assert_eq!(idx, 2);
+        assert_eq!(
+            avoided.as_deref(),
+            Some("bluez_input.AA_BB_CC.headset-head-unit")
+        );
+
+        // Notice explains why BT was skipped.
+        let r = InputRoute {
+            preferred: None,
+            device: "USB Mic".into(),
+            reason: RouteReason::BluetoothAvoided {
+                avoided: "AirPods HFP".into(),
+            },
+        };
+        let notice = r.notice().expect("should emit notice");
+        assert!(notice.contains("AirPods HFP") && notice.contains("USB Mic"));
     }
 }

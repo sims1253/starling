@@ -20,6 +20,7 @@ pub mod cleanup;
 pub mod client;
 pub mod daemon;
 pub mod engine_worker;
+pub mod gpu_probe;
 pub mod models;
 pub mod protocol;
 pub mod schema;

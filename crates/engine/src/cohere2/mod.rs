@@ -587,6 +587,7 @@ fn assemble_model<'a>(
     backend: Arc<dyn ComputeBackend>,
     quant_policy: GpuQuantPolicy,
     allow_cpu_fallback: bool,
+    cache_source: Option<&Path>,
 ) -> Result<Cohere2Model> {
     validate_config(&config)?;
     let ec = &config.encoder;
@@ -774,13 +775,14 @@ fn assemble_model<'a>(
         feature = "cubecl-cpu"
     ))]
     let (gpu_session, backend) = if let Some(client) = backend.cubecl_client() {
-        match GpuCohere2Session::upload(
+        match GpuCohere2Session::upload_cached(
             client.clone(),
             backend.device_name().to_owned(),
             &encoder,
             &projector,
             &decoder,
             quant_policy,
+            cache_source,
         ) {
             Ok(s) => (Some(s), backend),
             Err(e) if allow_cpu_fallback => {
@@ -806,7 +808,7 @@ fn assemble_model<'a>(
         feature = "rocm",
         feature = "cubecl-cpu"
     )))]
-    let _ = (quant_policy, allow_cpu_fallback);
+    let _ = (quant_policy, allow_cpu_fallback, cache_source);
 
     Ok(Cohere2Model {
         config,
@@ -848,7 +850,8 @@ impl Cohere2Model {
         backend: Option<Arc<dyn ComputeBackend>>,
         quant_policy: GpuQuantPolicy,
     ) -> Result<Self> {
-        let g = GgufFile::open(path)?;
+        let gguf_path = path.as_ref().to_path_buf();
+        let g = GgufFile::open(&gguf_path)?;
         let arch = g
             .meta_str("general.architecture")
             .ok_or_else(|| EngineError::Format("GGUF missing general.architecture".into()))?;
@@ -996,6 +999,7 @@ impl Cohere2Model {
             backend,
             quant_policy,
             is_auto,
+            Some(&gguf_path),
         )
     }
 
@@ -1165,7 +1169,7 @@ impl Cohere2Model {
                 dir.display()
             )));
         }
-        let st = SafetensorsFile::open(st_path)?;
+        let st = SafetensorsFile::open(&st_path)?;
         let adapter = HfTensorAdapter::new(&st, ac.word_timestamp_layer);
         let mel = MelFrontend::from_config(fe.clone())?;
         let model_name = format!(
@@ -1196,6 +1200,7 @@ impl Cohere2Model {
             backend,
             quant_policy,
             is_auto,
+            Some(&st_path),
         )
     }
 
@@ -1212,6 +1217,34 @@ impl Cohere2Model {
     /// Returns a human-readable description of the active execution device.
     pub fn active_device_name(&self) -> &str {
         self.backend.device_name()
+    }
+
+    /// Returns `true` if GPU weights were loaded from the validated mmap'd sidecar cache.
+    pub fn loaded_gpu_cache(&self) -> bool {
+        #[cfg(any(
+            feature = "wgpu",
+            feature = "vulkan",
+            feature = "metal",
+            feature = "cuda",
+            feature = "rocm",
+            feature = "cubecl-cpu"
+        ))]
+        {
+            self.gpu_session
+                .as_ref()
+                .is_some_and(|g| g.loaded_from_cache())
+        }
+        #[cfg(not(any(
+            feature = "wgpu",
+            feature = "vulkan",
+            feature = "metal",
+            feature = "cuda",
+            feature = "rocm",
+            feature = "cubecl-cpu"
+        )))]
+        {
+            false
+        }
     }
 
     /// Loads a Starling `cohere2` GGUF checkpoint using a user-facing [`BackendPreference`].

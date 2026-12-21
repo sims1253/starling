@@ -24,12 +24,15 @@
 //!   paste fallback.
 //! - [`delivery`] — focus-safe bounded capture, AT-SPI boundary read, and
 //!   terminal-safe paste-last orchestration.
+//! - [`ducking`] — PipeWire/PulseAudio dB-space smootherstep media ducking
+//!   with manual-override respect and crash recovery (`duck-restore.json`).
 
 pub mod a11y;
 pub mod activation;
 pub mod active_app;
 pub mod clipboard;
 pub mod delivery;
+pub mod ducking;
 pub mod portal;
 pub mod shortcut;
 pub mod system_check;
@@ -47,6 +50,11 @@ pub use clipboard::SystemClipboard;
 pub use delivery::{
     CaptureRecord, CaptureWorkers, DeliveryCoordinator, DeliveryOutcome, FieldSlot,
     CAPTURE_BUDGET, LOCATE_BUDGET, READ_BUDGET,
+};
+pub use ducking::{
+    db_to_linear, db_to_pa_factor, default_mixer, duck_curve_volumes, recover_ducking,
+    scale_pa_volume, smootherstep, AudioMixer, DuckController, MediaStream, NoopMixer,
+    DEFAULT_DUCK_DB, DUCK_DOWN_DURATION, DUCK_RESTORE_FILENAME, DUCK_UP_DURATION, PA_VOLUME_NORM,
 };
 pub use portal::{PortalKeys, PortalShortcuts, PortalSignal, PortalStatus, APP_ID};
 pub use shortcut::{
