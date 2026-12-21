@@ -82,6 +82,22 @@ class NativeSupportTest {
     }
 
     @Test
+    fun allPerformanceTwoClusterCpuUsesEveryCore() {
+        // Snapdragon 8 Elite: 2 Oryon prime (4.32 GHz) + 6 Oryon performance (3.53 GHz).
+        val frequencies = List(6) { 3_530_000L } + List(2) { 4_320_000L }
+
+        assertEquals(8, NativeSupport.performanceCores(frequencies, 8))
+    }
+
+    @Test
+    fun twoPlusSixBigLittleKeepsAtLeastHalfTheCores() {
+        // 2 big (2.8 GHz) + 6 little (1.7 GHz): wide clock gap, do not drop to 2 threads.
+        val frequencies = List(6) { 1_700_000L } + List(2) { 2_800_000L }
+
+        assertEquals(4, NativeSupport.performanceCores(frequencies, 8))
+    }
+
+    @Test
     fun npuArtifactDirsJoinInOrderWithoutDuplicatesOrColons() {
         val dirs = listOf(java.io.File("/data/user/0/app/files/npu"), java.io.File("/sdcard/Android/data/app/files/npu"),
             java.io.File("/data/user/0/app/files/npu"), java.io.File("/bad:dir"))

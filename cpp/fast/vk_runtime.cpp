@@ -245,6 +245,14 @@ bool Context::init(std::string& err) {
     info_.min_texel_align = std::max<uint64_t>(props.limits.minTexelBufferOffsetAlignment, 16);
     info_.max_shared_bytes = props.limits.maxComputeSharedMemorySize;
     info_.max_wg_invocations = props.limits.maxComputeWorkGroupInvocations;
+    // norm, softmax, shaw_bias, dec_next, and embed_rows use 256-thread
+    // workgroups; reject devices below 256 here so STARLING_ENGINE=auto
+    // falls back to the CPU engine cleanly instead of failing mid-load.
+    if (info_.max_wg_invocations < 256) {
+        err = "Vulkan device maxComputeWorkGroupInvocations (" +
+              std::to_string(info_.max_wg_invocations) + ") < 256";
+        return false;
+    }
     info_.max_storage_range = props.limits.maxStorageBufferRange;
     info_.min_storage_align = props.limits.minStorageBufferOffsetAlignment;
     info_.non_coherent_atom = std::max<uint64_t>(props.limits.nonCoherentAtomSize, 1);

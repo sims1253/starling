@@ -1,6 +1,7 @@
 package dev.starling.mobile
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -113,6 +114,10 @@ class RecognizeSpeechActivity : Activity() {
     }
 
     @Deprecated("Deprecated in Java")
+    // Android 14+ uses onBackInvokedDispatcher registered in onCreate; this
+    // fallback handles Android 8–13 (this activity extends platform Activity,
+    // not AndroidX ComponentActivity).
+    @SuppressLint("GestureBackNavigation")
     override fun onBackPressed() {
         cancel()
     }
