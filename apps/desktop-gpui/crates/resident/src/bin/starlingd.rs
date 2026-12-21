@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use starling_pill::PillThemeMode;
+use starling_resident::models::default_data_dir;
 use starling_resident::{default_socket_path, export_contract_schema, DaemonConfig, ResidentDaemon};
 
 static EXIT: AtomicBool = AtomicBool::new(false);
@@ -22,11 +23,13 @@ unsafe extern "system" fn on_console_ctrl(_ctrl_type: u32) -> i32 {
 
 fn print_help() {
     println!(
-        "starlingd {} — Starling Desktop resident daemon
+        "starlingd {} — Starling Desktop resident daemon (pure-Rust CubeCL engine, zero GGML)
 
 USAGE:
-    starlingd [--socket <path>] [--no-pill] [--theme <dark|light|high-contrast>]
-              [--mode <name>] [--allow-unverified] [--preview-lifecycle]
+    starlingd [--socket <path>] [--data-dir <path>] [--no-pill]
+              [--theme <dark|light|high-contrast>] [--mode <name>]
+              [--hotkey <spec>] [--no-hotkeys] [--idle-evict-secs <secs>]
+              [--allow-unverified] [--preview-lifecycle]
               [--export-schema] [--help] [--version]",
         env!("CARGO_PKG_VERSION")
     );
@@ -34,9 +37,13 @@ USAGE:
 
 fn main() {
     let mut socket: Option<PathBuf> = None;
+    let mut data_dir: Option<PathBuf> = None;
     let mut enable_pill = true;
     let mut theme_str = "dark".to_string();
     let mut mode = "Direct".to_string();
+    let mut hotkey: Option<String> = Some("Ctrl+Shift+Space".to_string());
+    let mut enable_hotkeys = true;
+    let mut idle_evict_secs: u64 = 5 * 60;
     let mut allow_unverified = false;
     let mut preview_lifecycle = false;
     let mut export_schema = false;
@@ -50,6 +57,13 @@ fn main() {
                     std::process::exit(2);
                 };
                 socket = Some(PathBuf::from(val));
+            }
+            "--data-dir" => {
+                let Some(val) = args.next() else {
+                    eprintln!("starlingd: --data-dir requires a path");
+                    std::process::exit(2);
+                };
+                data_dir = Some(PathBuf::from(val));
             }
             "--no-pill" => enable_pill = false,
             "--theme" => {
@@ -65,6 +79,27 @@ fn main() {
                     std::process::exit(2);
                 };
                 mode = val;
+            }
+            "--hotkey" => {
+                let Some(val) = args.next() else {
+                    eprintln!("starlingd: --hotkey requires a shortcut spec (e.g. Ctrl+Shift+Space)");
+                    std::process::exit(2);
+                };
+                hotkey = Some(val);
+            }
+            "--no-hotkeys" => enable_hotkeys = false,
+            "--idle-evict-secs" => {
+                let Some(val) = args.next() else {
+                    eprintln!("starlingd: --idle-evict-secs requires a number");
+                    std::process::exit(2);
+                };
+                idle_evict_secs = match val.parse::<u64>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        eprintln!("starlingd: invalid --idle-evict-secs {val:?}");
+                        std::process::exit(2);
+                    }
+                };
             }
             "--allow-unverified" => allow_unverified = true,
             "--preview-lifecycle" => preview_lifecycle = true,
@@ -125,11 +160,15 @@ fn main() {
 
     let config = DaemonConfig {
         socket_path: socket.unwrap_or_else(default_socket_path),
+        data_dir: data_dir.unwrap_or_else(default_data_dir),
         enable_pill,
         theme,
         mode,
         allow_unverified,
         preview_lifecycle,
+        hotkey,
+        enable_hotkeys,
+        idle_evict_after: Duration::from_secs(idle_evict_secs),
         ..Default::default()
     };
 

@@ -16,16 +16,20 @@ name = "starling"
 path = "src/bin/starling.rs"
 
 [dependencies]
+dirs = "7"
 log = "0.4.34"
 schemars = "1.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 starling-dictation = { path = "../dictation" }
+starling-engine = { path = "../../../../crates/engine" }
 starling-insertion = { path = "../insertion" }
 starling-pill = { path = "../pill" }
 starling-platform = { path = "../platform" }
+starling-processing = { path = "../processing" }
 starling-runtime-host = { path = "../host" }
 thiserror = "2"
+uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

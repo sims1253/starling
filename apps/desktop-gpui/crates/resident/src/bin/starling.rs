@@ -1,12 +1,10 @@
 //! `starling` CLI — thin IPC client for `starlingd`.
-//!
-//! Supports `--toggle`, `--start`, `--stop`, `--cancel`, `--paste-last`,
-//! `status [--json]`, `check [--json]`, `mode <name>`, `schema`, and `shutdown`.
 
 use std::path::PathBuf;
 
 use starling_resident::{
-    default_socket_path, export_contract_schema, ResidentClient, ResidentCommand, ResidentReply,
+    default_socket_path, export_contract_schema, CleanupTier, ResidentClient, ResidentCommand,
+    ResidentReply, StagedTarget,
 };
 
 fn print_help() {
@@ -15,13 +13,28 @@ fn print_help() {
 
 USAGE:
     starling [--socket <path>] --toggle | --start | --stop | --cancel | --paste-last
+    starling [--socket <path>] --start-staged <scratch|test>
     starling [--socket <path>] status [--json]
     starling [--socket <path>] check [--json]
     starling [--socket <path>] mode <name>
-    starling schema
+    starling [--socket <path>] tier <raw|polish|enhanced>
+    starling [--socket <path>] pill <on|off> [dark|light|high_contrast]
+    starling [--socket <path>] models [--json]
+    starling [--socket <path>] select-model <id> [--backend <auto|cubecl-wgpu|vulkan|metal|cuda|rocm|cpu>]
+    starling [--socket <path>] install-model <id> <path>
+    starling [--socket <path>] delete-model <id>
+    starling [--socket <path>] load-model | unload-model
+    starling [--socket <path>] history [--offset N] [--limit N] [--json]
+    starling [--socket <path>] reprocess <capture-id> [--model <id>] [--mode <name>] [--tier <raw|polish|enhanced>] [--json]
+    starling [--socket <path>] schema
     starling [--socket <path>] shutdown",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+fn die(msg: &str) -> ! {
+    eprintln!("starling: {msg}");
+    std::process::exit(2);
 }
 
 fn main() {
@@ -29,11 +42,16 @@ fn main() {
     let mut flag_cmd: Option<ResidentCommand> = None;
     let mut positional: Vec<String> = Vec::new();
     let mut json_out = false;
+    let mut opt_backend: Option<String> = None;
+    let mut opt_model: Option<String> = None;
+    let mut opt_mode: Option<String> = None;
+    let mut opt_tier: Option<CleanupTier> = None;
+    let mut opt_offset: usize = 0;
+    let mut opt_limit: usize = 25;
 
     let set_flag = |slot: &mut Option<ResidentCommand>, cmd: ResidentCommand, name: &str| {
         if slot.is_some() {
-            eprintln!("starling: conflicting action flag {name}");
-            std::process::exit(2);
+            die(&format!("conflicting action flag {name}"));
         }
         *slot = Some(cmd);
     };
@@ -42,14 +60,41 @@ fn main() {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--socket" => {
-                let Some(val) = args.next() else {
-                    eprintln!("starling: --socket requires a path");
-                    std::process::exit(2);
-                };
+                let val = args.next().unwrap_or_else(|| die("--socket requires a path"));
                 socket = Some(PathBuf::from(val));
+            }
+            "--backend" => {
+                opt_backend = Some(args.next().unwrap_or_else(|| die("--backend requires a value")));
+            }
+            "--model" => {
+                opt_model = Some(args.next().unwrap_or_else(|| die("--model requires an id")));
+            }
+            "--mode" => {
+                opt_mode = Some(args.next().unwrap_or_else(|| die("--mode requires a mode name")));
+            }
+            "--tier" => {
+                let raw = args.next().unwrap_or_else(|| die("--tier requires raw, polish, or enhanced"));
+                opt_tier = Some(CleanupTier::parse(&raw).unwrap_or_else(|| die(&format!("invalid --tier {raw:?}"))));
+            }
+            "--offset" => {
+                let raw = args.next().unwrap_or_else(|| die("--offset requires a number"));
+                opt_offset = raw.parse().unwrap_or_else(|_| die(&format!("invalid --offset {raw:?}")));
+            }
+            "--limit" => {
+                let raw = args.next().unwrap_or_else(|| die("--limit requires a number"));
+                opt_limit = raw.parse().unwrap_or_else(|_| die(&format!("invalid --limit {raw:?}")));
             }
             "--toggle" => set_flag(&mut flag_cmd, ResidentCommand::Toggle, "--toggle"),
             "--start" => set_flag(&mut flag_cmd, ResidentCommand::Start, "--start"),
+            "--start-staged" => {
+                let raw = args.next().unwrap_or_else(|| die("--start-staged requires scratch or test"));
+                let target = match raw.to_ascii_lowercase().as_str() {
+                    "scratch" => StagedTarget::Scratch,
+                    "test" => StagedTarget::Test,
+                    _ => die(&format!("invalid --start-staged target {raw:?}; expected scratch or test")),
+                };
+                set_flag(&mut flag_cmd, ResidentCommand::StartStaged { target }, "--start-staged");
+            }
             "--stop" => set_flag(&mut flag_cmd, ResidentCommand::Stop, "--stop"),
             "--cancel" => set_flag(&mut flag_cmd, ResidentCommand::Cancel, "--cancel"),
             "--paste-last" => set_flag(&mut flag_cmd, ResidentCommand::PasteLast, "--paste-last"),
@@ -62,51 +107,75 @@ fn main() {
                 println!("starling {}", env!("CARGO_PKG_VERSION"));
                 return;
             }
-            other if other.starts_with('-') => {
-                eprintln!("starling: unknown flag {other:?}");
-                std::process::exit(2);
-            }
+            other if other.starts_with('-') => die(&format!("unknown flag {other:?}")),
             other => positional.push(other.to_string()),
         }
     }
 
     let cmd = if let Some(cmd) = flag_cmd {
         if !positional.is_empty() {
-            eprintln!("starling: unexpected positional arguments with action flag: {:?}", positional);
-            std::process::exit(2);
+            die(&format!("unexpected positional arguments with action flag: {:?}", positional));
         }
         cmd
     } else {
         match positional.first().map(String::as_str) {
-            None => ResidentCommand::Status,
-            Some("status") => {
-                if positional.len() > 1 {
-                    eprintln!("starling: `status` takes no extra arguments");
-                    std::process::exit(2);
-                }
-                ResidentCommand::Status
-            }
-            Some("check") => {
-                if positional.len() > 1 {
-                    eprintln!("starling: `check` takes no extra arguments");
-                    std::process::exit(2);
-                }
-                ResidentCommand::SystemCheck
-            }
+            None | Some("status") => ResidentCommand::Status,
+            Some("check") => ResidentCommand::SystemCheck,
             Some("mode") => {
-                if positional.len() != 2 {
-                    eprintln!("starling: `mode` requires exactly one mode name");
-                    std::process::exit(2);
+                let mode = positional.get(1).unwrap_or_else(|| die("`mode` requires a mode name"));
+                ResidentCommand::SetMode { mode: mode.clone() }
+            }
+            Some("tier") => {
+                let raw = positional.get(1).unwrap_or_else(|| die("`tier` requires raw, polish, or enhanced"));
+                let tier = CleanupTier::parse(raw).unwrap_or_else(|| die(&format!("invalid tier {raw:?}")));
+                ResidentCommand::SetCleanupTier { tier }
+            }
+            Some("pill") => {
+                let state = positional.get(1).unwrap_or_else(|| die("`pill` requires on or off"));
+                let enabled = match state.to_ascii_lowercase().as_str() {
+                    "on" | "true" | "enabled" => true,
+                    "off" | "false" | "disabled" => false,
+                    _ => die(&format!("invalid pill state {state:?}; expected on or off")),
+                };
+                let theme = positional.get(2).cloned().unwrap_or_else(|| "dark".to_string());
+                ResidentCommand::SetPill { enabled, theme }
+            }
+            Some("models") => ResidentCommand::ListModels,
+            Some("select-model") => {
+                let model_id = positional.get(1).unwrap_or_else(|| die("`select-model` requires a model id"));
+                ResidentCommand::SelectModel {
+                    model_id: model_id.clone(),
+                    backend: opt_backend,
                 }
-                ResidentCommand::SetMode {
-                    mode: positional[1].clone(),
+            }
+            Some("install-model") => {
+                let model_id = positional.get(1).unwrap_or_else(|| die("`install-model` requires <id> <path>"));
+                let src = positional.get(2).cloned();
+                ResidentCommand::InstallModel {
+                    model_id: model_id.clone(),
+                    source_path: src,
+                }
+            }
+            Some("delete-model") => {
+                let model_id = positional.get(1).unwrap_or_else(|| die("`delete-model` requires a model id"));
+                ResidentCommand::DeleteModel { model_id: model_id.clone() }
+            }
+            Some("load-model") => ResidentCommand::LoadModel,
+            Some("unload-model") => ResidentCommand::UnloadModel,
+            Some("history") => ResidentCommand::ListHistory {
+                offset: opt_offset,
+                limit: opt_limit,
+            },
+            Some("reprocess") => {
+                let capture_id = positional.get(1).unwrap_or_else(|| die("`reprocess` requires a capture id"));
+                ResidentCommand::ReprocessTake {
+                    capture_id: capture_id.clone(),
+                    model_id: opt_model,
+                    mode: opt_mode,
+                    tier: opt_tier,
                 }
             }
             Some("schema") => {
-                if positional.len() > 1 {
-                    eprintln!("starling: `schema` takes no extra arguments");
-                    std::process::exit(2);
-                }
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&export_contract_schema())
@@ -114,17 +183,8 @@ fn main() {
                 );
                 return;
             }
-            Some("shutdown") => {
-                if positional.len() > 1 {
-                    eprintln!("starling: `shutdown` takes no extra arguments");
-                    std::process::exit(2);
-                }
-                ResidentCommand::Shutdown
-            }
-            Some(other) => {
-                eprintln!("starling: unknown command {other:?}");
-                std::process::exit(2);
-            }
+            Some("shutdown") => ResidentCommand::Shutdown,
+            Some(other) => die(&format!("unknown command {other:?}")),
         }
     };
 
@@ -177,15 +237,60 @@ fn main() {
                         .map(|b| format!("{:.1} MB", b as f64 / (1024.0 * 1024.0)))
                         .unwrap_or_else(|| "n/a".to_string());
                     println!(
-                        "phase: {} | mode: {} | pill: {} | a11y: {} ({}) | rss: {} | pid: {}",
+                        "phase: {} | mode: {} | tier: {} | model: {} ({}) | backend: {} | vad: {} | pill: {} ({}) | a11y: {} ({}) | rss: {} | pid: {}",
                         status.phase.as_str(),
                         status.mode,
+                        status.cleanup_tier.as_str(),
+                        status.active_model_id.as_deref().unwrap_or("none"),
+                        if status.model_loaded { "loaded" } else { "unloaded" },
+                        status.engine_backend,
+                        status.vad_backend,
                         status.pill_placement,
+                        if status.pill_enabled { status.pill_theme.as_str() } else { "off" },
                         status.a11y_backend,
                         if status.a11y_available { "ready" } else { "unavailable" },
                         rss,
                         status.pid
                     );
+                }
+                ResidentReply::Models {
+                    models,
+                    active_backend,
+                    active_device,
+                    model_loaded,
+                    ..
+                } => {
+                    println!(
+                        "backend: {active_backend} ({}) | loaded: {model_loaded}",
+                        active_device.as_deref().unwrap_or("none")
+                    );
+                    for m in models {
+                        let mark = if m.active { "*" } else { " " };
+                        println!(
+                            "{mark} {:<14} [{:?}] {}",
+                            m.id, m.install, m.label
+                        );
+                    }
+                }
+                ResidentReply::History { takes, total, offset } => {
+                    println!("history ({} total, offset {offset}):", total);
+                    for t in takes {
+                        println!(
+                            "  {} [{} / {}] {}ms: {}",
+                            t.id, t.status, t.audio_format, t.duration_ms, t.raw_text
+                        );
+                    }
+                }
+                ResidentReply::Reprocessed {
+                    text,
+                    tier_used,
+                    fallback_reason,
+                    ..
+                } => {
+                    println!("[{}] {text}", tier_used.as_str());
+                    if let Some(reason) = fallback_reason {
+                        println!("  fallback: {reason}");
+                    }
                 }
                 ResidentReply::SystemCheck { report } => {
                     for line in report.lines {
