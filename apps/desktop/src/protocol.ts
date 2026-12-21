@@ -1,4 +1,6 @@
 import { Schema as S } from 'effect'
+import { Resident, Cleanup, Dictionary, Theme, type Failure } from './wire.ts'
+export { Dictionary }
 
 const short = S.String.check(S.isMaxLength(128))
 const text = S.String.check(S.isMaxLength(64000))
@@ -26,8 +28,6 @@ export const Mode = S.Struct({
   windowTitle: short,
 })
 export type Mode = typeof Mode.Type
-export const Word = S.Struct({ word: short, replacement: short })
-export const Dictionary = S.Array(Word).check(S.isMaxLength(500))
 const Version = S.Struct({ text: S.String, model: Speech, mode: short, tier: Tier })
 export const Take = S.Struct({
   id: short,
@@ -41,6 +41,7 @@ export const Take = S.Struct({
 export type Take = typeof Take.Type
 export const Snapshot = S.Struct({
   revision: S.Number,
+  resident: S.optionalKey(Resident),
   takes: S.Array(Take),
   modes: S.Array(Mode),
   installed: S.Array(Model),
@@ -61,6 +62,15 @@ export type Snapshot = typeof Snapshot.Type
 
 // UI intents are private to the bridge. Only the host adapter creates v1 frames.
 export const Intent = S.TaggedUnion({
+  Check: {},
+  PasteLast: {},
+  Pill: { enabled: S.Boolean, theme: Theme },
+  Cleanup: { tier: Cleanup },
+  Register: { modelId: short, directory: S.Boolean },
+  Catalog: { action: S.Literals(['select_model', 'install_model', 'delete_model']), modelId: short },
+  Load: { enabled: S.Boolean },
+  History: { offset: S.Int.check(S.isGreaterThanOrEqualTo(0)) },
+  Reprocess: { captureId: short, modelId: short },
   Process: { id: short, mode: short, model: Speech },
   Edit: { value: text },
   Clean: { tier: Tier },
@@ -78,7 +88,9 @@ export const Intent = S.TaggedUnion({
 export type Intent = typeof Intent.Type
 export interface Bridge {
   snapshot(): Promise<Snapshot>
-  send(intent: Intent): Promise<{ notice: string; data: Snapshot; savedModeId?: string }>
+  send(
+    intent: Intent,
+  ): Promise<{ notice: string; data: Snapshot; savedModeId?: string; error?: typeof Failure.Type }>
   subscribe(listener: (snapshot: Snapshot | null) => void): () => void
 }
 declare global {

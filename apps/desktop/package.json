@@ -6,9 +6,11 @@
   "main": "dist/main.cjs",
   "scripts": {
     "build": "node build.mjs",
-    "dev": "npm run build && electron . --mock",
+    "dev": "npm run build && electron .",
     "check": "tsc --noEmit",
-    "test": "npm run check && npm run build && node --test tests/*.test.mjs"
+    "test": "npm run test:desktop && npm run test:resident",
+    "test:desktop": "npm run check && npm run build && node --test --test-concurrency=1 tests/desktop.test.mjs tests/transcript.test.mjs",
+    "test:resident": "cd ../desktop-gpui && cargo build --locked -p starling-resident --bins && cd ../desktop && node --test tests/resident.test.mjs"
   },
   "dependencies": {
     "@effect/ui": "https://pkg.pr.new/Effect-TS/ui/@effect/ui@9a74c82",

@@ -600,3 +600,13 @@ pre {
     scroll-behavior: auto !important;
   }
 }
+.problem {
+  margin: 0;
+  padding: 12px 24px;
+  overflow-wrap: anywhere;
+  color: #842e13;
+  background: #fff3e4;
+}
+.line, .reader {
+  overflow-wrap: anywhere;
+}

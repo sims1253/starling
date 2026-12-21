@@ -2,7 +2,8 @@ import { app, BrowserWindow, clipboard, ipcMain, session, type IpcMainInvokeEven
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Cause, Effect, Fiber, Schema, Scope } from 'effect'
-import { Intent } from './protocol.ts'
+import { makeResident } from './resident.ts'
+import { Intent, type Snapshot } from './protocol.ts'
 import { makeMock } from './mock.ts'
 
 app.on('window-all-closed', () => app.quit())
@@ -46,13 +47,13 @@ const lifetime = Effect.scoped(
           details.mediaTypes?.join() === 'audio',
       )
     })
-    const daemon = makeMock(
-      yield* Scope.Scope,
-      (snapshot) => {
-        if (!contents.isDestroyed()) contents.send('desktop:projection', snapshot)
-      },
-      process.argv.includes('--slow-cleanup'),
-    )
+    const publish = (snapshot: Snapshot) => {
+      if (!contents.isDestroyed()) contents.send('desktop:projection', snapshot)
+    }
+    const daemon =
+      process.argv.includes('--mock') || process.env.STARLING_MOCK === '1'
+        ? makeMock(yield* Scope.Scope, publish, process.argv.includes('--slow-cleanup'))
+        : yield* makeResident(window, publish)
     function verify(e: IpcMainInvokeEvent) {
       if (e.sender !== contents || e.senderFrame !== contents.mainFrame || e.senderFrame.url !== url)
         throw new Error('Untrusted frame')
@@ -68,7 +69,8 @@ const lifetime = Effect.scoped(
         clipboard.writeText(intent.value)
         return { notice: 'Copied to clipboard.', data: daemon.snapshot() }
       }
-      const result = await Effect.runPromise(daemon.send(intent))
+      const command: Effect.Effect<string | { notice: string }> = daemon.send(intent)
+      const result = await Effect.runPromise(command)
       return { ...(typeof result === 'string' ? { notice: result } : result), data: daemon.snapshot() }
     })
     yield* Effect.promise(() => window.loadFile(page))
