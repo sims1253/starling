@@ -1,0 +1,298 @@
+//! SentencePiece detokenizer with byte-fallback (`<0xXX>`) UTF-8 sanitization
+//! and alignment BPE vocabulary for Cohere Transcribe 2.
+
+use crate::loader::WeightSource;
+use crate::{EngineError, Result};
+use std::collections::HashMap;
+use std::path::Path;
+
+const META_SPACE: &[u8; 3] = b"\xE2\x96\x81"; // U+2581 '▁'
+
+/// Parses SentencePiece byte-fallback token `"<0xXX>"`.
+fn parse_byte_token(p: &str) -> Option<u8> {
+    let b = p.as_bytes();
+    if b.len() != 6 || b[0] != b'<' || b[1] != b'0' || b[2] != b'x' || b[5] != b'>' {
+        return None;
+    }
+    let hex = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            _ => None,
+        }
+    };
+    Some((hex(b[3])? << 4) | hex(b[4])?)
+}
+
+/// Validates raw byte-fallback run as UTF-8, dropping embedded NUL bytes and
+/// replacing malformed sequences with U+FFFD (`\u{FFFD}`), matching `tokenizer.cpp`.
+fn sanitize_utf8_bytes(raw: &[u8]) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    let n = raw.len();
+    while i < n {
+        let b0 = raw[i];
+        if b0 == 0x00 {
+            i += 1;
+            continue;
+        }
+        if b0 < 0x80 {
+            out.push(b0 as char);
+            i += 1;
+        } else if (0xC2..=0xDF).contains(&b0) && i + 1 < n {
+            let b1 = raw[i + 1];
+            if (b1 & 0xC0) == 0x80 {
+                if let Ok(s) = std::str::from_utf8(&raw[i..i + 2]) {
+                    out.push_str(s);
+                } else {
+                    out.push('\u{FFFD}');
+                }
+                i += 2;
+            } else {
+                out.push('\u{FFFD}');
+                i += 1;
+            }
+        } else if (0xE0..=0xEF).contains(&b0) && i + 2 < n {
+            let b1 = raw[i + 1];
+            let b2 = raw[i + 2];
+            let ok = (b1 & 0xC0) == 0x80
+                && (b2 & 0xC0) == 0x80
+                && !(b0 == 0xE0 && b1 < 0xA0)
+                && !(b0 == 0xED && b1 >= 0xA0);
+            if ok && let Ok(s) = std::str::from_utf8(&raw[i..i + 3]) {
+                out.push_str(s);
+                i += 3;
+            } else {
+                out.push('\u{FFFD}');
+                i += 1;
+            }
+        } else if (0xF0..=0xF4).contains(&b0) && i + 3 < n {
+            let b1 = raw[i + 1];
+            let b2 = raw[i + 2];
+            let b3 = raw[i + 3];
+            let ok = (b1 & 0xC0) == 0x80
+                && (b2 & 0xC0) == 0x80
+                && (b3 & 0xC0) == 0x80
+                && !(b0 == 0xF0 && b1 < 0x90)
+                && !(b0 == 0xF4 && b1 >= 0x90);
+            if ok && let Ok(s) = std::str::from_utf8(&raw[i..i + 4]) {
+                out.push_str(s);
+                i += 4;
+            } else {
+                out.push('\u{FFFD}');
+                i += 1;
+            }
+        } else {
+            out.push('\u{FFFD}');
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Loaded Cohere2 detokenizer and optional forced-alignment BPE vocabulary.
+#[derive(Debug, Clone, Default)]
+pub struct Cohere2Tokenizer {
+    pub pieces: Vec<String>,
+    pub token_types: Vec<i32>,
+    pub align_vocab: HashMap<String, i32>,
+    pub align_merge_rank: HashMap<String, i32>,
+    pub align_blank_id: u32,
+}
+
+impl Cohere2Tokenizer {
+    /// Loads tokenizer tables from GGUF metadata keys.
+    pub fn from_gguf(src: &dyn WeightSource, vocab_size: usize) -> Result<Self> {
+        let pieces = src
+            .meta_str_array("tokenizer.ggml.tokens")
+            .ok_or_else(|| EngineError::Format("COHERE2 GGUF missing tokenizer.ggml.tokens".into()))?;
+        if pieces.len() < vocab_size {
+            return Err(EngineError::Format(format!(
+                "tokenizer.ggml.tokens has {} entries, expected >= {vocab_size}",
+                pieces.len()
+            )));
+        }
+        let token_types = src
+            .meta_i64_array("tokenizer.ggml.token_type")
+            .map(|v| v.into_iter().map(|x| x as i32).collect())
+            .unwrap_or_default();
+
+        let align_pieces = src
+            .meta_str_array("cohere2.align.tokens")
+            .unwrap_or_default();
+        let mut align_vocab = HashMap::with_capacity(align_pieces.len());
+        for (i, sym) in align_pieces.into_iter().enumerate() {
+            align_vocab.insert(sym, i as i32);
+        }
+        let mut align_merge_rank = HashMap::new();
+        if let Some(merges) = src.meta_str_array("cohere2.align.merges") {
+            align_merge_rank.reserve(merges.len());
+            for (i, m) in merges.into_iter().enumerate() {
+                align_merge_rank.insert(m, i as i32);
+            }
+        }
+        let align_blank_id = src.meta_u32("cohere2.align.blank_id").unwrap_or(0);
+        Ok(Self {
+            pieces,
+            token_types,
+            align_vocab,
+            align_merge_rank,
+            align_blank_id,
+        })
+    }
+
+    /// Loads tokenizer tables directly from HuggingFace `tokenizer.json` and optional
+    /// `alignment_tokenizer/tokenizer.json`.
+    pub fn from_hf_json(
+        tokenizer_json: &Path,
+        align_tokenizer_json: Option<&Path>,
+        vocab_size: usize,
+    ) -> Result<Self> {
+        let val: serde_json::Value = serde_json::from_slice(&std::fs::read(tokenizer_json)?)?;
+        let mut pieces = vec![String::new(); vocab_size];
+        let mut token_types = vec![0i32; vocab_size];
+        if let Some(vocab) = val.pointer("/model/vocab").and_then(|v| v.as_object()) {
+            for (sym, idv) in vocab {
+                if let Some(id) = idv.as_u64()
+                    && (id as usize) < vocab_size
+                {
+                    pieces[id as usize] = sym.clone();
+                }
+            }
+        }
+        if let Some(added) = val.get("added_tokens").and_then(|v| v.as_array()) {
+            for item in added {
+                if let (Some(id), Some(content)) = (
+                    item.get("id").and_then(|v| v.as_u64()),
+                    item.get("content").and_then(|v| v.as_str()),
+                ) && (id as usize) < vocab_size
+                {
+                    pieces[id as usize] = content.to_owned();
+                    if item.get("special").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        token_types[id as usize] = 3; // CONTROL
+                    }
+                }
+            }
+        }
+
+        let mut align_vocab = HashMap::new();
+        let mut align_merge_rank = HashMap::new();
+        let mut align_blank_id = 0u32;
+        if let Some(ap) = align_tokenizer_json
+            && ap.exists()
+        {
+            let av: serde_json::Value = serde_json::from_slice(&std::fs::read(ap)?)?;
+            if let Some(vocab) = av.pointer("/model/vocab").and_then(|v| v.as_object()) {
+                for (sym, idv) in vocab {
+                    if let Some(id) = idv.as_u64() {
+                        align_vocab.insert(sym.clone(), id as i32);
+                        if sym == "▁" {
+                            align_blank_id = id as u32;
+                        }
+                    }
+                }
+            }
+            if let Some(added) = av.get("added_tokens").and_then(|v| v.as_array()) {
+                for item in added {
+                    if let (Some(id), Some(content)) = (
+                        item.get("id").and_then(|v| v.as_u64()),
+                        item.get("content").and_then(|v| v.as_str()),
+                    ) {
+                        align_vocab.insert(content.to_owned(), id as i32);
+                    }
+                }
+            }
+            if let Some(merges) = av.pointer("/model/merges").and_then(|v| v.as_array()) {
+                for (rank, m) in merges.iter().enumerate() {
+                    let key = if let Some(s) = m.as_str() {
+                        Some(s.to_owned())
+                    } else if let Some(arr) = m.as_array()
+                        && arr.len() == 2
+                        && let (Some(a), Some(b)) = (arr[0].as_str(), arr[1].as_str())
+                    {
+                        Some(format!("{a} {b}"))
+                    } else {
+                        None
+                    };
+                    if let Some(k) = key {
+                        align_merge_rank.insert(k, rank as i32);
+                    }
+                }
+            }
+        }
+
+        Ok(Self {
+            pieces,
+            token_types,
+            align_vocab,
+            align_merge_rank,
+            align_blank_id,
+        })
+    }
+
+    /// Decodes token IDs into UTF-8 text and returns per-piece `[byte_start, byte_end)` spans.
+    pub fn decode_with_spans(&self, ids: &[i32]) -> (String, Vec<(usize, usize)>) {
+        let mut out = String::with_capacity(ids.len() * 4);
+        let mut spans = Vec::with_capacity(ids.len());
+        let mut stripped_leading = false;
+        let mut pending_bytes: Vec<u8> = Vec::new();
+
+        let mut emit_piece = |mut piece: String| {
+            if !stripped_leading && !piece.is_empty() {
+                stripped_leading = true;
+                if piece.starts_with(' ') {
+                    piece.remove(0);
+                }
+            }
+            if piece.is_empty() {
+                return;
+            }
+            let begin = out.len();
+            out.push_str(&piece);
+            spans.push((begin, out.len()));
+        };
+
+        for &id in ids {
+            if id < 0 || id as usize >= self.pieces.len() {
+                continue;
+            }
+            if (id as usize) < self.token_types.len() && self.token_types[id as usize] == 3 {
+                continue;
+            }
+            let p = &self.pieces[id as usize];
+            if let Some(b) = parse_byte_token(p) {
+                pending_bytes.push(b);
+                continue;
+            }
+            if !pending_bytes.is_empty() {
+                emit_piece(sanitize_utf8_bytes(&pending_bytes));
+                pending_bytes.clear();
+            }
+            let pb = p.as_bytes();
+            let mut decoded = String::with_capacity(p.len());
+            let mut i = 0;
+            while i < pb.len() {
+                if i + 3 <= pb.len() && &pb[i..i + 3] == META_SPACE {
+                    decoded.push(' ');
+                    i += 3;
+                } else {
+                    let ch = p[i..].chars().next().unwrap();
+                    decoded.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            emit_piece(decoded);
+        }
+
+        if !pending_bytes.is_empty() {
+            emit_piece(sanitize_utf8_bytes(&pending_bytes));
+        }
+
+        (out, spans)
+    }
+
+    pub fn decode(&self, ids: &[i32]) -> String {
+        self.decode_with_spans(ids).0
+    }
+}
