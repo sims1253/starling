@@ -2169,7 +2169,19 @@ bool AudioLlmEngine::Impl::record_decode(uint32_t steps, std::string& err) {
         std::fprintf(stderr, "[fast] ignoring STARLING_FAST_ATTN_SPLIT='%s' (want 0..%u)\n", e, kAttnSplitMax);
         return -1;
     }();
-    const uint32_t asplit = split_env >= 0 ? (uint32_t)split_env : ctx->info().vendor_id == 0x1002 ? 4 : 0;
+    uint32_t asplit = split_env >= 0 ? (uint32_t)split_env : ctx->info().vendor_id == 0x1002 ? 4 : 0;
+    // attn_decode.comp allocates (8*D + MAXPOS) * 4 bytes of shared memory
+    // (~20.5 KiB at MAXPOS=4096, D=128). Fall back to attn_decode_split when
+    // the device's shared-memory limit is tighter (e.g. Vulkan's 16 KiB floor).
+    const size_t max_shared = ctx->info().max_shared_bytes;
+    if (asplit == 0 && ((size_t)8u * HDIM + MAXPOS) * sizeof(float) > max_shared) {
+        for (uint32_t cand : {2u, 4u, 8u, kAttnSplitMax}) {
+            if (((size_t)4u * HDIM + ceil_div(MAXPOS, cand)) * sizeof(float) <= max_shared) {
+                asplit = cand;
+                break;
+            }
+        }
+    }
     const vk::Pipeline* ap = asplit ? ctx->pipeline("attn_decode_split", {HDIM, MAXPOS, ceil_div(MAXPOS, asplit), qk_norm}, err)
                                     : ctx->pipeline("attn_decode", {HDIM, MAXPOS, qk_norm}, err);
     const vk::Pipeline* ac = asplit ? ctx->pipeline("attn_split_combine", {HDIM}, err) : nullptr;
@@ -2186,15 +2198,13 @@ bool AudioLlmEngine::Impl::record_decode(uint32_t steps, std::string& err) {
         return true;
     };
     for (uint32_t s = 0; s < steps; ++s) {
-        // No split() per token: the decode recording is one command buffer
-        // per round (one submit instead of `steps`). The per-step split
-        // dated from the original MOSS WIP; the segments were submitted
-        // back-to-back on one queue and ordered by barriers anyway, and
-        // measured neutral on the Pixel 10 Pro (P2-2). Trade-off: a round
-        // is now one command buffer of `steps` tokens (~1 s on the Pixel at
-        // K=16), longer than the per-token jobs split() keeps short for
-        // driver watchdogs. If a driver's watchdog trips on that, lower
-        // STARLING_FAST_KSTEP.
+        // On non-PowerVR Android GPUs, split every 4 decode tokens into a
+        // separate submission so mid-range mobile GPUs running 2B models do
+        // not trip their 2-5 s GPU hang watchdog on a 16-token command buffer.
+        // PowerVR (Pixel 10 Pro) keeps one command buffer per round (P2-2).
+#if defined(__ANDROID__)
+        if (s > 0 && s % 4 == 0 && ctx->info().vendor_id != 0x1010) rc.split();
+#endif
         for (uint32_t l = 0; l < NL; ++l) {
             const LlmLayer& Y = llm[l];
             Kernels::GemvArgs a;

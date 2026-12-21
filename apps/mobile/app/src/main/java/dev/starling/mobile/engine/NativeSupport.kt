@@ -23,12 +23,20 @@ object NativeSupport {
 
     private const val THREADS_ENV = "STARLING_GGML_THREADS"
 
+    private const val ENGINE_ENV = "STARLING_ENGINE"
+
     private const val FAST_CACHE_ENV = "STARLING_FAST_CACHE_DIR"
 
     private const val NPU_DIR_ENV = "STARLING_NPU_DIR"
 
     @Volatile
     private var threadsApplied = false
+
+    // True when the launcher/test harness already set STARLING_ENGINE before
+    // the app wrote its own preference, so an explicit env override still wins.
+    private val externalEngineOverride: Boolean by lazy {
+        !System.getenv(ENGINE_ENV).isNullOrEmpty()
+    }
 
     /** Null when this device can run the native engine, else the reason it cannot. */
     fun unsupportedReason(): String? = unsupportedReason(
@@ -128,16 +136,41 @@ object NativeSupport {
             .joinToString(":").ifEmpty { null }
 
     /**
+     * Applies the user's GPU-acceleration preference (`auto` when enabled,
+     * `ggml` CPU-only when disabled). An explicit `STARLING_ENGINE` set in
+     * the process environment before the app started still wins.
+     */
+    fun applyEnginePreference(useGpu: Boolean) {
+        if (externalEngineOverride) return
+        val value = if (useGpu) "auto" else "ggml"
+        runCatching { Os.setenv(ENGINE_ENV, value, true) }
+    }
+
+    /**
      * Every core except the slowest cluster: the prime and performance
      * clusters, not the efficiency cores that would gate each parallel step
-     * (Tensor G5: 1 X4 + 5 A725 -> 6 of 8). A single-cluster CPU uses all of
-     * its cores. Falls back to half the cores when frequencies are unreadable.
+     * (Tensor G5: 1 X4 + 5 A725 -> 6 of 8; 1+3+4 -> 4 of 8). A single-cluster
+     * CPU uses all of its cores. On 2+6 all-performance SoCs (e.g. Snapdragon
+     * 8 Elite: 2 prime + 6 performance within 25% of peak clock), uses every
+     * core instead of dropping to 2; on 2+6 big.LITTLE with a wide clock gap,
+     * keeps at least half the cores. Falls back to half the cores when
+     * frequencies are unreadable.
      */
     internal fun performanceCores(maxFrequenciesKhz: List<Long>, availableProcessors: Int): Int {
         val available = maxOf(1, availableProcessors)
         val slowest = maxFrequenciesKhz.minOrNull()
-        if (slowest == null || slowest <= 0L || maxFrequenciesKhz.size < available) return maxOf(1, available / 2)
+        val fastest = maxFrequenciesKhz.maxOrNull()
+        if (slowest == null || fastest == null || slowest <= 0L || maxFrequenciesKhz.size < available) {
+            return maxOf(1, available / 2)
+        }
         val faster = maxFrequenciesKhz.count { it > slowest }
-        return (if (faster == 0) maxFrequenciesKhz.size else faster).coerceIn(1, available)
+        if (faster == 0) return maxFrequenciesKhz.size.coerceIn(1, available)
+        if (faster >= available / 2) return faster.coerceIn(1, available)
+        // Fewer than half the cores are above the slowest cluster (e.g. 2+6):
+        // if the slowest cluster is within 25% of peak clock it is a
+        // performance cluster (e.g. Oryon 2+6), so use every core; otherwise
+        // keep at least half the cores.
+        val chosen = if (slowest * 4 >= fastest * 3) maxFrequenciesKhz.size else maxOf(faster, available / 2)
+        return chosen.coerceIn(1, available)
     }
 }

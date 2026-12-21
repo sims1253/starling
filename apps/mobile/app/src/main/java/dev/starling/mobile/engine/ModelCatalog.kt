@@ -17,8 +17,15 @@ data class ModelDownload(
     /** Installed under the file name it has upstream, so it is recognizable in the model list. */
     val fileName: String = url.substringAfterLast('/')
 
+    /** Minimum total device RAM (in GB) recommended for heavy models, or null when any phone fits. */
+    val recommendedRamGb: Int? = if (kind.requiredMemoryBytes(sizeBytes) >= HEAVY_MODEL_REQUIRED_BYTES) 8 else null
+
     init {
         require(fileName.endsWith(".gguf")) { "A catalog model URL must end in a .gguf file name: $url" }
+    }
+
+    private companion object {
+        const val HEAVY_MODEL_REQUIRED_BYTES = 1_800L * 1024 * 1024
     }
 }
 

@@ -12,6 +12,7 @@ import dev.starling.mobile.audio.LoopingWavSource
 import dev.starling.mobile.audio.PcmSource
 import dev.starling.mobile.engine.ModelKind
 import dev.starling.mobile.engine.ModelLifetime
+import dev.starling.mobile.engine.NativeSupport
 import dev.starling.mobile.engine.OnDeviceBackend
 import dev.starling.mobile.engine.OnDeviceEngine
 import dev.starling.mobile.engine.StreamDebug
@@ -88,6 +89,7 @@ class StarlingApplication : Application() {
         recordings = RecordingStore(this)
         modelStorage = ModelStorage(this)
         storageSettings = StorageSettings(this)
+        NativeSupport.applyEnginePreference(isGpuAccelerationEnabled())
         audioUpkeep = AudioUpkeep(
             recordings,
             storageSettings,
@@ -255,6 +257,23 @@ class StarlingApplication : Application() {
         releaseExecutor.execute { onDeviceEngine.releaseWhenIdle() }
     }
 
+    /**
+     * Whether the Vulkan GPU fast engine is allowed (default: true). Turning
+     * this off forces the ggml CPU engine (`STARLING_ENGINE=ggml`) as a safety
+     * valve for phones with buggy mobile GPU drivers.
+     */
+    fun isGpuAccelerationEnabled(): Boolean =
+        getSharedPreferences(ENGINE_PREFS, MODE_PRIVATE).getBoolean(KEY_USE_GPU, true)
+
+    fun setGpuAccelerationEnabled(enabled: Boolean) {
+        getSharedPreferences(ENGINE_PREFS, MODE_PRIVATE).edit().putBoolean(KEY_USE_GPU, enabled).apply()
+        NativeSupport.applyEnginePreference(enabled)
+        releaseExecutor.execute {
+            onDeviceEngine.releaseWhenIdle()
+            preloadOnDeviceModel()
+        }
+    }
+
     // Main thread only: whether a move runs, and who waits for its outcome.
     private var movingModels = false
     private val moveListeners = mutableListOf<(OnDeviceEngine.Adoption) -> Unit>()
@@ -364,6 +383,8 @@ class StarlingApplication : Application() {
 
     internal companion object {
         private const val TAG = "StarlingApplication"
+        private const val ENGINE_PREFS = "engine_settings"
+        private const val KEY_USE_GPU = "use_gpu_acceleration"
 
         /** Upper bound on one wake-lock hold (one native load, window or free). */
         private const val WAKE_LOCK_TIMEOUT_MS = 10L * 60 * 1000

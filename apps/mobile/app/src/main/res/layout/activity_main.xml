@@ -102,6 +102,21 @@
             android:textAppearance="@style/TextAppearance.Starling.Meta"
             android:visibility="gone" />
 
+        <CheckBox
+            android:id="@+id/gpu_acceleration_toggle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="@string/use_gpu_acceleration"
+            android:textAppearance="@style/TextAppearance.Starling.Body" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:text="@string/use_gpu_acceleration_help"
+            android:textAppearance="@style/TextAppearance.Starling.Meta" />
+
         <!-- Filled by MainActivity.renderInstalledModels; hidden when none is installed. -->
         <TextView
             android:id="@+id/installed_models_heading"

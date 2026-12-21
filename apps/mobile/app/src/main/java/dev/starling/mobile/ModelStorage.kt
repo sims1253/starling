@@ -23,12 +23,12 @@ class ModelStorage(private val context: Context) {
     @Suppress("DEPRECATION") // The path itself; access comes from MANAGE_EXTERNAL_STORAGE.
     val sharedDir = File(Environment.getExternalStorageDirectory(), "Starling/models")
 
-    /** Whether this Android version offers "All files access" at all. */
-    val canShare: Boolean get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+    /** Whether this build and Android version offer "All files access" at all. */
+    val canShare: Boolean get() = !BuildConfig.PLAY_STORE && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
 
     /** Whether models are kept in [sharedDir]. Checked per call: the user can grant or revoke it at any time. */
     val isShared: Boolean
-        get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager()
+        get() = canShare && Environment.isExternalStorageManager()
 
     fun current(): File = if (isShared) sharedDir else privateDir
 

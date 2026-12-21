@@ -17,6 +17,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.AdapterView
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.LinearLayout
 import android.widget.RadioButton
 import android.widget.Spinner
@@ -113,6 +114,10 @@ class MainActivity : Activity() {
 
         onDeviceStatus = findViewById(R.id.on_device_status)
         acceleratorStatus = findViewById(R.id.accelerator_status)
+        findViewById<CheckBox>(R.id.gpu_acceleration_toggle).apply {
+            isChecked = application.isGpuAccelerationEnabled()
+            setOnCheckedChangeListener { _, checked -> application.setGpuAccelerationEnabled(checked) }
+        }
         installedModelsHeading = findViewById(R.id.installed_models_heading)
         installedModelsHelp = findViewById(R.id.installed_models_help)
         installedModelsContainer = findViewById(R.id.installed_models)
@@ -281,8 +286,11 @@ class MainActivity : Activity() {
         val installed = application.onDeviceEngine.installedModels().map { it.name }.toSet()
         val specs = ModelCatalog.ALL
         val rows = specs.map { spec ->
-            val row = if (spec.fileName in installed) R.string.download_other_row_installed else R.string.download_other_row
-            getString(row, spec.label, mb(spec.sizeBytes))
+            when {
+                spec.fileName in installed -> getString(R.string.download_other_row_installed, spec.label, mb(spec.sizeBytes))
+                spec.recommendedRamGb != null -> getString(R.string.download_other_row_ram, spec.label, mb(spec.sizeBytes), spec.recommendedRamGb)
+                else -> getString(R.string.download_other_row, spec.label, mb(spec.sizeBytes))
+            }
         }.toTypedArray()
         AlertDialog.Builder(this)
             .setTitle(R.string.download_other_title)

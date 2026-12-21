@@ -13,6 +13,7 @@ fun gradleFlag(name: String): Boolean {
         ?: throw GradleException("$name must be 'true' or 'false': $raw")
 }
 val starlingExperimental = gradleFlag("starlingExperimental")
+val starlingPlayStore = gradleFlag("starlingPlayStore")
 val starlingArm64Only = gradleFlag("starlingArm64Only")
 // CI shares native compilation through ccache; local builds keep the normal
 // compiler invocation unless a launcher is explicitly requested.
@@ -267,9 +268,10 @@ android {
     defaultConfig {
         applicationId = "dev.starling.mobile"
         minSdk = 26
-        targetSdk = 35
+        targetSdk = 36
         versionCode = starlingVersionCode
         versionName = starlingVersionName
+        buildConfigField("boolean", "PLAY_STORE", "$starlingPlayStore")
         buildConfigField("String", "ARM64_ARCH", "\"$starlingArmArch\"")
         buildConfigField(
             "String[]",
@@ -319,6 +321,14 @@ android {
         sourceSets.getByName("release").res.srcDir("src/experimental/res")
     }
 
+    // Play Store builds strip MANAGE_EXTERNAL_STORAGE via a manifest overlay
+    // (Google Play rejects it for non-file-manager apps) and hide the shared-
+    // storage toggle via BuildConfig.PLAY_STORE.
+    if (starlingPlayStore) {
+        sourceSets.getByName("release").manifest.srcFile("src/play/AndroidManifest.xml")
+        sourceSets.getByName("debug").manifest.srcFile("src/play/AndroidManifest.xml")
+    }
+
     buildTypes {
         // Installs beside a release build, so device tests never need to
         // uninstall (and wipe) the app someone actually uses.
@@ -334,7 +344,7 @@ android {
                 applicationIdSuffix = ".experimental"
             }
             if (releaseSigning != null) signingConfig = signingConfigs.getByName("release")
-            isMinifyEnabled = false
+            isMinifyEnabled = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",

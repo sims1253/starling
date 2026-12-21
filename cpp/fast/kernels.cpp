@@ -599,13 +599,15 @@ bool Kernels::init(vk::Context& ctx, std::string& err) {
     if (ctx.info().max_wg_invocations < 256) tile = TileCfg{32, 64, 4, 4};
     // Packed-f16 products (f32 accumulation per 32-deep slice) wherever the
     // device has shaderFloat16: same FLEURS WER as f32 on both models.
-    // STARLING_FAST_F16=0 forces f32 products.
+    // On Android mobile drivers, default to f32 (PowerVR measured faster on
+    // f32 anyway, and untested Adreno/Mali drivers can have shaderFloat16
+    // compiler bugs); STARLING_FAST_F16=1 opts in, =0 forces f32 everywhere.
     f16_math = ctx.info().f16;
-    // PowerVR (DXT): f32 products measured faster than the packed-f16 path
-    // (the unpack/pack around every product costs more than full-rate f32
-    // FMAs save) — Pixel 10 Pro encoder 2246 vs 2315 ms. f32 is also the
-    // numerically larger path, so quality gates are unaffected.
+#if defined(__ANDROID__)
+    f16_math = false;
+#else
     if (ctx.info().vendor_id == 0x1010) f16_math = false;
+#endif
     if (const char* e = std::getenv("STARLING_FAST_F16")) f16_math = ctx.info().f16 && e[0] == '1';
     const char* tune_env = std::getenv("STARLING_FAST_TUNE");
     const bool tune_forced = tune_env && tune_env[0] == '1';
@@ -965,6 +967,16 @@ uint32_t Kernels::gemv_rsplit_target(uint32_t lanes) const {
     return rs;
 }
 
+namespace {
+
+// Shared memory used by gemv.comp: red[ROWS*LANES] + red2[ROWS*32] +
+// rowv[ROWS] + segv[8] + segi[8], all 4-byte elements.
+size_t gemv_shared_bytes(uint32_t rows, uint32_t lanes) {
+    return ((size_t)rows * ((size_t)lanes + 33u) + 16u) * sizeof(float);
+}
+
+} // namespace
+
 bool Kernels::gemv(vk::Recording& rec, const Arena& ar, const GMat& w, vk::Ref x, vk::Ref y,
                    vk::Ref g, vk::Ref state, vk::Ref bias, uint32_t epi, GemvArgs a,
                    std::string& err) {
@@ -977,6 +989,16 @@ bool Kernels::gemv(vk::Recording& rec, const Arena& ar, const GMat& w, vk::Ref x
     }
     // Enough workgroups to fill the GPU: fewer rows per workgroup for small N.
     uint32_t rows = gemv_rows(w.N, w.K);
+    // Clamp rows so gemv.comp's shared arrays fit maxComputeSharedMemorySize
+    // (mobile GPUs are typically 32 KiB; large K with rows=32/64 overflows).
+    const size_t max_shared = ctx_->info().max_shared_bytes;
+    while (rows > 8 && gemv_shared_bytes(rows, lanes) > max_shared) rows -= 8;
+    while (rows > 2 && gemv_shared_bytes(rows, lanes) > max_shared) rows -= 2;
+    if (gemv_shared_bytes(rows, lanes) > max_shared) {
+        err = "gemv: shared memory (" + std::to_string(gemv_shared_bytes(rows, lanes)) +
+              " B) exceeds device limit (" + std::to_string(max_shared) + " B)";
+        return false;
+    }
     // Pad the workgroup to a full subgroup with parallel row slots: GPUs
     // issue whole subgroups, so lanes < subgroup_size strands issue slots
     // (W4 K=1024: ~7 GB/s at 32 threads, ~27 at 128 on PowerVR).
@@ -1477,9 +1499,14 @@ bool Kernels::autotune(std::string& err) {
         uint32_t rows = 0;
         const bool fits = [&] {
             if (!(in >> t.BM >> t.BN >> t.TM >> t.TN >> rows) || rows < 8 || !t.TM || !t.TN) return false;
+            uint32_t bk = 32;
+            if (in >> bk) {
+                if (bk != 8 && bk != 16 && bk != 32) return false;
+                t.BK = bk;
+            }
             const uint32_t wg = (t.BM / t.TM) * (t.BN / t.TN);
             return wg >= 32 && wg <= info.max_wg_invocations &&
-                   (size_t)32 * (t.BM + t.BN) * 2 <= info.max_shared_bytes;
+                   (size_t)t.BK * (t.BM + t.BN) * 2 <= info.max_shared_bytes;
         }();
         if (fits) {
             R = TuneResult{true, t, rows};
@@ -1528,15 +1555,15 @@ bool Kernels::autotune(std::string& err) {
         !ctx_->create_buffer(y, (size_t)F * 4, vk::Mem::Device, err))
         return false;
 
-    const TileCfg cands[] = {{64, 128, 4, 8}, {64, 64, 4, 4}, {128, 128, 8, 8}, {128, 64, 8, 4},
-                             {64, 64, 8, 8}, {32, 64, 4, 8}, {64, 128, 8, 8}, {128, 128, 8, 4},
-                             {32, 128, 4, 8}, {64, 32, 4, 4}, {32, 64, 4, 4}, {48, 64, 4, 4}};
+    const TileCfg cands[] = {{32, 128, 4, 8, 16}, {64, 64, 4, 4, 16}, {32, 64, 4, 4, 16},
+                             {64, 128, 4, 8, 32}, {64, 64, 4, 4, 32}, {128, 128, 8, 8, 32},
+                             {128, 64, 8, 4, 32}, {32, 128, 4, 8, 32}, {32, 64, 4, 4, 32}};
     TileCfg best_t = tile;
     double best = 1e30;
     const TileCfg saved = tile;
     for (const TileCfg& t : cands) {
         const uint32_t wg = (t.BM / t.TM) * (t.BN / t.TN);
-        const size_t shared = (size_t)32 * (t.BM + t.BN) * 2;
+        const size_t shared = (size_t)t.BK * (t.BM + t.BN) * 2;
         if (wg > info.max_wg_invocations || wg < 32 || shared > info.max_shared_bytes) continue;
         tile = t;
         vk::Recording rec(*ctx_);
@@ -1579,12 +1606,15 @@ bool Kernels::autotune(std::string& err) {
     uint32_t best_rows = gemv_rows_max;
     double best_g = 1e30;
     const uint32_t saved_tgt = gemv_tgt_wgs;
-    gemv_tgt_wgs = ~0u;   // candidates are pinned; growth would blur the sweep
+    const uint32_t saved_min = gemv_min_wgs;
+    gemv_tgt_wgs = ~0u;   // candidates are pinned; growth/shrink would blur the sweep
+    gemv_min_wgs = 0;
     for (uint32_t rows : {8u, 16u, 32u, 64u}) {
         gemv_rows_max = rows;
         const uint32_t r = gemv_rows(F, 0);
+        if (gemv_shared_bytes(r, D / 32) > info.max_shared_bytes) continue;
         const vk::Pipeline* p = ctx_->pipeline("gemv_w4", {D / 32, r, 0u, 0u, 0u, 1u, D / 32}, err);
-        if (!p) return false;
+        if (!p) { gemv_tgt_wgs = saved_tgt; gemv_min_wgs = saved_min; return false; }
         vk::Recording rec(*ctx_);
         rec.begin();
         GemvArgs ga;
@@ -1596,22 +1626,28 @@ bool Kernels::autotune(std::string& err) {
                          &ga, sizeof(ga), ceil_div(F, r));
             rec.barrier();
             if (!norm(rec, 1, 1, D, vk::Ref(y), D, vk::Ref(ones), vk::Ref(ones), vk::Ref(ones), vk::Ref(ones), vk::Ref(y), D,
-                      1e-5f, 1e-5f, err)) return false;
+                      1e-5f, 1e-5f, err)) {
+                gemv_tgt_wgs = saved_tgt;
+                gemv_min_wgs = saved_min;
+                return false;
+            }
             rec.barrier();
         }
         rec.end();
         const double ms = time_ms(rec, err);
-        if (ms < 0) return false;
+        if (ms < 0) { gemv_tgt_wgs = saved_tgt; gemv_min_wgs = saved_min; return false; }
         if (std::getenv("STARLING_FAST_VERBOSE"))
             std::fprintf(stderr, "[fast-tune] gemv rows %u: %.3f ms\n", rows, ms);
         if (ms < best_g) { best_g = ms; best_rows = rows; }
     }
     gemv_tgt_wgs = saved_tgt;
+    gemv_min_wgs = saved_min;
     gemv_rows_max = best_rows;
     R = TuneResult{true, tile, gemv_rows_max};
     if (dir && *dir) {
         std::ofstream out(path);
-        out << tile.BM << " " << tile.BN << " " << tile.TM << " " << tile.TN << " " << gemv_rows_max << "\n";
+        out << tile.BM << " " << tile.BN << " " << tile.TM << " " << tile.TN << " " << gemv_rows_max << " "
+            << tile.BK << "\n";
     }
     if (std::getenv("STARLING_FAST_VERBOSE"))
         std::fprintf(stderr, "[fast-tune] chose gemm %u,%u,%u,%u gemv rows %u\n", tile.BM, tile.BN,
