@@ -426,11 +426,18 @@ fn commit_staged_pcm(
     let mut take = store
         .begin_take_at_rate(sample_rate.max(1), meta)
         .map_err(|e| format!("failed to begin take: {e}"))?;
-    take.append_and_seal(pcm_16k)
-        .map_err(|e| format!("failed to seal take audio: {e}"))?;
-    let finalized = take
-        .finalize()
-        .map_err(|e| format!("failed to finalize take: {e}"))?;
+    let take_id = take.id().to_string();
+    if let Err(err) = take.append_and_seal(pcm_16k) {
+        let _ = store.discard_staging(&take_id);
+        return Err(format!("failed to seal take audio: {err}"));
+    }
+    let finalized = match take.finalize() {
+        Ok(f) => f,
+        Err(err) => {
+            let _ = store.discard_staging(&take_id);
+            return Err(format!("failed to finalize take: {err}"));
+        }
+    };
     let mark = match device_fault {
         Some(note) => CommitMark::Interrupted {
             note: note.to_string(),

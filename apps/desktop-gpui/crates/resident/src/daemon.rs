@@ -306,6 +306,8 @@ struct DaemonDeps {
     screen_share_excluded: bool,
     shutdown: Arc<AtomicBool>,
     compression_tx: mpsc::Sender<String>,
+    /// Serializes clone -> save -> commit updates to `config.json`.
+    config_mu: Mutex<()>,
 }
 
 impl DaemonDeps {
@@ -667,6 +669,7 @@ impl ResidentDaemon {
             screen_share_excluded: config.screen_share_excluded,
             shutdown: shutdown.clone(),
             compression_tx,
+            config_mu: Mutex::new(()),
         });
 
         // Idle model eviction sweeper.
@@ -1170,6 +1173,7 @@ fn dispatch_command(command: &ResidentCommand, deps: &Arc<DaemonDeps>) -> Reside
                     ),
                 };
             };
+            let _cfg_guard = deps.config_mu.lock().unwrap_or_else(PoisonError::into_inner);
             let theme_name = theme_to_str(parsed_theme).to_string();
             let candidate = {
                 let st = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1208,6 +1212,7 @@ fn dispatch_command(command: &ResidentCommand, deps: &Arc<DaemonDeps>) -> Reside
             ResidentReply::Status { status }
         }
         ResidentCommand::SetCleanupTier { tier } => {
+            let _cfg_guard = deps.config_mu.lock().unwrap_or_else(PoisonError::into_inner);
             let candidate = {
                 let st = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
                 let mut c = st.config.clone();
@@ -1271,6 +1276,7 @@ fn dispatch_command(command: &ResidentCommand, deps: &Arc<DaemonDeps>) -> Reside
                     replacement: e.replacement.clone(),
                 });
             }
+            let _cfg_guard = deps.config_mu.lock().unwrap_or_else(PoisonError::into_inner);
             let candidate = {
                 let st = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
                 let mut c = st.config.clone();
@@ -1319,6 +1325,7 @@ fn dispatch_command(command: &ResidentCommand, deps: &Arc<DaemonDeps>) -> Reside
                 },
                 None => None,
             };
+            let _cfg_guard = deps.config_mu.lock().unwrap_or_else(PoisonError::into_inner);
             let (candidate, changed) = {
                 let st = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
                 let mut c = st.config.clone();
@@ -1381,6 +1388,7 @@ fn dispatch_command(command: &ResidentCommand, deps: &Arc<DaemonDeps>) -> Reside
                     ),
                 };
             };
+            let _cfg_guard = deps.config_mu.lock().unwrap_or_else(PoisonError::into_inner);
             let mut candidate = deps
                 .shared
                 .lock()
@@ -1420,6 +1428,7 @@ fn dispatch_command(command: &ResidentCommand, deps: &Arc<DaemonDeps>) -> Reside
             }
         }
         ResidentCommand::DeleteModel { model_id } => {
+            let _cfg_guard = deps.config_mu.lock().unwrap_or_else(PoisonError::into_inner);
             let mut candidate = deps
                 .shared
                 .lock()
@@ -1431,15 +1440,21 @@ fn dispatch_command(command: &ResidentCommand, deps: &Arc<DaemonDeps>) -> Reside
                     let eng = deps.engine.status();
                     let models_count = count_installed_asr_models(&deps.models_dir, &candidate);
                     let last_avail = deps.delivery.last_dictation.peek().is_some();
+                    let still_installed = find_catalog_entry(model_id)
+                        .is_some_and(|e| resolve_model_path(&e, &deps.models_dir, &candidate).is_some());
                     {
                         let mut state = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
                         state.config = candidate;
-                        if model_id == MODEL_SILERO_VAD {
+                        if model_id == MODEL_SILERO_VAD && !still_installed {
                             state.vad_backend = "energy-fallback".to_string();
                         }
                         state.broadcast(ResidentEvent::ModelStatus {
                             model_id: model_id.clone(),
-                            install: ModelInstallDto::NotInstalled,
+                            install: if still_installed {
+                                ModelInstallDto::Installed
+                            } else {
+                                ModelInstallDto::NotInstalled
+                            },
                             active: false,
                             loaded: false,
                             backend: eng.backend,
@@ -1629,16 +1644,28 @@ fn dispatch_cancel(deps: &Arc<DaemonDeps>) -> ResidentReply {
         return apply_effect(deps, effect, None);
     }
     if ctx_to_cancel.is_some() {
+        let ann = Announcement::Cancelled {
+            reason: "cancelled".to_string(),
+        };
+        let _ = deps.announcer.emit(&ann);
         let last_avail = deps.delivery.last_dictation.peek().is_some();
         let models_count = deps.models_available();
-        let mut st = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
-        st.live_preview.clear();
-        st.stable_words = 0;
-        st.phase = DaemonPhase::Cancelled;
-        let status = st.status_snapshot(last_avail, &deps.engine, models_count);
-        st.broadcast(ResidentEvent::StateChanged {
-            status: status.clone(),
-        });
+        let status = {
+            let mut st = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
+            st.live_preview.clear();
+            st.stable_words = 0;
+            st.phase = DaemonPhase::Cancelled;
+            let status = st.status_snapshot(last_avail, &deps.engine, models_count);
+            st.broadcast(ResidentEvent::Announcement {
+                message: ann.message(),
+                priority: "polite".to_string(),
+            });
+            st.broadcast(ResidentEvent::StateChanged {
+                status: status.clone(),
+            });
+            status
+        };
+        deps.hide_pill();
         return ResidentReply::Status { status };
     }
     ResidentReply::Ack {
@@ -1660,6 +1687,7 @@ fn dispatch_set_mode(deps: &Arc<DaemonDeps>, mode: &str) -> ResidentReply {
             ),
         };
     }
+    let _cfg_guard = deps.config_mu.lock().unwrap_or_else(PoisonError::into_inner);
     let candidate = {
         let st = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
         let mut c = st.config.clone();
@@ -2636,6 +2664,12 @@ fn run_take_worker(
 
     if !cleanup.selected_text.trim().is_empty() {
         if let Some(record) = capture_record {
+            if cancel.is_cancelled() || deps.shutdown.load(Ordering::SeqCst) {
+                enqueue_compress(&capture_id);
+                deps.hide_pill();
+                finish_idle(&deps, take_id, None);
+                return;
+            }
             let models_count = deps.models_available();
             let last_avail = deps.delivery.last_dictation.peek().is_some();
             {
@@ -2707,6 +2741,9 @@ fn run_take_worker(
 }
 
 fn finish_idle(deps: &Arc<DaemonDeps>, take_id: u64, intermediate: Option<DaemonPhase>) {
+    if intermediate.is_none() {
+        deps.hide_pill();
+    }
     let last_avail = deps.delivery.last_dictation.peek().is_some();
     let models_count = deps.models_available();
     let mut st = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
