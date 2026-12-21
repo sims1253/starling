@@ -373,7 +373,7 @@ class StarlingApplication : Application() {
             totalMem = info.totalMem,
             threshold = info.threshold,
             lowMemory = info.lowMemory,
-            useGpu = isGpuAccelerationEnabled(),
+            useGpu = NativeSupport.effectiveUseGpu(isGpuAccelerationEnabled()),
         )
         return when (result) {
             MemoryGate.Result.Allowed -> null

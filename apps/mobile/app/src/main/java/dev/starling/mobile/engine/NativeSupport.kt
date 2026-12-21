@@ -1,5 +1,6 @@
 package dev.starling.mobile.engine
 
+import android.os.Build
 import android.system.Os
 import dev.starling.mobile.BuildConfig
 import java.io.File
@@ -145,13 +146,37 @@ object NativeSupport {
             .joinToString(":").ifEmpty { null }
 
     /**
-     * Applies the user's GPU-acceleration preference (`auto` when enabled,
-     * `ggml` CPU-only when disabled). An explicit `STARLING_ENGINE` set in
-     * the process environment before the app started still wins.
+     * Returns true on virtual Android emulators where Vulkan is typically
+     * backed by SwiftShader software emulation (orders of magnitude slower
+     * than pure-Rust CPU SIMD for compute shaders).
+     */
+    fun isSoftwareVulkanEmulator(): Boolean = isSoftwareVulkanEmulator(
+        hardware = runCatching { Build.HARDWARE }.getOrNull(),
+        fingerprint = runCatching { Build.FINGERPRINT }.getOrNull(),
+    )
+
+    internal fun isSoftwareVulkanEmulator(hardware: String?, fingerprint: String?): Boolean {
+        val hw = hardware?.lowercase().orEmpty()
+        val fp = fingerprint?.lowercase().orEmpty()
+        return hw == "ranchu" ||
+            hw == "goldfish" ||
+            fp.contains("emu64") ||
+            fp.contains("sdk_gphone") ||
+            fp.startsWith("generic/")
+    }
+
+    /** Whether GPU acceleration should actually be used for this device. */
+    fun effectiveUseGpu(useGpu: Boolean): Boolean = useGpu && !isSoftwareVulkanEmulator()
+
+    /**
+     * Applies the user's GPU-acceleration preference (`auto` when enabled on
+     * hardware GPUs, `ggml` CPU-only when disabled or on software-Vulkan
+     * emulators). An explicit `STARLING_ENGINE` set in the process environment
+     * before the app started still wins.
      */
     fun applyEnginePreference(useGpu: Boolean) {
         if (externalEngineOverride) return
-        val value = if (useGpu) "auto" else "ggml"
+        val value = if (effectiveUseGpu(useGpu)) "auto" else "ggml"
         runCatching { Os.setenv(ENGINE_ENV, value, true) }
     }
 
