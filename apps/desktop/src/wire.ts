@@ -10,7 +10,7 @@ export const Dictionary = S.Array(
     replacement: S.String.check(S.isMaxLength(128)),
   }),
 ).check(S.isMaxLength(500))
-const Status = S.Struct({
+export const Status = S.Struct({
   protocolVersion: S.Literal(1),
   pid: S.Number,
   mode: S.String,
@@ -31,6 +31,7 @@ const Status = S.Struct({
   livePreview: S.String,
   stableWords: S.Number,
   audioAttached: S.Boolean,
+  allowUnverified: S.Boolean,
   shortcutBackend: S.String,
   a11yBackend: S.String,
   a11yAvailable: S.Boolean,
@@ -61,6 +62,7 @@ const Models = S.Array(
   S.Struct({
     id: S.String,
     label: S.String,
+    family: S.String,
     note: S.String,
     downloadAvailable: S.Boolean,
     install: Install,
@@ -100,31 +102,41 @@ export const Resident = S.Struct({
 })
 export type Resident = typeof Resident.Type
 
-export type Command =
-  | {
-      type:
-        | 'subscribe'
-        | 'system_check'
-        | 'get_dictionary'
-        | 'list_models'
-        | 'stop'
-        | 'cancel'
-        | 'paste_last'
-        | 'load_model'
-        | 'unload_model'
-    }
-  | { type: 'start_staged'; target: typeof Target.Type }
-  | { type: 'set_mode'; mode: string }
-  | { type: 'set_cleanup_tier'; tier: typeof Cleanup.Type }
-  | { type: 'set_pill'; enabled: boolean; theme: typeof Theme.Type }
-  | { type: 'set_dictionary'; entries: typeof Dictionary.Type }
-  | { type: 'select_model' | 'delete_model'; modelId: string }
-  | { type: 'install_model'; modelId: string; sourcePath?: string }
-  | { type: 'list_history'; offset: number; limit: number }
-  | { type: 'reprocess_take'; captureId: string; modelId: string; mode: string; tier: typeof Cleanup.Type }
+// Keep command field names available to the same contract check as responses.
+export const Command = S.Union([
+  S.Struct({
+    type: S.Literals([
+      'subscribe',
+      'system_check',
+      'get_dictionary',
+      'list_models',
+      'stop',
+      'cancel',
+      'paste_last',
+      'load_model',
+      'unload_model',
+    ]),
+  }),
+  S.Struct({ type: S.Literal('start_staged'), target: Target }),
+  S.Struct({ type: S.Literal('set_mode'), mode: S.String }),
+  S.Struct({ type: S.Literal('set_cleanup_tier'), tier: Cleanup }),
+  S.Struct({ type: S.Literal('set_pill'), enabled: S.Boolean, theme: Theme }),
+  S.Struct({ type: S.Literal('set_dictionary'), entries: Dictionary }),
+  S.Struct({ type: S.Literals(['select_model', 'delete_model']), modelId: S.String }),
+  S.Struct({ type: S.Literal('install_model'), modelId: S.String, sourcePath: S.optionalKey(S.String) }),
+  S.Struct({ type: S.Literal('list_history'), offset: S.Int, limit: S.Int }),
+  S.Struct({
+    type: S.Literal('reprocess_take'),
+    captureId: S.String,
+    modelId: S.String,
+    mode: S.String,
+    tier: Cleanup,
+  }),
+])
+export type Command = typeof Command.Type
 
 const ErrorFrame = S.Struct({ type: S.Literal('error'), ...Failure.fields })
-const Reply = S.Union([
+export const Reply = S.Union([
   ErrorFrame,
   S.Struct({ type: S.Literal('subscribed'), protocol: S.Literal(1), status: Status }),
   S.Struct({ type: S.Literal('status'), status: Status }),
@@ -140,10 +152,16 @@ const Reply = S.Union([
   }),
   S.Struct({ type: S.Literal('dictionary'), entries: Dictionary }),
   S.Struct({ type: S.Literal('history'), takes: S.Array(Record), offset: S.Number, total: S.Number }),
-  S.Struct({ type: S.Literal('reprocessed'), take: Record, fallbackReason: optionalText }),
+  S.Struct({
+    type: S.Literal('reprocessed'),
+    take: Record,
+    text: S.String,
+    tierUsed: Cleanup,
+    fallbackReason: optionalText,
+  }),
 ])
 export type Reply = typeof Reply.Type
-const Event = S.Union([
+export const Event = S.Union([
   ErrorFrame,
   S.Struct({ type: S.Literal('state_changed'), status: Status }),
   S.Struct({ type: S.Literal('mode_changed'), mode: S.String }),
@@ -156,9 +174,16 @@ const Event = S.Union([
     evidence: optionalText,
     error: optionalText,
   }),
-  S.Struct({ type: S.Literal('pill_config'), theme: Theme }),
+  S.Struct({
+    type: S.Literal('pill_config'),
+    theme: Theme,
+    clickThrough: S.Boolean,
+    screenShareExcluded: S.Boolean,
+  }),
   S.Struct({
     type: S.Literal('final_transcript'),
+    mode: S.String,
+    backend: S.String,
     stagedTarget: S.NullOr(Target),
     rawText: S.String,
     text: S.String,
@@ -183,7 +208,8 @@ const Event = S.Union([
     fallbackReason: optionalText,
   }),
   S.Struct({ type: S.Literal('history_updated'), captureId: S.String, action: S.String }),
-  S.Struct({ type: S.Literals(['active_app', 'vad_state']) }),
+  S.Struct({ type: S.Literal('active_app') }),
+  S.Struct({ type: S.Literal('vad_state'), speechDetected: S.Boolean }),
 ])
 export type Event = typeof Event.Type
 export const Response = S.Union([

@@ -264,6 +264,10 @@ function history(h: H, m: State, s: Snapshot) {
         : h.p.class('empty').children('No matching dictations. Try a shorter search.'),
   )
 }
+// Match the resident catalog's distinction between ASR and voice detection.
+function isSpeechModel(model: Resident['models'][number]) {
+  return model.family !== 'silero-vad'
+}
 function residentReader(h: H, m: State, r: Resident, id?: string) {
   const t = r.history.find((t) => t.id === id)
   const status = r.status
@@ -280,7 +284,7 @@ function residentReader(h: H, m: State, r: Resident, id?: string) {
   const index = m.version === -1 ? t.versions.length - 1 : m.version
   const v = t.versions[index]
   const text = v?.text ?? t.rawText
-  const available = r.models.filter((x) => x.install.state === 'installed' && x.id.startsWith('cohere2-'))
+  const available = r.models.filter((x) => x.install.state === 'installed' && isSpeechModel(x))
   const modelId =
     available.find((x) => x.id === m.model)?.id ?? available.find((x) => x.active)?.id ?? available[0]?.id
   return h.article.class('reader').children(
@@ -544,7 +548,7 @@ function manager(h: H, s: Snapshot) {
             h.div
               .class('row')
               .children(
-                installed && !model.active && id.startsWith('cohere2-')
+                installed && !model.active && isSpeechModel(model)
                   ? button(
                       h,
                       'Select',
@@ -581,7 +585,7 @@ function manager(h: H, s: Snapshot) {
                       request({ _tag: 'Register', modelId: id, directory: false }),
                     ).attr('aria-label', 'Choose file for ' + label)
                   : null,
-                !installed && id.startsWith('cohere2-')
+                !installed && isSpeechModel(model)
                   ? button(
                       h,
                       'Choose folder',

@@ -322,7 +322,8 @@ export const makeResident = Effect.fn(function* (
             properties: [intent.directory ? 'openDirectory' : 'openFile'],
           })
           if (picked.canceled || !picked.filePaths[0]) return 'Installation cancelled.'
-          cmd.sourcePath = picked.filePaths[0]
+          owner.signal.throwIfAborted()
+          return request({ ...cmd, sourcePath: picked.filePaths[0] })
         }
         if (cmd.type === 'delete_model') {
           const confirm = await dialog.showMessageBox(window, {

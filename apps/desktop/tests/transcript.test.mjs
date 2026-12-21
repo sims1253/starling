@@ -41,6 +41,7 @@ test(
       a11yBackend: 'Orca',
       a11yAvailable: true,
       audioAttached: true,
+      allowUnverified: false,
       pillEnabled: true,
       pillTheme: 'dark',
       stagedTarget: null,
@@ -51,12 +52,18 @@ test(
     const model = {
       id: 'cohere2-nano',
       label: 'Cohere 2.0-nano 450M',
+      family: 'cohere2',
       note: 'Speech',
       install: { state: 'installed' },
       active: true,
       loaded: false,
       downloadAvailable: false,
     }
+    const catalog = [
+      model,
+      { ...model, id: 'another-asr', family: 'other', label: 'Other speech model', active: false },
+      { ...model, id: 'vad', family: 'silero-vad', label: 'Voice detector', active: false },
+    ]
     const version = {
       text: 'First draft.',
       modelId: model.id,
@@ -102,7 +109,7 @@ test(
             update({ engineBackend: 'cubecl-vulkan', modelLoaded: true })
             return reply({
               type: 'models',
-              models: [model],
+              models: catalog,
               activeBackend: 'cubecl-vulkan',
               activeDevice: null,
               modelLoaded: true,
@@ -111,7 +118,7 @@ test(
           case 'list_models':
             return reply({
               type: 'models',
-              models: [model],
+              models: catalog,
               activeBackend: status.engineBackend,
               activeDevice: null,
               modelLoaded: model.loaded,
@@ -144,7 +151,13 @@ test(
               tier: 'polish',
             })
             take.versions.push({ ...version, text: 'Revised draft.' })
-            return reply({ type: 'reprocessed', take, fallbackReason: null })
+            return reply({
+              type: 'reprocessed',
+              take,
+              text: 'Revised draft.',
+              tierUsed: 'polish',
+              fallbackReason: null,
+            })
           case 'start_staged':
             update({ phase: 'listening', activeTake: 1, stagedTarget: command.target })
             push(
@@ -163,6 +176,8 @@ test(
               },
               {
                 type: 'final_transcript',
+                mode: status.mode,
+                backend: status.engineBackend,
                 stagedTarget: status.stagedTarget,
                 text: 'Ça va ?',
                 rawText: 'ça va',
@@ -211,6 +226,8 @@ test(
       )
       await click('Models')
       await page.getByText('cpu-simd').waitFor()
+      await page.getByRole('button', { name: 'Select Other speech model' }).waitFor()
+      assert.equal(await page.getByRole('button', { name: 'Select Voice detector' }).count(), 0)
       await click('Load')
       await page.getByText('cubecl-vulkan').waitFor()
       await page.getByRole('button', { name: 'Unload' }).waitFor()

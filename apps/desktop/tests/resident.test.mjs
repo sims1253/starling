@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import contract from '../../../packages/contracts/resident-ipc/resident-ipc.schema.json' with { type: 'json' }
 import axe from 'axe-core'
 import { _electron } from 'playwright'
 
@@ -15,6 +16,11 @@ const target = JSON.parse(
 const bin = join(target, 'debug', 'starling')
 const daemon = bin + 'd'
 const extended = execFileSync(daemon, ['--help'], { encoding: 'utf8' }).includes('--data-dir')
+
+test('starlingd exports the committed Resident IPC schema', () => {
+  const exported = execFileSync(daemon, ['--export-schema'], { encoding: 'utf8' })
+  assert.deepEqual(JSON.parse(exported), contract)
+})
 
 test(
   'Electron subscribes, controls starlingd, resyncs on owner change and exits independently',
