@@ -1,0 +1,43 @@
+name: engine Rust
+
+on:
+  push:
+    branches: [master, main]
+    paths:
+      - 'crates/engine/**'
+      - '.github/workflows/engine-rust.yml'
+  pull_request:
+    paths:
+      - 'crates/engine/**'
+      - '.github/workflows/engine-rust.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: engine-rust-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: cargo test starling-engine (ubuntu)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check Rust formatting
+        run: cargo fmt --manifest-path crates/engine/Cargo.toml --check
+      # Swatinem/rust-cache v2.9.2. Only master saves; PRs restore its cache.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: crates/engine
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - name: Test default (wgpu) build
+        run: cargo test --manifest-path crates/engine/Cargo.toml --no-fail-fast
+      - name: Test CPU-only build (--no-default-features)
+        run: cargo test --manifest-path crates/engine/Cargo.toml --no-default-features --no-fail-fast
+      - name: Check Vulkan feature build
+        run: cargo check --manifest-path crates/engine/Cargo.toml --no-default-features --features vulkan
