@@ -11,11 +11,10 @@ contract](#api-contract) covers the routes and messages.
 
 ## Install a prebuilt binary
 
-Each release on [GitHub releases](https://github.com/sims1253/starling/releases)
+Each tagged release on [GitHub releases](https://github.com/sims1253/starling/releases)
 attaches `starling-serve-<platform>-<backend>` archives (`.tar.gz` on Linux and
-macOS, `.zip` on Windows) plus a consolidated `SHA256SUMS.txt`; every
-experimental master build attaches the Linux and Windows CPU, Vulkan, and CUDA
-subset. No compiler or GPU required. For the Linux CPU build:
+macOS, `.zip` on Windows) plus a consolidated `SHA256SUMS.txt`. No compiler or
+GPU is required. For the Linux CPU build:
 
 ```bash
 sha256sum -c --ignore-missing SHA256SUMS.txt   # archive against the release
