@@ -72,7 +72,9 @@ class ChunkedTranscriptionTest {
             listOf("He said, \"Hello there!\"", "hello there, and waved back"),
         )
 
-        assertEquals("He said, \"Hello there!\" and waved back", joined)
+        // Midpoint cut (#357) keeps the first half of the overlap from committed
+        // and the second half from the new window, avoiding cut-off edge tokens.
+        assertEquals("He said, \"Hello there, and waved back", joined)
     }
 
     @Test
@@ -201,10 +203,85 @@ class ChunkedTranscriptionTest {
             listOf("привет", "мир", "тут", "ок"),
             ChunkedTranscription.stitchWords(listOf("привет", "мир", "тут"), listOf("мир", "тут", "ок")),
         )
-        // Committed spelling is kept when the overlap matches after normalization.
+        // Midpoint cut (#357) keeps committed up to the midpoint and takes the
+        // rest from the new window when the overlap matches after normalization.
         assertEquals(
-            listOf("привет,", "мир.", "!"),
+            listOf("привет,", "мир", "!"),
             ChunkedTranscription.stitchWords(listOf("привет,", "мир."), listOf("привет", "мир", "!")),
+        )
+    }
+
+    // ---- semi-global boundary alignment (issue #357 parity with C++ server) ----
+
+    @Test
+    fun commonPhraseFarFromTheBoundaryDoesNotDropMiddleWords() {
+        // Shared fixture common_phrase_far_from_the_boundary: "of the" appears
+        // far from the boundary in both windows. The old longestCommonRun
+        // spliced across the interior and vaporized ~20 words.
+        val joined = ChunkedTranscription.joinTexts(
+            listOf(
+                "mister quilter is the apostle of the middle classes and we are glad to welcome his gospel nor is mister quilter's manner less interesting than his matter.",
+                "He tells us that at this festive season of the year, with Christmas and roast",
+            ),
+        )
+
+        assertEquals(
+            "mister quilter is the apostle of the middle classes and we are glad to welcome his gospel nor is mister quilter's manner less interesting than his matter. He tells us that at this festive season of the year, with Christmas and roast",
+            joined,
+        )
+    }
+
+    @Test
+    fun repeatedPhraseSpanningTheBoundaryDoesNotDropInterveningClause() {
+        // Shared fixture repeated_phrase_spanning_the_boundary: "he doesn't work"
+        // appears before "too hard, said Shaggy." and again at the start of the
+        // next window. Must not drop "too hard, said Shaggy."!
+        val joined = ChunkedTranscription.joinTexts(
+            listOf(
+                "replied the new king. I hope he doesn't work too hard, said Shaggy.",
+                "He doesn't work at all. In fact, there's nothing he can do",
+            ),
+        )
+
+        assertEquals(
+            "replied the new king. I hope he doesn't work too hard, said Shaggy. He doesn't work at all. In fact, there's nothing he can do",
+            joined,
+        )
+    }
+
+    @Test
+    fun disagreeingCutOffEdgesStillStitchCleanly() {
+        // Shared fixture disagreeing_cut_off_edges: partial words at the very
+        // edges ("bee" / "ear") do not block stitching, and midpoint cut keeps
+        // the clean spelling from each side ("year", "beef").
+        val joined = ChunkedTranscription.joinTexts(
+            listOf(
+                "season of the year with christmas and roast bee",
+                "ear with christmas and roast beef looming before us",
+            ),
+        )
+
+        assertEquals(
+            "season of the year with christmas and roast beef looming before us",
+            joined,
+        )
+    }
+
+    @Test
+    fun unknownWordAtOverlapWithRepeatedInteriorPhraseDoesNotDeleteMiddle() {
+        // Reproduces user report: an unknown/rare word breaks the boundary
+        // overlap while a common 3-word phrase ("in the middle") repeats
+        // inside both windows. Must concatenate rather than splice out the middle.
+        val joined = ChunkedTranscription.joinTexts(
+            listOf(
+                "we were in the middle of testing a new feature called KleidiAI",
+                "Kleidi aye and then in the middle of the benchmark it worked",
+            ),
+        )
+
+        assertEquals(
+            "we were in the middle of testing a new feature called KleidiAI Kleidi aye and then in the middle of the benchmark it worked",
+            joined,
         )
     }
 }

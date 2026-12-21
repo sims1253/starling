@@ -120,6 +120,33 @@ bool Tokenizer::load(const ModelLoader& ml, const Config& cfg, std::string& err)
             align_merge_rank[merges[i]] = (int32_t)i;
         }
     }
+    // Build alignment CTC ID -> decoder token ID lookup for speculative drafting.
+    align_to_decoder.assign(align_pieces.size(), -1);
+    if (!align_pieces.empty()) {
+        std::unordered_map<std::string, int32_t> dec_exact;
+        dec_exact.reserve(pieces.size());
+        for (size_t i = 0; i < pieces.size(); ++i) {
+            if (i < token_types.size() && token_types[i] == 3) continue;  // skip control
+            dec_exact.emplace(pieces[i], (int32_t)i);
+        }
+        const std::string meta_space(reinterpret_cast<const char*>(kMetaSpace), 3);
+        for (size_t i = 0; i < align_pieces.size(); ++i) {
+            const std::string& ap = align_pieces[i];
+            if (ap.empty()) continue;
+            auto it = dec_exact.find(ap);
+            if (it != dec_exact.end()) {
+                align_to_decoder[i] = it->second;
+                continue;
+            }
+            // Alignment pieces sometimes omit the leading SentencePiece '▁'.
+            if (ap.size() < 3 || ap.compare(0, 3, meta_space) != 0) {
+                auto it2 = dec_exact.find(meta_space + ap);
+                if (it2 != dec_exact.end()) {
+                    align_to_decoder[i] = it2->second;
+                }
+            }
+        }
+    }
     return true;
 }
 

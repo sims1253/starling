@@ -36,12 +36,14 @@ option(STARLING_GGML_CUDA   "Forward GGML_CUDA (NVIDIA)" OFF)
 option(STARLING_GGML_METAL  "Forward GGML_METAL (Apple)" OFF)
 option(STARLING_GGML_VULKAN "Forward GGML_VULKAN (Intel/AMD/ARM)" OFF)
 option(STARLING_GGML_HIP    "Forward GGML_HIP (AMD ROCm)" OFF)
+option(STARLING_GGML_KLEIDIAI "Forward GGML_CPU_KLEIDIAI (Arm KleidiAI i8mm/SME2 microkernels on AArch64)" OFF)
 option(STARLING_GGML_TESTS  "Build Starling C++ stage tests" ON)
 
 set(GGML_CUDA    ${STARLING_GGML_CUDA}    CACHE BOOL "" FORCE)
 set(GGML_METAL   ${STARLING_GGML_METAL}   CACHE BOOL "" FORCE)
 set(GGML_VULKAN  ${STARLING_GGML_VULKAN}  CACHE BOOL "" FORCE)
 set(GGML_HIP     ${STARLING_GGML_HIP}     CACHE BOOL "" FORCE)
+set(GGML_CPU_KLEIDIAI ${STARLING_GGML_KLEIDIAI} CACHE BOOL "" FORCE)
 
 # CUDA graphs: ggml defaults this OFF; on CUDA builds it captures/replays the
 # compute graph (the per-shape ReplayGraph mechanism the runtime relies on for

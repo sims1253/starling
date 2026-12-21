@@ -15,6 +15,9 @@ fun gradleFlag(name: String): Boolean {
 val starlingExperimental = gradleFlag("starlingExperimental")
 val starlingPlayStore = gradleFlag("starlingPlayStore")
 val starlingArm64Only = gradleFlag("starlingArm64Only")
+// Optional Arm KleidiAI CPU microkernels (i8mm/SME2) for arm64-v8a; off by
+// default because upstream ggml fetches KleidiAI at CMake configure time.
+val starlingKleidiAi = gradleFlag("starlingKleidiAi")
 // CI shares native compilation through ccache; local builds keep the normal
 // compiler invocation unless a launcher is explicitly requested.
 val starlingCompilerLauncher = providers.gradleProperty("starlingCompilerLauncher").orElse("").get()
@@ -281,6 +284,9 @@ android {
         externalNativeBuild {
             cmake {
                 arguments += "-DSTARLING_ANDROID_ARM_ARCH=$starlingArmArch"
+                if (starlingKleidiAi) {
+                    arguments += "-DSTARLING_ANDROID_KLEIDIAI=ON"
+                }
                 arguments += "-DCMAKE_BUILD_TYPE=$starlingNativeBuildType"
                 if (starlingCompilerLauncher.isNotBlank()) {
                     arguments += "-DCMAKE_C_COMPILER_LAUNCHER=$starlingCompilerLauncher"

@@ -223,7 +223,8 @@ bool run_word_boundary_head_ggml(
 }  // namespace
 
 bool run_encoder(const Cohere2Model& model, const MelFeatures& mel,
-                 bool want_alignment, EncoderOutput& out, std::string& err) {
+                 bool want_alignment, EncoderOutput& out, std::string& err,
+                 bool want_ctc_draft) {
     ensure_weights_realized(model.loader);
     const auto& ec = model.config.encoder;
     const auto& dc = model.config.decoder;
@@ -289,7 +290,9 @@ bool run_encoder(const Cohere2Model& model, const MelFeatures& mel,
     }
 
     const bool do_align = want_alignment && model.has_alignment_heads;
+    const bool do_ctc_draft = !do_align && want_ctc_draft && model.has_alignment_heads;
     std::vector<float> wb_layer_out;
+    std::vector<float> ctc_argmax_f32;
 
     bool ok = run_graph([&](ggml_context* c) -> ggml_tensor* {
         const ModelLoader& ml = model.loader;
@@ -452,6 +455,12 @@ bool run_encoder(const Cohere2Model& model, const MelFeatures& mel,
             if (do_align && i == ac.word_timestamp_layer) {
                 ggml_tensor* ctc_logits = linear_f32(c, ml, h, "align.ctc", true);
                 capture_graph_output(ctc_logits, &out.word_timestamp_logits);
+            } else if (do_ctc_draft && i == ac.word_timestamp_layer) {
+                // On-device argmax: transfers T3 floats (~1.2 KB) instead of
+                // [T3, align_vocab] (~18 MB) when only CTC drafting is needed.
+                ggml_tensor* ctc_logits = linear_f32(c, ml, h, "align.ctc", true);
+                ggml_tensor* ctc_ids = ggml_cast(c, ggml_argmax(c, ctc_logits), GGML_TYPE_F32);
+                capture_graph_output(ctc_ids, &ctc_argmax_f32);
             }
             if (do_align && i == ac.word_boundary_layer) {
                 capture_graph_output(h, &wb_layer_out);
@@ -471,6 +480,31 @@ bool run_encoder(const Cohere2Model& model, const MelFeatures& mel,
     out.n_frames = T3;
     out.valid_frames = V3;
     out.hidden_dec = (int)dc.hidden_size;
+    out.ctc_argmax_ids.clear();
+
+    if (do_ctc_draft && (int)ctc_argmax_f32.size() >= V3) {
+        out.ctc_argmax_ids.resize((size_t)V3);
+        for (int t = 0; t < V3; ++t) {
+            out.ctc_argmax_ids[(size_t)t] = (int32_t)std::llround(ctc_argmax_f32[(size_t)t]);
+        }
+    } else if (do_align && !out.word_timestamp_logits.empty() && ac.vocab_size > 0) {
+        const size_t V_align = (size_t)ac.vocab_size;
+        if (out.word_timestamp_logits.size() >= (size_t)V3 * V_align) {
+            out.ctc_argmax_ids.resize((size_t)V3);
+            for (int t = 0; t < V3; ++t) {
+                const float* row = out.word_timestamp_logits.data() + (size_t)t * V_align;
+                int32_t best = 0;
+                float best_val = row[0];
+                for (size_t v = 1; v < V_align; ++v) {
+                    if (row[v] > best_val) {
+                        best_val = row[v];
+                        best = (int32_t)v;
+                    }
+                }
+                out.ctc_argmax_ids[(size_t)t] = best;
+            }
+        }
+    }
 
     if (do_align && !wb_layer_out.empty()) {
         out.align_vocab = (int)ac.vocab_size;

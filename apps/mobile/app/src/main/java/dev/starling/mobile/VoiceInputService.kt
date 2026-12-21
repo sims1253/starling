@@ -18,6 +18,7 @@ import android.text.style.StrikethroughSpan
 import android.text.style.StyleSpan
 import android.graphics.Typeface
 import android.util.Log
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.LayoutInflater
 import android.view.View
@@ -47,6 +48,7 @@ import dev.starling.mobile.transcription.TakeRecorder
 import dev.starling.mobile.ui.BoundaryDelivery
 import dev.starling.mobile.ui.EditorField
 import dev.starling.mobile.ui.InputTargetGuard
+import dev.starling.mobile.ui.PushToTalkController
 import java.util.Locale
 
 /**
@@ -100,6 +102,7 @@ class VoiceInputService : InputMethodService() {
     private val application by lazy { starlingApplication() }
     private val recorder by lazy { TakeRecorder(this, application.recordings, application.transcription) }
     private val targetGuard = InputTargetGuard<InputConnection>()
+    private val pushToTalk = PushToTalkController()
 
     private var keyboardView: View? = null
     private var recordButton: Button? = null
@@ -168,11 +171,42 @@ class VoiceInputService : InputMethodService() {
         // A view recreated mid-take (rotation) shows the take's warning again.
         showDiskWarning(take?.takeIf { it.capturing }?.diskNotice)
 
+        // Hold to talk (push-to-talk), with quick-tap hands-free toggle fallback.
+        // Click listener stays wired for accessibility / programmatic clicks.
         recordButton?.setOnClickListener {
             if (take?.capturing == true) stopTake() else requestOrStartRecording()
         }
-        // Long-press on the mic is the thumb-reachable way to the modes.
-        recordButton?.setOnLongClickListener { toggleModePicker(); true }
+        recordButton?.setOnTouchListener { v, event ->
+            val action = when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> PushToTalkController.Action.DOWN
+                MotionEvent.ACTION_UP -> PushToTalkController.Action.UP
+                MotionEvent.ACTION_CANCEL -> PushToTalkController.Action.CANCEL
+                else -> return@setOnTouchListener false
+            }
+            if (action == PushToTalkController.Action.DOWN) {
+                v.isPressed = true
+                v.parent?.requestDisallowInterceptTouchEvent(true)
+            } else {
+                v.isPressed = false
+                v.parent?.requestDisallowInterceptTouchEvent(false)
+            }
+            pushToTalk.onTouch(
+                action = action,
+                eventTimeMs = event.eventTime,
+                isRecording = take?.capturing == true,
+                onStart = {
+                    val started = requestOrStartRecording()
+                    if (started) v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                    started
+                },
+                onStop = {
+                    v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY_RELEASE)
+                    stopTake()
+                },
+                onHoldChanged = { renderTake() },
+            )
+            true
+        }
         modeChip?.setOnClickListener { toggleModePicker() }
         buildModePicker()
         insertButton?.setOnClickListener {
@@ -301,7 +335,7 @@ class VoiceInputService : InputMethodService() {
         super.onDestroy()
     }
 
-    private fun requestOrStartRecording() {
+    private fun requestOrStartRecording(): Boolean {
         val microphone = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         val preferences = getSharedPreferences(PREFERENCES, MODE_PRIVATE)
         // The take notification (and its Stop) needs its own permission on
@@ -323,24 +357,24 @@ class VoiceInputService : InputMethodService() {
                     .putExtra(MainActivity.EXTRA_ASK_NOTIFICATIONS, askNotifications)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK),
             )
-            return
+            return false
         }
-        beginCapture()
+        return beginCapture()
     }
 
-    private fun beginCapture() {
+    private fun beginCapture(): Boolean {
         val target = targetGuard.capture()
         val field = editorField
         if (target == null || currentInputConnection == null || field == null) {
             statusView?.setText(R.string.keyboard_no_target)
-            return
+            return false
         }
         val sensitive = field.sensitive
         if (take?.staged != null && take?.awaitingFinal == true) {
             // The last capture's text has not reached the draft yet; a new
             // one now would invalidate it.
             statusView?.setText(R.string.staging_wait)
-            return
+            return false
         }
         // Recording again with a draft open (in its own field, never a
         // private one) adds to it, or replaces its selected word.
@@ -356,7 +390,7 @@ class VoiceInputService : InputMethodService() {
         val disk = application.diskBeforeTake()
         if (disk?.level == DiskLevel.CRITICAL) {
             statusView?.text = getString(R.string.disk_full_refused, (disk.availableBytes / 1_000_000).toInt())
-            return
+            return false
         }
         val recorded = when (val started = recorder.start(
             ephemeral = sensitive,
@@ -373,7 +407,7 @@ class VoiceInputService : InputMethodService() {
             is TakeRecorder.Start.Started -> started.take
             is TakeRecorder.Start.Failed -> {
                 statusView?.text = if (started.storage) getString(R.string.recording_storage_error) else started.message
-                return
+                return false
             }
         }
         val recording = recorded.recording
@@ -400,6 +434,7 @@ class VoiceInputService : InputMethodService() {
                 take?.replacing == true -> R.string.staging_say_replacement
                 take?.staged != null -> R.string.staging_drafting
                 !recorded.live -> R.string.keyboard_recording
+                application.isOnDeviceModelFailed() -> R.string.keyboard_recording_model_failed
                 // Audio is already being saved; live text follows the load.
                 application.isOnDeviceModelLoading() -> R.string.keyboard_recording_loading
                 else -> R.string.keyboard_streaming
@@ -407,6 +442,7 @@ class VoiceInputService : InputMethodService() {
         )
         take?.diskNotice = application.diskWarning(disk)
         showDiskWarning(take?.diskNotice)
+        return true
     }
 
     /** The low-storage warning of the running take, on its own line; null hides it. */
@@ -565,6 +601,7 @@ class VoiceInputService : InputMethodService() {
     private fun stopTake() {
         val current = take ?: return
         if (!current.capturing) return
+        pushToTalk.reset()
         // Request-local state is captured in the take itself; a new editor
         // or take may replace the keyboard's fields while this one settles.
         current.capturing = false
@@ -617,11 +654,14 @@ class VoiceInputService : InputMethodService() {
                 statusView?.setText(R.string.staging_segment_failed)
                 return
             }
-            endTake(
-                current,
-                if (current.sensitive) R.string.keyboard_transcription_failed_private
-                else R.string.keyboard_transcription_failed,
-            )
+            val reason = completed.errorMessage?.takeIf(String::isNotBlank)
+            if (current.sensitive) {
+                endTake(current, R.string.keyboard_transcription_failed_private)
+            } else if (reason != null) {
+                endTake(current, null, detail = getString(R.string.keyboard_transcription_failed_reason, reason))
+            } else {
+                endTake(current, R.string.keyboard_transcription_failed)
+            }
             return
         }
         // Measured before any processing runs, so stop->raw is the recognizer's alone.
@@ -1051,9 +1091,16 @@ class VoiceInputService : InputMethodService() {
      */
     private fun renderTake() {
         val current = take
-        recordButton?.setText(if (current?.capturing == true) R.string.keyboard_stop else R.string.keyboard_record)
+        val capturing = current?.capturing == true
+        recordButton?.setText(
+            when {
+                capturing && pushToTalk.isHolding -> R.string.keyboard_release_to_stop
+                capturing -> R.string.keyboard_stop
+                else -> R.string.keyboard_record
+            },
+        )
         // Rose while it stops a take (the button's color state list).
-        recordButton?.isActivated = current?.capturing == true
+        recordButton?.isActivated = capturing
         val bound = current?.target?.let { targetGuard.isCurrent(it, currentInputConnection) } == true
         val staged = current?.staged
         modeChip?.text = getString(R.string.staging_mode_chip, (staged?.mode ?: current?.mode ?: selectedMode()).name)

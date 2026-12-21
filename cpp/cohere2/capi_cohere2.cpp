@@ -1,5 +1,6 @@
 // capi_cohere2.cpp — C API entry points for the Cohere Transcribe 2 engine.
 #include "alignment.hpp"
+#include "ctc_draft.hpp"
 #include "decoder.hpp"
 #include "encoder.hpp"
 #include "loader.hpp"
@@ -10,6 +11,8 @@
 #include "runtime/call_abort.hpp"
 #include "starling_ggml.h"
 
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -31,6 +34,23 @@ starling::ggml::cohere2::DecodeOptions options_from_env() {
         opts.mode = mode;
     }
     return opts;
+}
+
+bool cohere2_speculative_enabled(int& max_k) {
+    max_k = 6;
+    // Cohere2's align.ctc head is trained for sparse forced alignment (blank-heavy
+    // under greedy argmax), so CTC self-drafting is opt-in via env var; batched
+    // speculative verification (`run_decoder_speculative`) is ready for high-hit
+    // draft sources such as previous-window / live-preview transcripts.
+    const char* env = std::getenv("STARLING_COHERE2_SPECULATIVE");
+    if (!env || !*env || std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0) {
+        return false;
+    }
+    if (const char* k_env = std::getenv("STARLING_COHERE2_SPECULATIVE_K"); k_env && *k_env) {
+        int parsed = std::atoi(k_env);
+        if (parsed >= 1 && parsed <= 16) max_k = parsed;
+    }
+    return true;
 }
 
 char* decode_impl(void* handle, const float* pcm, int64_t n,
@@ -75,6 +95,10 @@ char* decode_impl(void* handle, const float* pcm, int64_t n,
         std::string full_text;
         std::vector<starling_ggml_word> all_words;
         bool alignment_ok = want_words && model.has_alignment_heads;
+        int spec_max_k = 6;
+        const bool use_spec = model.has_alignment_heads &&
+                              !ctx->tokenizer.align_to_decoder.empty() &&
+                              cohere2_speculative_enabled(spec_max_k);
 
         // Keep partial text and word spans local until every chunk completes.
         const auto aborted = [err_out] {
@@ -82,25 +106,69 @@ char* decode_impl(void* handle, const float* pcm, int64_t n,
             starling::ggml::lib::report(err_out, starling::ggml::kCallAbortedError);
             return true;
         };
+        const bool timing = std::getenv("STARLING_COHERE2_TIMING") &&
+                            std::strcmp(std::getenv("STARLING_COHERE2_TIMING"), "0") != 0;
         for (const auto& [start_s, end_s] : chunks) {
             const size_t chunk_len = end_s - start_s;
             if (chunk_len < cfg.frontend.hop_length) continue;
 
             if (aborted()) return nullptr;
+            const auto t0 = std::chrono::steady_clock::now();
             starling::ggml::cohere2::MelFeatures mel;
             starling::ggml::cohere2::compute_mel(model, pcm + start_s, chunk_len, mel);
             if (mel.valid_frames <= 0) continue;
 
             if (aborted()) return nullptr;
+            const auto t1 = std::chrono::steady_clock::now();
             starling::ggml::cohere2::EncoderOutput enc;
-            if (!starling::ggml::cohere2::run_encoder(model, mel, alignment_ok, enc, ctx->err)) {
+            if (!starling::ggml::cohere2::run_encoder(model, mel, alignment_ok, enc, ctx->err,
+                                                      /*want_ctc_draft=*/use_spec)) {
                 starling::ggml::lib::report(err_out, ctx->err);
                 return nullptr;
             }
 
             if (aborted()) return nullptr;
+            const auto t2 = std::chrono::steady_clock::now();
             std::vector<int32_t> tokens;
-            if (!starling::ggml::cohere2::run_decoder(model, enc, prompt_ids, tokens, ctx->err)) {
+            starling::ggml::cohere2::SpeculativeStats spec_stats;
+            size_t draft_len = 0;
+            bool dec_ok = false;
+            if (use_spec && !enc.ctc_argmax_ids.empty()) {
+                auto draft_source = starling::ggml::cohere2::collapse_ctc_to_decoder_ids(
+                    enc.ctc_argmax_ids, (int32_t)cfg.align.blank_id,
+                    ctx->tokenizer.align_to_decoder);
+                draft_len = draft_source.size();
+                if (!draft_source.empty()) {
+                    starling::ggml::cohere2::SpeculativeOptions spec_opts;
+                    spec_opts.max_draft = spec_max_k;
+                    spec_opts.propose = starling::ggml::cohere2::CtcCopyDrafter(
+                        std::move(draft_source), spec_max_k);
+                    dec_ok = starling::ggml::cohere2::run_decoder_speculative(
+                        model, enc, prompt_ids, spec_opts, tokens, spec_stats, ctx->err);
+                } else {
+                    dec_ok = starling::ggml::cohere2::run_decoder(
+                        model, enc, prompt_ids, tokens, ctx->err);
+                }
+            } else {
+                dec_ok = starling::ggml::cohere2::run_decoder(
+                    model, enc, prompt_ids, tokens, ctx->err);
+            }
+            const auto t3 = std::chrono::steady_clock::now();
+            if (timing) {
+                auto ms = [](auto a, auto b) {
+                    return std::chrono::duration<double, std::milli>(b - a).count();
+                };
+                std::fprintf(stderr,
+                    "[cohere2] mel=%.1fms enc=%.1fms dec=%.1fms tok=%zu "
+                    "has_align=%d use_spec=%d ctc_frames=%zu draft=%zu "
+                    "accept=%d/%d vsteps=%d ssteps=%d\n",
+                    ms(t0, t1), ms(t1, t2), ms(t2, t3), tokens.size(),
+                    (int)model.has_alignment_heads, (int)use_spec,
+                    enc.ctc_argmax_ids.size(), draft_len,
+                    spec_stats.accepted, spec_stats.proposed,
+                    spec_stats.verify_steps, spec_stats.single_steps);
+            }
+            if (!dec_ok) {
                 starling::ggml::lib::report(err_out, ctx->err);
                 return nullptr;
             }

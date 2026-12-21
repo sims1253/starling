@@ -10,6 +10,7 @@ import android.os.PowerManager
 import android.util.Log
 import dev.starling.mobile.audio.LoopingWavSource
 import dev.starling.mobile.audio.PcmSource
+import dev.starling.mobile.engine.MemoryGate
 import dev.starling.mobile.engine.ModelKind
 import dev.starling.mobile.engine.ModelLifetime
 import dev.starling.mobile.engine.NativeSupport
@@ -344,21 +345,42 @@ class StarlingApplication : Application() {
     fun isOnDeviceModelLoading(): Boolean = isLoading(modelLifetime.state())
 
     /**
-     * Refuses a model load that clearly cannot fit: the model's file size is
-     * a lower bound on its resident size, so loading it with less memory
-     * available would only end with the process killed mid-load. Advisory
-     * only: free memory can still drop between this check and the load, and
-     * the working-set allowance on top of the weights is a per-kind estimate
-     * ([ModelKind.workingSetBytes]: the Parakeet 0.6B class, or an
-     * LLM-decoder model with its KV cache).
+     * Whether the last load of the active model failed (e.g., low memory or
+     * GPU driver failure). Audio is still recorded and saved so the user can
+     * retry once the condition clears, and voice surfaces warn upfront instead
+     * of promising live streaming.
+     */
+    fun isOnDeviceModelFailed(): Boolean = when (modelLifetime.state()) {
+        is ModelLifetime.State.Failed,
+        is ModelLifetime.State.DriverFailed,
+        -> true
+        else -> false
+    }
+
+    /**
+     * Refuses a model load that clearly cannot fit, delegating to [MemoryGate]
+     * so high-RAM devices (where Android keeps cached background apps in RAM
+     * that lmkd evicts on demand) are not falsely blocked while genuinely
+     * memory-constrained phones still fail cleanly instead of being OOM-killed.
      */
     private fun memoryGate(modelBytes: Long, kind: ModelKind): String? {
         val manager = getSystemService(ActivityManager::class.java) ?: return null
         val info = ActivityManager.MemoryInfo().also(manager::getMemoryInfo)
-        val required = kind.requiredMemoryBytes(modelBytes)
-        if (info.availMem >= required) return null
-        val mb = 1024 * 1024
-        return getString(R.string.on_device_memory_error, required / mb, info.availMem / mb)
+        val result = MemoryGate.evaluate(
+            modelBytes = modelBytes,
+            kind = kind,
+            availMem = info.availMem,
+            totalMem = info.totalMem,
+            threshold = info.threshold,
+            lowMemory = info.lowMemory,
+        )
+        return when (result) {
+            MemoryGate.Result.Allowed -> null
+            is MemoryGate.Result.Refused -> {
+                val mb = 1024 * 1024
+                getString(R.string.on_device_memory_error, result.requiredBytes / mb, result.availableBytes / mb)
+            }
+        }
     }
 
     /**

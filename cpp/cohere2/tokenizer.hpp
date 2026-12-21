@@ -19,6 +19,9 @@ struct Tokenizer {
     std::vector<std::string> align_pieces;
     std::unordered_map<std::string, int32_t> align_vocab;
     std::unordered_map<std::string, int32_t> align_merge_rank;  // "a b" -> rank
+    // Direct map from alignment CTC vocab ID -> decoder vocab ID (-1 if none),
+    // used for zero-cost CTC self-speculative drafting.
+    std::vector<int32_t> align_to_decoder;
 
     bool load(const ModelLoader& ml, const Config& cfg, std::string& err);
     std::string decode(const std::vector<int32_t>& ids) const;

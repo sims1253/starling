@@ -137,9 +137,11 @@ std::vector<int32_t> build_prompt(const Config& cfg, const DecodeOptions& opts) 
     };
 }
 
-bool run_decoder(const Cohere2Model& model, const EncoderOutput& enc,
-                 const std::vector<int32_t>& prompt_ids,
-                 std::vector<int32_t>& out_tokens, std::string& err) {
+bool run_decoder_impl(const Cohere2Model& model, const EncoderOutput& enc,
+                      const std::vector<int32_t>& prompt_ids,
+                      const SpeculativeOptions* spec,
+                      std::vector<int32_t>& out_tokens,
+                      SpeculativeStats* stats_out, std::string& err) {
     ensure_weights_realized(model.loader);
     const auto& dc = model.config.decoder;
     const auto& tc = model.config.tokens;
@@ -212,14 +214,16 @@ bool run_decoder(const Cohere2Model& model, const EncoderOutput& enc,
     }
 
     // Build decoder step graph for L tokens at position offset `pos_offset`
-    // (updating device self-KV in place and returning a 1-element argmax token ID).
+    // (updating device self-KV in place and returning either a 1-element argmax
+    // for the last token or L-element argmax for all tokens when all_argmax=true).
     auto build_step_graph = [&](ggml_context* c,
                                 const int32_t* ids_ptr,
                                 const int32_t* pos_ptr,
                                 const int64_t* pos64_ptr,
                                 int L, int pos_offset,
                                 const ggml_fp16_t* causal_mask_ptr,
-                                const ggml_fp16_t* enc_mask_ptr) -> ggml_tensor* {
+                                const ggml_fp16_t* enc_mask_ptr,
+                                bool all_argmax = false) -> ggml_tensor* {
         const ModelLoader& ml = model.loader;
         const int S_tot = pos_offset + L;
 
@@ -324,11 +328,11 @@ bool run_decoder(const Cohere2Model& model, const EncoderOutput& enc,
         }
 
         dh = rms_f32(c, ml, dh, "dec.final_norm.weight", eps);
-        ggml_tensor* last_h = (L == 1)
-                                  ? dh
-                                  : ggml_view_2d(c, dh, H_dec, 1, dh->nb[1], (size_t)(L - 1) * dh->nb[1]);
-        // Tied lm_head = dec.embed.weight; return single argmax token ID as float (4 bytes!)
-        ggml_tensor* logits = projection_matmul(c, embed_w, last_h);
+        ggml_tensor* proj_in = (L == 1 || all_argmax)
+                                   ? dh
+                                   : ggml_view_2d(c, dh, H_dec, 1, dh->nb[1], (size_t)(L - 1) * dh->nb[1]);
+        // Tied lm_head = dec.embed.weight; return argmax token ID(s) as float (4 bytes each!)
+        ggml_tensor* logits = projection_matmul(c, embed_w, proj_in);
         return ggml_cast(c, ggml_argmax(c, logits), GGML_TYPE_F32);
     };
 
@@ -396,40 +400,154 @@ bool run_decoder(const Cohere2Model& model, const EncoderOutput& enc,
     }
 
     out_tokens.clear();
+    if (stats_out) *stats_out = SpeculativeStats{};
     int pos = L_prompt;
-    const int max_new = std::max(0, max_len - pos);
     const int32_t eos_id = (int32_t)tc.eos_id;
+    const int max_draft = (spec && spec->propose && spec->max_draft > 0) ? spec->max_draft : 0;
 
-    for (int step = 0; step < max_new; ++step) {
+    int32_t cur_tok = (int32_t)std::llround(argmax_out[0]);
+    std::vector<int32_t> batch_ids;
+    std::vector<int32_t> batch_pos;
+    std::vector<int64_t> batch_pos64;
+    std::vector<ggml_fp16_t> verify_causal;
+    std::vector<ggml_fp16_t> verify_enc_mask;
+
+    while (pos < max_len) {
         if (call_abort_requested()) {
             out_tokens.clear();
             err = kCallAbortedError;
             return false;
         }
-        int32_t nxt = (int32_t)std::llround(argmax_out[0]);
-        if (nxt == eos_id) break;
-        out_tokens.push_back(nxt);
+        if (cur_tok == eos_id) break;
+        out_tokens.push_back(cur_tok);
 
-        int32_t cur_pos = pos;
-        int64_t cur_pos64 = pos;
-        std::lock_guard<std::recursive_mutex> lk(runtime_mutex());
-        bool ok = backend.compute_step(
-            state->step_alloc,
-            [&](ggml_context* c) -> ggml_tensor* {
-                return build_step_graph(
-                    c, &nxt, &cur_pos, &cur_pos64, 1, cur_pos,
-                    nullptr,
-                    enc_mask_step.empty() ? nullptr : enc_mask_step.data());
-            },
-            argmax_out);
-        if (!ok || argmax_out.empty()) {
-            err = "COHERE2 decoder: decode step failed";
+        const int remaining_kv = max_len - pos;
+        if (remaining_kv <= 0) break;
+
+        std::vector<int32_t> draft;
+        if (max_draft > 0 && remaining_kv > 1) {
+            const int cap = std::min(max_draft, remaining_kv - 1);
+            draft = spec->propose(out_tokens, cap);
+            if ((int)draft.size() > cap) draft.resize((size_t)cap);
+            // Filter out invalid token IDs so get_rows never reads out of bounds.
+            const int32_t vocab = (int32_t)dc.vocab_size;
+            for (size_t i = 0; i < draft.size(); ++i) {
+                if (draft[i] < 0 || draft[i] >= vocab) {
+                    draft.resize(i);
+                    break;
+                }
+            }
+        }
+
+        if (draft.empty()) {
+            int32_t cur_pos = pos;
+            int64_t cur_pos64 = pos;
+            std::lock_guard<std::recursive_mutex> lk(runtime_mutex());
+            bool ok = backend.compute_step(
+                state->step_alloc,
+                [&](ggml_context* c) -> ggml_tensor* {
+                    return build_step_graph(
+                        c, &cur_tok, &cur_pos, &cur_pos64, 1, cur_pos,
+                        nullptr,
+                        enc_mask_step.empty() ? nullptr : enc_mask_step.data(),
+                        false);
+                },
+                argmax_out);
+            if (!ok || argmax_out.empty()) {
+                err = "COHERE2 decoder: decode step failed";
+                return false;
+            }
+            cur_tok = (int32_t)std::llround(argmax_out[0]);
+            ++pos;
+            if (stats_out) stats_out->single_steps++;
+            continue;
+        }
+
+        // Batched verification of [cur_tok, draft[0], ..., draft[k-1]].
+        const int k = (int)draft.size();
+        const int L = 1 + k;
+        const int S_tot = pos + L;
+        batch_ids.resize((size_t)L);
+        batch_pos.resize((size_t)L);
+        batch_pos64.resize((size_t)L);
+        batch_ids[0] = cur_tok;
+        for (int i = 0; i < k; ++i) batch_ids[(size_t)i + 1] = draft[(size_t)i];
+        for (int i = 0; i < L; ++i) {
+            batch_pos[(size_t)i] = pos + i;
+            batch_pos64[(size_t)i] = pos + i;
+        }
+
+        verify_causal.assign((size_t)S_tot * (size_t)L, zero_h);
+        for (int q_i = 0; q_i < L; ++q_i) {
+            for (int k_i = pos + q_i + 1; k_i < S_tot; ++k_i) {
+                verify_causal[(size_t)q_i * (size_t)S_tot + (size_t)k_i] = ninf_h;
+            }
+        }
+
+        const ggml_fp16_t* enc_mask_ptr = nullptr;
+        if (V_enc < T_enc) {
+            verify_enc_mask.resize((size_t)T_enc * (size_t)L);
+            for (int q_i = 0; q_i < L; ++q_i) {
+                for (int k_i = 0; k_i < T_enc; ++k_i) {
+                    verify_enc_mask[(size_t)q_i * (size_t)T_enc + (size_t)k_i] =
+                        (k_i < V_enc) ? zero_h : ninf_h;
+                }
+            }
+            enc_mask_ptr = verify_enc_mask.data();
+        }
+
+        bool ok = run_graph([&](ggml_context* c) -> ggml_tensor* {
+            return build_step_graph(
+                c, batch_ids.data(), batch_pos.data(), batch_pos64.data(),
+                L, pos, verify_causal.data(), enc_mask_ptr, true);
+        }, argmax_out);
+        if (!ok || (int)argmax_out.size() < L) {
+            err = "COHERE2 decoder: speculative verify step failed";
             return false;
         }
-        ++pos;
+
+        int accepted = 0;
+        bool hit_eos = false;
+        while (accepted < k) {
+            const int32_t target = (int32_t)std::llround(argmax_out[(size_t)accepted]);
+            if (target == draft[(size_t)accepted]) {
+                if (target == eos_id) {
+                    hit_eos = true;
+                    break;
+                }
+                out_tokens.push_back(target);
+                ++accepted;
+            } else {
+                break;
+            }
+        }
+
+        if (stats_out) {
+            stats_out->proposed += k;
+            stats_out->accepted += accepted;
+            stats_out->verify_steps++;
+        }
+
+        pos += accepted + 1;
+        if (hit_eos) break;
+        cur_tok = (int32_t)std::llround(argmax_out[(size_t)accepted]);
     }
 
     return true;
+}
+
+bool run_decoder(const Cohere2Model& model, const EncoderOutput& enc,
+                 const std::vector<int32_t>& prompt_ids,
+                 std::vector<int32_t>& out_tokens, std::string& err) {
+    return run_decoder_impl(model, enc, prompt_ids, nullptr, out_tokens, nullptr, err);
+}
+
+bool run_decoder_speculative(const Cohere2Model& model, const EncoderOutput& enc,
+                             const std::vector<int32_t>& prompt_ids,
+                             const SpeculativeOptions& spec,
+                             std::vector<int32_t>& out_tokens,
+                             SpeculativeStats& stats, std::string& err) {
+    return run_decoder_impl(model, enc, prompt_ids, &spec, out_tokens, &stats, err);
 }
 
 }  // namespace starling::ggml::cohere2
