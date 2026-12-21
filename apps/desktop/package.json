@@ -1,0 +1,27 @@
+{
+  "name": "@starling/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "dist/main.cjs",
+  "scripts": {
+    "build": "node build.mjs",
+    "dev": "npm run build && electron . --mock",
+    "check": "tsc --noEmit",
+    "test": "npm run check && npm run build && node --test tests/*.test.mjs"
+  },
+  "dependencies": {
+    "@effect/ui": "https://pkg.pr.new/Effect-TS/ui/@effect/ui@9a74c82",
+    "@effect/ui-kit": "https://pkg.pr.new/Effect-TS/ui/@effect/ui-kit@9a74c82",
+    "effect": "4.2.1"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "axe-core": "4.14.1",
+    "electron": "45.8.2",
+    "esbuild": "0.28.2",
+    "playwright": "1.66.1",
+    "prettier": "3.10.3",
+    "typescript": "7.1.2"
+  }
+}
