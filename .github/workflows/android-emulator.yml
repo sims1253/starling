@@ -5,21 +5,8 @@ name: Android emulator
 # apps.yml cannot see, followed by a UI journey with real inference and audio
 # evidence. Runs when the Android app or its native dependencies change.
 on:
-  push:
-    branches: [main, master]
-    paths:
-      - apps/mobile/**
-      - crates/engine/**
-      - crates/engine-jni/**
-      - packages/contracts/**
-      - tests/fixtures/**
-      # The Licenses screen's notices (app/build.gradle.kts) and its test.
-      - licenses/**
-      - LICENSE
-      - apps/desktop-gpui/crates/app/assets/fonts/*.txt
-      - .github/workflows/android-emulator.yml
   pull_request:
-    paths:
+    paths: &paths
       - apps/mobile/**
       - crates/engine/**
       - crates/engine-jni/**
@@ -30,6 +17,10 @@ on:
       - LICENSE
       - apps/desktop-gpui/crates/app/assets/fonts/*.txt
       - .github/workflows/android-emulator.yml
+      - scripts/licenses/notices.py
+  push:
+    branches: [master]
+    paths: *paths
   workflow_dispatch:
 
 permissions:
@@ -94,6 +85,19 @@ jobs:
         working-directory: apps/mobile
         shell: bash
         run: ./gradlew --no-daemon assembleDebug assembleDebugAndroidTest
+      - name: Upload the debug APK
+        # Installable build of every push and same-repository PR for
+        # on-device testing; fork PRs (unreviewed code) get no installable
+        # artifact. Debug builds are signed with the runner's ephemeral debug
+        # key, so switching between artifacts needs an uninstall first.
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: starling-mobile-debug-apk
+          path: apps/mobile/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Run instrumented and acceptance tests
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         with:
