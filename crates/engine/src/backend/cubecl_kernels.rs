@@ -375,7 +375,9 @@ impl ComputeBackend for CubeclBackend {
         }
         let total = checked_mul(rows, dim, "rms_norm")?;
         if x.len() != total || out.len() != total || weight.len() != dim {
-            return Err(EngineError::InvalidInput("rms_norm buffer length mismatch".into()));
+            return Err(EngineError::InvalidInput(
+                "rms_norm buffer length mismatch".into(),
+            ));
         }
         let Ok(dim_u) = u32::try_from(dim) else {
             return self.cpu_fallback.rms_norm(x, rows, dim, weight, eps, out);
@@ -421,7 +423,9 @@ impl ComputeBackend for CubeclBackend {
         }
         let total = checked_mul(checked_mul(seq_len, num_heads, "rope")?, head_dim, "rope")?;
         if x.len() != total {
-            return Err(EngineError::InvalidInput("rope_neox buffer length mismatch".into()));
+            return Err(EngineError::InvalidInput(
+                "rope_neox buffer length mismatch".into(),
+            ));
         }
         let total_pairs = total / 2;
         if total_pairs < 8192 {
@@ -458,7 +462,9 @@ impl ComputeBackend for CubeclBackend {
 
     fn swiglu(&self, gate: &[f32], up: &[f32], out: &mut [f32]) -> Result<()> {
         if gate.len() != up.len() || gate.len() != out.len() {
-            return Err(EngineError::InvalidInput("swiglu buffer length mismatch".into()));
+            return Err(EngineError::InvalidInput(
+                "swiglu buffer length mismatch".into(),
+            ));
         }
         let n = gate.len();
         let Ok(n_u) = u32::try_from(n) else {
@@ -509,7 +515,9 @@ impl ComputeBackend for CubeclBackend {
         let total = checked_mul(rows, dim, "glu_sigmoid")?;
         let in_len = checked_mul(total, 2, "glu_sigmoid")?;
         if x.len() != in_len || out.len() != total {
-            return Err(EngineError::InvalidInput("glu_sigmoid buffer length mismatch".into()));
+            return Err(EngineError::InvalidInput(
+                "glu_sigmoid buffer length mismatch".into(),
+            ));
         }
         let (Ok(tot_u), Ok(dim_u)) = (u32::try_from(total), u32::try_from(dim)) else {
             return self.cpu_fallback.glu_sigmoid(x, rows, dim, out);
@@ -568,8 +576,11 @@ impl ComputeBackend for CubeclBackend {
     ) -> Result<()> {
         let total = checked_mul(seq_len, channels, "dwconv1d")?;
         let w_len = checked_mul(channels, kernel_size, "dwconv1d weight")?;
-        if x.len() != total || out.len() != total || weight.len() != w_len || bias.len() != channels {
-            return Err(EngineError::InvalidInput("depthwise_conv1d buffer length mismatch".into()));
+        if x.len() != total || out.len() != total || weight.len() != w_len || bias.len() != channels
+        {
+            return Err(EngineError::InvalidInput(
+                "depthwise_conv1d buffer length mismatch".into(),
+            ));
         }
         let (Ok(tot_u), Ok(sl_u), Ok(ch_u), Ok(ks_u), Ok(pad_u)) = (
             u32::try_from(total),
@@ -579,12 +590,28 @@ impl ComputeBackend for CubeclBackend {
             u32::try_from(padding),
         ) else {
             return self.cpu_fallback.depthwise_conv1d_time_major(
-                x, seq_len, channels, weight, bias, kernel_size, padding, apply_silu, out,
+                x,
+                seq_len,
+                channels,
+                weight,
+                bias,
+                kernel_size,
+                padding,
+                apply_silu,
+                out,
             );
         };
         if total < 16_384 {
             return self.cpu_fallback.depthwise_conv1d_time_major(
-                x, seq_len, channels, weight, bias, kernel_size, padding, apply_silu, out,
+                x,
+                seq_len,
+                channels,
+                weight,
+                bias,
+                kernel_size,
+                padding,
+                apply_silu,
+                out,
             );
         }
         let x_h = self.alloc_f32(x);
@@ -623,7 +650,8 @@ pub fn create_wgpu_backend() -> Result<Arc<dyn ComputeBackend>> {
         let dev = Device::Wgpu(WgpuDevice::default());
         let client = dev.client();
         let name = format!("cubecl-wgpu ({})", client.name());
-        Arc::new(CubeclBackend::new(client, BackendKind::CubeclWgpu, name)) as Arc<dyn ComputeBackend>
+        Arc::new(CubeclBackend::new(client, BackendKind::CubeclWgpu, name))
+            as Arc<dyn ComputeBackend>
     });
     result.map_err(|_| EngineError::Backend {
         backend: "cubecl-wgpu".into(),
@@ -635,7 +663,10 @@ pub fn create_wgpu_backend() -> Result<Arc<dyn ComputeBackend>> {
 pub fn create_vulkan_backend() -> Result<Arc<dyn ComputeBackend>> {
     use cubecl::device::{Device, WgpuBackend, WgpuDevice};
     let result = std::panic::catch_unwind(|| {
-        let dev = Device::Wgpu(WgpuDevice::from_backend(WgpuBackend::Vulkan));
+        let dev = Device::Wgpu(WgpuDevice {
+            backend: WgpuBackend::Vulkan,
+            ..WgpuDevice::default()
+        });
         let client = dev.client();
         let name = format!("cubecl-vulkan ({})", client.name());
         Arc::new(CubeclBackend::new(client, BackendKind::CubeclVulkan, name))
@@ -651,7 +682,10 @@ pub fn create_vulkan_backend() -> Result<Arc<dyn ComputeBackend>> {
 pub fn create_metal_backend() -> Result<Arc<dyn ComputeBackend>> {
     use cubecl::device::{Device, WgpuBackend, WgpuDevice};
     let result = std::panic::catch_unwind(|| {
-        let dev = Device::Wgpu(WgpuDevice::from_backend(WgpuBackend::Metal));
+        let dev = Device::Wgpu(WgpuDevice {
+            backend: WgpuBackend::Metal,
+            ..WgpuDevice::default()
+        });
         let client = dev.client();
         let name = format!("cubecl-metal ({})", client.name());
         Arc::new(CubeclBackend::new(client, BackendKind::CubeclMetal, name))

@@ -104,9 +104,9 @@ pub struct Cohere2Tokenizer {
 impl Cohere2Tokenizer {
     /// Loads tokenizer tables from GGUF metadata keys.
     pub fn from_gguf(src: &dyn WeightSource, vocab_size: usize) -> Result<Self> {
-        let pieces = src
-            .meta_str_array("tokenizer.ggml.tokens")
-            .ok_or_else(|| EngineError::Format("COHERE2 GGUF missing tokenizer.ggml.tokens".into()))?;
+        let pieces = src.meta_str_array("tokenizer.ggml.tokens").ok_or_else(|| {
+            EngineError::Format("COHERE2 GGUF missing tokenizer.ggml.tokens".into())
+        })?;
         if pieces.len() < vocab_size {
             return Err(EngineError::Format(format!(
                 "tokenizer.ggml.tokens has {} entries, expected >= {vocab_size}",
@@ -169,7 +169,11 @@ impl Cohere2Tokenizer {
                 ) && (id as usize) < vocab_size
                 {
                     pieces[id as usize] = content.to_owned();
-                    if item.get("special").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    if item
+                        .get("special")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                    {
                         token_types[id as usize] = 3; // CONTROL
                     }
                 }

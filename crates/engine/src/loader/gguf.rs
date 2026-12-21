@@ -381,7 +381,11 @@ impl GgufFile {
             .ok_or_else(|| EngineError::MissingTensor(name.to_owned()))?;
         let start = self.data_offset + info.offset;
         let end = start + info.byte_len;
-        Ok((info.dtype, &info.shape, &self.backing.as_slice()[start..end]))
+        Ok((
+            info.dtype,
+            &info.shape,
+            &self.backing.as_slice()[start..end],
+        ))
     }
 
     /// Minimal GGUF v3 writer used by tests and conversion helpers.
@@ -534,7 +538,10 @@ impl WeightSource for GgufFile {
 
     fn meta_str_array(&self, key: &str) -> Option<Vec<String>> {
         match self.metadata.get(key)? {
-            GgufValue::Array(items) => items.iter().map(|v| v.as_str().map(str::to_owned)).collect(),
+            GgufValue::Array(items) => items
+                .iter()
+                .map(|v| v.as_str().map(str::to_owned))
+                .collect(),
             _ => None,
         }
     }

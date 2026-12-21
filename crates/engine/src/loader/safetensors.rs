@@ -75,7 +75,9 @@ impl SafetensorsFile {
     fn parse(backing: Backing) -> Result<Self> {
         let buf = backing.as_slice();
         if buf.len() < 8 {
-            return Err(EngineError::Format("safetensors buffer shorter than 8 bytes".into()));
+            return Err(EngineError::Format(
+                "safetensors buffer shorter than 8 bytes".into(),
+            ));
         }
         let header_len = usize::try_from(u64::from_le_bytes(buf[0..8].try_into().unwrap()))
             .map_err(|_| EngineError::Format("safetensors header length overflow".into()))?;

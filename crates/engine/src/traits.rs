@@ -87,7 +87,10 @@ pub trait AsrProvider: Send + Sync {
 #[derive(Debug, Clone, PartialEq)]
 pub enum VadEvent {
     /// Speech onset detected at sample index `sample_offset`.
-    SpeechStart { sample_offset: usize, probability: f32 },
+    SpeechStart {
+        sample_offset: usize,
+        probability: f32,
+    },
     /// Speech offset detected covering `[start_sample, end_sample)`.
     SpeechEnd {
         start_sample: usize,

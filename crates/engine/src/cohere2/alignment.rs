@@ -353,7 +353,8 @@ fn place_word_boundaries(
         if b == 0 {
             for i in 0..len {
                 let pos = low + i as isize;
-                vals[i] = src[pos as usize] as f64 - penalty as f64 * (pos as f64 - anchor as f64).abs();
+                vals[i] =
+                    src[pos as usize] as f64 - penalty as f64 * (pos as f64 - anchor as f64).abs();
                 mx_val = mx_val.max(vals[i]);
             }
         } else {
@@ -464,8 +465,8 @@ pub fn align_chunk_words(
         label_count: usize,
     }
     let mut words = Vec::new();
-    let cjk = matches!(language, Some("ja") | Some("zh"))
-        || (language.is_none() && is_cjk_script(text));
+    let cjk =
+        matches!(language, Some("ja") | Some("zh")) || (language.is_none() && is_cjk_script(text));
     if cjk && !piece_spans.is_empty() {
         for &(b, e) in piece_spans {
             if e <= b || e > text.len() || !text.is_char_boundary(b) || !text.is_char_boundary(e) {
@@ -521,8 +522,14 @@ pub fn align_chunk_words(
         return true;
     }
 
-    let mut label_spans =
-        ctc_forced_align(ctc_logits, valid_enc_frames, cfg.vocab_size, blank_id, &flat_targets, 1);
+    let mut label_spans = ctc_forced_align(
+        ctc_logits,
+        valid_enc_frames,
+        cfg.vocab_size,
+        blank_id,
+        &flat_targets,
+        1,
+    );
     if label_spans.is_empty() {
         label_spans = ctc_forced_align(
             ctc_logits,
@@ -559,8 +566,12 @@ pub fn align_chunk_words(
         && mel_frames > 0
         && blogits.len() >= mel_frames * 2
     {
-        let start_sc: Vec<f32> = (0..mel_frames).map(|t| log_sigmoid(blogits[t * 2])).collect();
-        let end_sc: Vec<f32> = (0..mel_frames).map(|t| log_sigmoid(blogits[t * 2 + 1])).collect();
+        let start_sc: Vec<f32> = (0..mel_frames)
+            .map(|t| log_sigmoid(blogits[t * 2]))
+            .collect();
+        let end_sc: Vec<f32> = (0..mel_frames)
+            .map(|t| log_sigmoid(blogits[t * 2 + 1]))
+            .collect();
         place_word_boundaries(
             &start_sc,
             &end_sc,

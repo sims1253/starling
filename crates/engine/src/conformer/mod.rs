@@ -236,7 +236,19 @@ impl ConvSubsampler {
         let v1 = subsampling_step_len(v0, k, s, p);
         let mut h1 = vec![0.0f32; c * t1 * f1];
         conv2d_chw(
-            &x0, 1, t_in, f_in, &self.conv0_w, &self.conv0_b, c, k, k, s, p, 1, &mut h1,
+            &x0,
+            1,
+            t_in,
+            f_in,
+            &self.conv0_w,
+            &self.conv0_b,
+            c,
+            k,
+            k,
+            s,
+            p,
+            1,
+            &mut h1,
         );
         mask_time(&mut h1, c, t1, f1, v1);
         backend.silu_inplace(&mut h1)?;
@@ -248,12 +260,36 @@ impl ConvSubsampler {
         let v2 = subsampling_step_len(v1, k, s, p);
         let mut h2_dw = vec![0.0f32; c * t2 * f2];
         conv2d_chw(
-            &h1, c, t1, f1, &self.conv2_w, &self.conv2_b, c, k, k, s, p, c, &mut h2_dw,
+            &h1,
+            c,
+            t1,
+            f1,
+            &self.conv2_w,
+            &self.conv2_b,
+            c,
+            k,
+            k,
+            s,
+            p,
+            c,
+            &mut h2_dw,
         );
         mask_time(&mut h2_dw, c, t2, f2, v2);
         let mut h2 = vec![0.0f32; c * t2 * f2];
         conv2d_chw(
-            &h2_dw, c, t2, f2, &self.conv3_w, &self.conv3_b, c, 1, 1, 1, 0, 1, &mut h2,
+            &h2_dw,
+            c,
+            t2,
+            f2,
+            &self.conv3_w,
+            &self.conv3_b,
+            c,
+            1,
+            1,
+            1,
+            0,
+            1,
+            &mut h2,
         );
         mask_time(&mut h2, c, t2, f2, v2);
         backend.silu_inplace(&mut h2)?;
@@ -265,12 +301,36 @@ impl ConvSubsampler {
         let v3 = subsampling_step_len(v2, k, s, p);
         let mut h3_dw = vec![0.0f32; c * t3 * f3];
         conv2d_chw(
-            &h2, c, t2, f2, &self.conv5_w, &self.conv5_b, c, k, k, s, p, c, &mut h3_dw,
+            &h2,
+            c,
+            t2,
+            f2,
+            &self.conv5_w,
+            &self.conv5_b,
+            c,
+            k,
+            k,
+            s,
+            p,
+            c,
+            &mut h3_dw,
         );
         mask_time(&mut h3_dw, c, t3, f3, v3);
         let mut h3 = vec![0.0f32; c * t3 * f3];
         conv2d_chw(
-            &h3_dw, c, t3, f3, &self.conv6_w, &self.conv6_b, c, 1, 1, 1, 0, 1, &mut h3,
+            &h3_dw,
+            c,
+            t3,
+            f3,
+            &self.conv6_w,
+            &self.conv6_b,
+            c,
+            1,
+            1,
+            1,
+            0,
+            1,
+            &mut h3,
         );
         mask_time(&mut h3, c, t3, f3, v3);
         backend.silu_inplace(&mut h3)?;
@@ -393,8 +453,22 @@ impl QkNormSelfAttention {
         backend.linear(&sc.u, seq_len, &self.k, &mut sc.k)?;
         backend.linear(&sc.u, seq_len, &self.v, &mut sc.v)?;
 
-        backend.rms_norm(&sc.q, seq_len * n_heads, head_dim, &self.q_norm, eps, &mut sc.qn)?;
-        backend.rms_norm(&sc.k, seq_len * n_heads, head_dim, &self.k_norm, eps, &mut sc.kn)?;
+        backend.rms_norm(
+            &sc.q,
+            seq_len * n_heads,
+            head_dim,
+            &self.q_norm,
+            eps,
+            &mut sc.qn,
+        )?;
+        backend.rms_norm(
+            &sc.k,
+            seq_len * n_heads,
+            head_dim,
+            &self.k_norm,
+            eps,
+            &mut sc.kn,
+        )?;
 
         backend.rope_neox(&mut sc.qn, seq_len, n_heads, head_dim, 0, rope_theta)?;
         backend.rope_neox(&mut sc.kn, seq_len, n_heads, head_dim, 0, rope_theta)?;
@@ -538,9 +612,9 @@ impl FastConformerEncoder {
     ) -> Result<FastConformerOutput> {
         let cfg = &self.config;
         cancel.check()?;
-        let (mut h, n_frames, valid_frames) =
-            self.subsampler
-                .forward(backend, mel, t_in, cfg.n_mels, valid_in, cancel)?;
+        let (mut h, n_frames, valid_frames) = self
+            .subsampler
+            .forward(backend, mel, t_in, cfg.n_mels, valid_in, cancel)?;
 
         let mut sc = EncoderScratch::new(n_frames, cfg.hidden_size, cfg.intermediate_size);
         let mut tapped = Vec::with_capacity(tap_layers.len());

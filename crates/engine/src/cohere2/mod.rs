@@ -318,8 +318,10 @@ pub struct Cohere2Model {
 /// Maps HuggingFace `cohere_asr_v2` tensor names to Starling canonical GGUF names,
 /// returning `(canonical_name, squeeze_last_dim_if_1)`. Mirrors `scripts/convert_cohere2_gguf.py`.
 pub fn map_hf_tensor_name(name: &str, word_timestamp_layer: usize) -> Option<(String, bool)> {
-    if matches!(name, "preprocessor.featurizer.fb" | "preprocessor.featurizer.window")
-        || name.ends_with(".conv.batch_norm.num_batches_tracked")
+    if matches!(
+        name,
+        "preprocessor.featurizer.fb" | "preprocessor.featurizer.window"
+    ) || name.ends_with(".conv.batch_norm.num_batches_tracked")
     {
         return None;
     }
@@ -501,7 +503,9 @@ fn validate_config(cfg: &Cohere2Config) -> Result<()> {
         || fe.win_length > fe.n_fft
         || fe.n_mels == 0
     {
-        return Err(EngineError::Format("COHERE2 invalid frontend config".into()));
+        return Err(EngineError::Format(
+            "COHERE2 invalid frontend config".into(),
+        ));
     }
     if ec.hidden_size == 0
         || ec.num_layers == 0
@@ -623,8 +627,12 @@ fn assemble_model<'a>(
                 k: load_linear(get_view, &format!("{p}.attn.k"), false)?,
                 v: load_linear(get_view, &format!("{p}.attn.v"), false)?,
                 o: load_linear(get_view, &format!("{p}.attn.o"), true)?,
-                q_norm: get_view(&format!("{p}.attn.q_norm.weight"))?.0.to_f32_vec()?,
-                k_norm: get_view(&format!("{p}.attn.k_norm.weight"))?.0.to_f32_vec()?,
+                q_norm: get_view(&format!("{p}.attn.q_norm.weight"))?
+                    .0
+                    .to_f32_vec()?,
+                k_norm: get_view(&format!("{p}.attn.k_norm.weight"))?
+                    .0
+                    .to_f32_vec()?,
             },
             conv: ConformerConvModule {
                 norm: get_view(&format!("{p}.conv_norm.weight"))?.0.to_f32_vec()?,
@@ -661,15 +669,25 @@ fn assemble_model<'a>(
             self_k: load_linear(get_view, &format!("{p}.self.k"), false)?,
             self_v: load_linear(get_view, &format!("{p}.self.v"), false)?,
             self_o: load_linear(get_view, &format!("{p}.self.o"), false)?,
-            self_q_norm: get_view(&format!("{p}.self.q_norm.weight"))?.0.to_f32_vec()?,
-            self_k_norm: get_view(&format!("{p}.self.k_norm.weight"))?.0.to_f32_vec()?,
-            cross_norm: get_view(&format!("{p}.cross_norm.weight"))?.0.to_f32_vec()?,
+            self_q_norm: get_view(&format!("{p}.self.q_norm.weight"))?
+                .0
+                .to_f32_vec()?,
+            self_k_norm: get_view(&format!("{p}.self.k_norm.weight"))?
+                .0
+                .to_f32_vec()?,
+            cross_norm: get_view(&format!("{p}.cross_norm.weight"))?
+                .0
+                .to_f32_vec()?,
             cross_q: load_linear(get_view, &format!("{p}.cross.q"), false)?,
             cross_k: load_linear(get_view, &format!("{p}.cross.k"), false)?,
             cross_v: load_linear(get_view, &format!("{p}.cross.v"), false)?,
             cross_o: load_linear(get_view, &format!("{p}.cross.o"), false)?,
-            cross_q_norm: get_view(&format!("{p}.cross.q_norm.weight"))?.0.to_f32_vec()?,
-            cross_k_norm: get_view(&format!("{p}.cross.k_norm.weight"))?.0.to_f32_vec()?,
+            cross_q_norm: get_view(&format!("{p}.cross.q_norm.weight"))?
+                .0
+                .to_f32_vec()?,
+            cross_k_norm: get_view(&format!("{p}.cross.k_norm.weight"))?
+                .0
+                .to_f32_vec()?,
             ffn_norm: get_view(&format!("{p}.ffn_norm.weight"))?.0.to_f32_vec()?,
             ffn_gate: load_linear(get_view, &format!("{p}.ffn.gate"), false)?,
             ffn_up: load_linear(get_view, &format!("{p}.ffn.up"), false)?,
@@ -700,7 +718,12 @@ fn assemble_model<'a>(
             });
         }
         let mp_raw = get_view("align.mel_proj.weight")?.0.to_f32_vec()?;
-        let mp_repacked = repack_conv1d_koi(&mp_raw, ac.hidden_size, config.frontend.n_mels, ac.kernel_size);
+        let mp_repacked = repack_conv1d_koi(
+            &mp_raw,
+            ac.hidden_size,
+            config.frontend.n_mels,
+            ac.kernel_size,
+        );
         Some(AlignmentHeads {
             ctc: load_linear(get_view, "align.ctc", true)?,
             boundary: WordBoundaryHead {
@@ -730,7 +753,10 @@ fn assemble_model<'a>(
 
 impl Cohere2Model {
     /// Loads a Starling `cohere2` GGUF checkpoint (supports `bf16_exact`, `Q8_0`, `Q4_0`, `F16`, `F32`).
-    pub fn load_gguf(path: impl AsRef<Path>, backend: Option<Arc<dyn ComputeBackend>>) -> Result<Self> {
+    pub fn load_gguf(
+        path: impl AsRef<Path>,
+        backend: Option<Arc<dyn ComputeBackend>>,
+    ) -> Result<Self> {
         let g = GgufFile::open(path)?;
         let arch = g
             .meta_str("general.architecture")
@@ -752,7 +778,9 @@ impl Cohere2Model {
                 .meta_f32("cohere2.frontend.log_zero_guard")
                 .unwrap_or(5.960_464_5e-8),
             dither: g.meta_f32("cohere2.frontend.dither").unwrap_or(0.0),
-            max_audio_clip_s: g.meta_f32("cohere2.frontend.max_audio_clip_s").unwrap_or(35.0),
+            max_audio_clip_s: g
+                .meta_f32("cohere2.frontend.max_audio_clip_s")
+                .unwrap_or(35.0),
             overlap_chunk_second: g
                 .meta_f32("cohere2.frontend.overlap_chunk_second")
                 .unwrap_or(5.0),
@@ -802,11 +830,13 @@ impl Cohere2Model {
             max_length: g.meta_u32("cohere2.dec.max_length").unwrap_or(512) as usize,
         };
         let ac = AlignmentConfig {
-            word_timestamp_layer: g.meta_u32("cohere2.align.word_timestamp_layer").unwrap_or(8)
-                as usize,
+            word_timestamp_layer: g
+                .meta_u32("cohere2.align.word_timestamp_layer")
+                .unwrap_or(8) as usize,
             vocab_size: g.meta_u32("cohere2.align.vocab_size").unwrap_or(14_965) as usize,
-            word_boundary_layer: g.meta_u32("cohere2.align.word_boundary_layer").unwrap_or(18)
-                as usize,
+            word_boundary_layer: g
+                .meta_u32("cohere2.align.word_boundary_layer")
+                .unwrap_or(18) as usize,
             hidden_size: g.meta_u32("cohere2.align.hidden_size").unwrap_or(256) as usize,
             kernel_size: g.meta_u32("cohere2.align.kernel_size").unwrap_or(5) as usize,
             dilations: g
@@ -903,9 +933,8 @@ impl Cohere2Model {
             dither: 0.0, // Deterministic inference parity by default.
             max_audio_clip_s: fe_j["max_audio_clip_s"].as_f64().unwrap_or(35.0) as f32,
             overlap_chunk_second: fe_j["overlap_chunk_second"].as_f64().unwrap_or(5.0) as f32,
-            min_energy_window_samples: fe_j["min_energy_window_samples"]
-                .as_u64()
-                .unwrap_or(1600) as usize,
+            min_energy_window_samples: fe_j["min_energy_window_samples"].as_u64().unwrap_or(1600)
+                as usize,
         };
         let enc_heads = enc_j["num_attention_heads"].as_u64().unwrap_or(8) as usize;
         let enc_hidden = enc_j["hidden_size"].as_u64().unwrap_or(768) as usize;
@@ -914,7 +943,9 @@ impl Cohere2Model {
             hidden_size: enc_hidden,
             num_layers: enc_j["num_hidden_layers"].as_u64().unwrap_or(24) as usize,
             num_heads: enc_heads,
-            head_dim: enc_j["head_dim"].as_u64().unwrap_or((enc_hidden / enc_heads) as u64) as usize,
+            head_dim: enc_j["head_dim"]
+                .as_u64()
+                .unwrap_or((enc_hidden / enc_heads) as u64) as usize,
             intermediate_size: enc_j["intermediate_size"].as_u64().unwrap_or(2304) as usize,
             conv_kernel_size: enc_j["conv_kernel_size"].as_u64().unwrap_or(9) as usize,
             subsampling_factor: enc_j["subsampling_factor"].as_u64().unwrap_or(8) as usize,
@@ -955,7 +986,11 @@ impl Cohere2Model {
             kernel_size: aln_j["kernel_size"].as_u64().unwrap_or(5) as usize,
             dilations: aln_j["word_boundary_dilations"]
                 .as_array()
-                .map(|a| a.iter().filter_map(|v| v.as_u64().map(|d| d as usize)).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_u64().map(|d| d as usize))
+                        .collect()
+                })
                 .unwrap_or_else(|| vec![1, 2, 4, 8]),
             boundary_window_frames: proc_j["word_boundary_window_frames"].as_u64().unwrap_or(48)
                 as usize,
@@ -1106,7 +1141,13 @@ impl Cohere2Model {
                 }
             }
         }
-        Ok((proj, enc.n_frames, enc.valid_frames, ctc_logits, boundary_logits))
+        Ok((
+            proj,
+            enc.n_frames,
+            enc.valid_frames,
+            ctc_logits,
+            boundary_logits,
+        ))
     }
 }
 

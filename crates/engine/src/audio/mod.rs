@@ -297,7 +297,9 @@ pub fn build_slaney_mel_filterbank(
     let mel_min = hz_to_mel_slaney(min_freq);
     let mel_max = hz_to_mel_slaney(max_freq);
     let mel_pts: Vec<f64> = (0..n_mels + 2)
-        .map(|i| mel_to_hz_slaney(mel_min + (mel_max - mel_min) * (i as f64) / ((n_mels + 1) as f64)))
+        .map(|i| {
+            mel_to_hz_slaney(mel_min + (mel_max - mel_min) * (i as f64) / ((n_mels + 1) as f64))
+        })
         .collect();
 
     let mut fb = vec![0.0f32; n_mels * n_bins];
@@ -374,9 +376,7 @@ pub fn split_audio_chunks_energy(pcm: &[f32], fe: &FrontendConfig) -> Vec<(usize
             chunks.push((idx, n_samples));
             break;
         }
-        let search_start = (idx + chunk_size)
-            .saturating_sub(boundary_ctx)
-            .max(idx);
+        let search_start = (idx + chunk_size).saturating_sub(boundary_ctx).max(idx);
         let search_end = (idx + chunk_size).min(n_samples);
         let split = if search_end <= search_start {
             idx + chunk_size

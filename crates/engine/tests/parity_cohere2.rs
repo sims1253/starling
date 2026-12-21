@@ -49,7 +49,9 @@ fn mel_matches_cpp_cohere2_mel_test() {
         0.0, 0.0, 0.0, // empty band
     ];
     let frontend = MelFrontend::from_tensors(fe, filters, &[1.0; 4]).unwrap();
-    let pcm = [1.0f32, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 8.0];
+    let pcm = [
+        1.0f32, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 8.0,
+    ];
     for n in [12usize, 13usize] {
         let mel = frontend.compute(&pcm[..n]);
         assert_eq!(mel.n_frames, 4);
@@ -95,7 +97,9 @@ fn cpu_panel_gemm_parity_for_bf16_f16_q8_q4() {
     let cpu = CpuSimdBackend::new();
     let (rows, k, n) = (24, 128, 320);
     let x: Vec<f32> = (0..rows * k).map(|i| ((i as f32) * 0.017).sin()).collect();
-    let wf: Vec<f32> = (0..n * k).map(|i| ((i as f32) * 0.013).cos() * 0.2).collect();
+    let wf: Vec<f32> = (0..n * k)
+        .map(|i| ((i as f32) * 0.013).cos() * 0.2)
+        .collect();
     let bias: Vec<f32> = (0..n).map(|i| (i as f32) * 0.001).collect();
 
     let w_f32 = LinearWeight::from_f32(n, k, wf.clone(), Some(bias.clone())).unwrap();
@@ -223,7 +227,21 @@ fn alignment_normalization_bounds_and_ctc_viterbi() {
         ..Default::default()
     };
     assert!(align_chunk_words(
-        &cfg, 8, 160, 16_000, &tok, &logits, 6, None, 48, "a b", &[], Some("en"), 0, 0.0, 1.0,
+        &cfg,
+        8,
+        160,
+        16_000,
+        &tok,
+        &logits,
+        6,
+        None,
+        48,
+        "a b",
+        &[],
+        Some("en"),
+        0,
+        0.0,
+        1.0,
         &mut words
     ));
     assert_eq!(words.len(), 2);
@@ -252,8 +270,8 @@ fn bn_fold_matches_explicit_depthwise_then_bn() {
         .unwrap();
     for t in 0..4 {
         for c in 0..2 {
-            let expected = (y_raw[t * 2 + c] - bn_mean[c]) / (bn_var[c] + 1e-5f32).sqrt() * bn_w[c]
-                + bn_b[c];
+            let expected =
+                (y_raw[t * 2 + c] - bn_mean[c]) / (bn_var[c] + 1e-5f32).sqrt() * bn_w[c] + bn_b[c];
             assert!((y_folded[t * 2 + c] - expected).abs() < 1e-5);
         }
     }
@@ -274,14 +292,25 @@ fn cubecl_backend_validates_buffers_and_matches_cpu_simd() {
         Err(EngineError::InvalidInput(_))
     ));
     assert!(matches!(
-        gpu.rms_norm(&[1.0; 16384], 16, 1024, &[1.0; 512], 1e-5, &mut vec![0.0; 16384]),
+        gpu.rms_norm(
+            &[1.0; 16384],
+            16,
+            1024,
+            &[1.0; 512],
+            1e-5,
+            &mut vec![0.0; 16384]
+        ),
         Err(EngineError::InvalidInput(_))
     ));
 
     // 1. RMSNorm across multiple dims including odd & large dims
     for (rows, dim) in [(32usize, 768usize), (36, 257), (16, 769)] {
-        let x: Vec<f32> = (0..rows * dim).map(|i| ((i as f32) * 0.013).sin()).collect();
-        let w: Vec<f32> = (0..dim).map(|i| 0.5 + ((i as f32) * 0.07).cos() * 0.5).collect();
+        let x: Vec<f32> = (0..rows * dim)
+            .map(|i| ((i as f32) * 0.013).sin())
+            .collect();
+        let w: Vec<f32> = (0..dim)
+            .map(|i| 0.5 + ((i as f32) * 0.07).cos() * 0.5)
+            .collect();
         let mut y_cpu = vec![0.0f32; rows * dim];
         let mut y_gpu = vec![0.0f32; rows * dim];
         cpu.rms_norm(&x, rows, dim, &w, 1e-5, &mut y_cpu).unwrap();
@@ -301,7 +330,9 @@ fn cubecl_backend_validates_buffers_and_matches_cpu_simd() {
 
     // 3. GLU sigmoid
     let (gr, gd) = (64, 512);
-    let gx: Vec<f32> = (0..gr * 2 * gd).map(|i| ((i as f32) * 0.009).sin()).collect();
+    let gx: Vec<f32> = (0..gr * 2 * gd)
+        .map(|i| ((i as f32) * 0.009).sin())
+        .collect();
     let mut go_cpu = vec![0.0f32; gr * gd];
     let mut go_gpu = vec![0.0f32; gr * gd];
     cpu.glu_sigmoid(&gx, gr, gd, &mut go_cpu).unwrap();
@@ -310,16 +341,22 @@ fn cubecl_backend_validates_buffers_and_matches_cpu_simd() {
 
     // 4. RoPE NeoX
     let (seq, heads, hd) = (64, 8, 96);
-    let mut r_cpu: Vec<f32> = (0..seq * heads * hd).map(|i| ((i as f32) * 0.011).sin()).collect();
+    let mut r_cpu: Vec<f32> = (0..seq * heads * hd)
+        .map(|i| ((i as f32) * 0.011).sin())
+        .collect();
     let mut r_gpu = r_cpu.clone();
-    cpu.rope_neox(&mut r_cpu, seq, heads, hd, 3, 10_000.0).unwrap();
-    gpu.rope_neox(&mut r_gpu, seq, heads, hd, 3, 10_000.0).unwrap();
+    cpu.rope_neox(&mut r_cpu, seq, heads, hd, 3, 10_000.0)
+        .unwrap();
+    gpu.rope_neox(&mut r_gpu, seq, heads, hd, 3, 10_000.0)
+        .unwrap();
     assert_all_close("rope_neox", &r_cpu, &r_gpu, 1e-3);
 
     // 5. Linear F32 with bias (irregular dims exercising edge guards)
     for (m, k, out_n) in [(32usize, 128usize, 256usize), (19, 133, 71)] {
         let lx: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.017).sin()).collect();
-        let lw: Vec<f32> = (0..out_n * k).map(|i| ((i as f32) * 0.019).cos() * 0.2).collect();
+        let lw: Vec<f32> = (0..out_n * k)
+            .map(|i| ((i as f32) * 0.019).cos() * 0.2)
+            .collect();
         let lb: Vec<f32> = (0..out_n).map(|i| (i as f32) * 0.001).collect();
         let lin = LinearWeight::from_f32(out_n, k, lw, Some(lb)).unwrap();
         let mut lo_cpu = vec![0.0f32; m * out_n];
@@ -332,7 +369,9 @@ fn cubecl_backend_validates_buffers_and_matches_cpu_simd() {
     // 6. Depthwise Conv1d + SiLU
     let (ct, cc, ck) = (64, 512, 9);
     let cx: Vec<f32> = (0..ct * cc).map(|i| ((i as f32) * 0.007).sin()).collect();
-    let cw: Vec<f32> = (0..cc * ck).map(|i| ((i as f32) * 0.023).cos() * 0.2).collect();
+    let cw: Vec<f32> = (0..cc * ck)
+        .map(|i| ((i as f32) * 0.023).cos() * 0.2)
+        .collect();
     let cb: Vec<f32> = (0..cc).map(|i| ((i as f32) * 0.031).sin() * 0.1).collect();
     let mut co_cpu = vec![0.0f32; ct * cc];
     let mut co_gpu = vec![0.0f32; ct * cc];
@@ -397,8 +436,8 @@ fn real_cohere2_nano_end_to_end_golden_parity() {
         eprintln!("SKIP: cohere-transcribe-2.0-nano not found in HF cache");
         return;
     };
-    let wav = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/2086-149220-0033.wav");
+    let wav =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/2086-149220-0033.wav");
     let (pcm, sr) = read_wav_f32(&wav);
     assert_eq!(sr, 16_000);
 
@@ -421,7 +460,11 @@ fn real_cohere2_nano_end_to_end_golden_parity() {
     // Verify canonical words match LibriSpeech 2086-149220-0033 reference.
     let lower = res.text.to_lowercase();
     for expected in ["well", "don't wish", "observed phoebe", "old portrait"] {
-        assert!(lower.contains(expected), "missing {expected:?} in {:?}", res.text);
+        assert!(
+            lower.contains(expected),
+            "missing {expected:?} in {:?}",
+            res.text
+        );
     }
     let words = res.words.expect("word timestamps");
     assert!(!words.is_empty());

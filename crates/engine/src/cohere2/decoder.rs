@@ -223,8 +223,22 @@ impl Cohere2Decoder {
                 backend.linear(&sc.u, l, &layer.self_q, &mut sc.q)?;
                 backend.linear(&sc.u, l, &layer.self_k, &mut sc.k)?;
                 backend.linear(&sc.u, l, &layer.self_v, &mut sc.v)?;
-                backend.rms_norm(&sc.q, l * n_heads, head_dim, &layer.self_q_norm, eps, &mut sc.qn)?;
-                backend.rms_norm(&sc.k, l * n_kv, head_dim, &layer.self_k_norm, eps, &mut sc.kn)?;
+                backend.rms_norm(
+                    &sc.q,
+                    l * n_heads,
+                    head_dim,
+                    &layer.self_q_norm,
+                    eps,
+                    &mut sc.qn,
+                )?;
+                backend.rms_norm(
+                    &sc.k,
+                    l * n_kv,
+                    head_dim,
+                    &layer.self_k_norm,
+                    eps,
+                    &mut sc.kn,
+                )?;
                 backend.rope_neox(&mut sc.qn, l, n_heads, head_dim, pos_offset, theta)?;
                 backend.rope_neox(&mut sc.kn, l, n_kv, head_dim, pos_offset, theta)?;
 
@@ -254,7 +268,14 @@ impl Cohere2Decoder {
                 // Cross-attention over precomputed encoder K/V
                 backend.rms_norm(&sc.dh, l, h_dec, &layer.cross_norm, eps, &mut sc.u)?;
                 backend.linear(&sc.u, l, &layer.cross_q, &mut sc.q)?;
-                backend.rms_norm(&sc.q, l * n_heads, head_dim, &layer.cross_q_norm, eps, &mut sc.qn)?;
+                backend.rms_norm(
+                    &sc.q,
+                    l * n_heads,
+                    head_dim,
+                    &layer.cross_q_norm,
+                    eps,
+                    &mut sc.qn,
+                )?;
                 backend.attention_gqa(
                     &sc.qn,
                     &cross_kv[li].k,
@@ -286,7 +307,14 @@ impl Cohere2Decoder {
             }
 
             let last_src = &sc.dh[(l - 1) * h_dec..l * h_dec];
-            backend.rms_norm(last_src, 1, h_dec, &self.final_norm, eps, &mut sc.last_normed)?;
+            backend.rms_norm(
+                last_src,
+                1,
+                h_dec,
+                &self.final_norm,
+                eps,
+                &mut sc.last_normed,
+            )?;
             backend.linear(&sc.last_normed, 1, &self.embed, &mut sc.logits)
         };
 

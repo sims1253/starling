@@ -214,9 +214,9 @@ impl Default for VadConfig {
         Self {
             threshold: 0.5,
             neg_threshold: 0.35,
-            min_speech_samples: 16_000 / 4,   // 250 ms
-            min_silence_samples: 16_000 / 2,  // 500 ms
-            speech_pad_samples: 16_000 / 33,  // ~30 ms
+            min_speech_samples: 16_000 / 4,  // 250 ms
+            min_silence_samples: 16_000 / 2, // 500 ms
+            speech_pad_samples: 16_000 / 33, // ~30 ms
         }
     }
 }
@@ -297,8 +297,8 @@ impl SileroVad {
             let win = &padded[f * STFT_HOP..f * STFT_HOP + STFT_SIZE];
             for b in 0..STFT_BINS {
                 let re_w = &stft_basis[b * STFT_SIZE..(b + 1) * STFT_SIZE];
-                let im_w = &stft_basis
-                    [(STFT_BINS + b) * STFT_SIZE..(STFT_BINS + b + 1) * STFT_SIZE];
+                let im_w =
+                    &stft_basis[(STFT_BINS + b) * STFT_SIZE..(STFT_BINS + b + 1) * STFT_SIZE];
                 let mut re = 0.0f32;
                 let mut im = 0.0f32;
                 for i in 0..STFT_SIZE {

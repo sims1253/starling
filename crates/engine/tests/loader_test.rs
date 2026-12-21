@@ -25,7 +25,10 @@ fn gguf_v3_roundtrip_all_dtypes_and_metadata() {
         ("cohere2.enc.rms_norm_eps", GgufValue::F32(1e-5)),
         (
             "cohere2.lang_codes",
-            GgufValue::Array(vec![GgufValue::Str("en".into()), GgufValue::Str("de".into())]),
+            GgufValue::Array(vec![
+                GgufValue::Str("en".into()),
+                GgufValue::Str("de".into()),
+            ]),
         ),
         (
             "cohere2.align.dilations",
@@ -52,7 +55,10 @@ fn gguf_v3_roundtrip_all_dtypes_and_metadata() {
         g.meta_str_array("cohere2.lang_codes").unwrap(),
         vec!["en", "de"]
     );
-    assert_eq!(g.meta_i64_array("cohere2.align.dilations").unwrap(), vec![1, 2]);
+    assert_eq!(
+        g.meta_i64_array("cohere2.align.dilations").unwrap(),
+        vec![1, 2]
+    );
 
     // Check shape order is PyTorch row-major [out=2, in=32].
     for name in ["w.f32", "w.f16", "w.bf16", "w.q8", "w.q4"] {
@@ -62,12 +68,17 @@ fn gguf_v3_roundtrip_all_dtypes_and_metadata() {
 
     let backend = CpuSimdBackend::new();
     let x: Vec<f32> = (0..32).map(|i| ((i as f32) * 0.17).sin()).collect();
-    let w_ref = LinearWeight::from_tensor(&g.get_tensor("w.f32").unwrap(), Some(vec![0.5, -0.25]))
-        .unwrap();
+    let w_ref =
+        LinearWeight::from_tensor(&g.get_tensor("w.f32").unwrap(), Some(vec![0.5, -0.25])).unwrap();
     let mut y_ref = vec![0.0f32; 2];
     backend.linear(&x, 1, &w_ref, &mut y_ref).unwrap();
 
-    for (name, tol) in [("w.f16", 1e-2), ("w.bf16", 5e-2), ("w.q8", 0.25), ("w.q4", 1.5)] {
+    for (name, tol) in [
+        ("w.f16", 1e-2),
+        ("w.bf16", 5e-2),
+        ("w.q8", 0.25),
+        ("w.q4", 1.5),
+    ] {
         let t = g.get_tensor(name).unwrap();
         let w = LinearWeight::from_tensor(&t, Some(vec![0.5, -0.25])).unwrap();
         let mut y = vec![0.0f32; 2];
@@ -90,8 +101,8 @@ fn safetensors_roundtrip_and_bf16_repack() {
         .iter()
         .flat_map(|v| bf16::from_f32(*v).to_bits().to_le_bytes())
         .collect();
-    let raw = SafetensorsFile::encode(&[("lin.weight", Dtype::Bf16, &[4, 32], &bf16_bytes)])
-        .unwrap();
+    let raw =
+        SafetensorsFile::encode(&[("lin.weight", Dtype::Bf16, &[4, 32], &bf16_bytes)]).unwrap();
     let st = SafetensorsFile::from_bytes(raw).unwrap();
     let t = st.get_tensor("lin.weight").unwrap();
     assert_eq!(t.dtype, Dtype::Bf16);

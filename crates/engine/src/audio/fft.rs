@@ -27,7 +27,10 @@ pub struct FftPlan {
 impl FftPlan {
     /// Builds an FFT plan for a power-of-two length `n`.
     pub fn new(n: usize) -> Self {
-        assert!(n.is_power_of_two() && n >= 2, "FFT size must be power of two >= 2");
+        assert!(
+            n.is_power_of_two() && n >= 2,
+            "FFT size must be power of two >= 2"
+        );
         let log_n = n.trailing_zeros() as usize;
         let mut bit_rev = vec![0usize; n];
         for (i, slot) in bit_rev.iter_mut().enumerate() {

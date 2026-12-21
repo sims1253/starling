@@ -1,8 +1,8 @@
+use starling_engine::VadProvider;
 use starling_engine::audio::{FrontendConfig, MelFrontend};
 use starling_engine::backend::{ComputeBackend, CpuSimdBackend, default_backend, try_default_gpu};
 use starling_engine::tensor::{Dtype, LinearWeight, TensorData};
 use starling_engine::vad::{SileroVad, SileroWeights, VadConfig};
-use starling_engine::VadProvider;
 use std::hint::black_box;
 use std::time::Instant;
 

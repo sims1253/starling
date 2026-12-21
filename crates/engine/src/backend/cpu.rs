@@ -172,7 +172,9 @@ impl CpuSimdBackend {
             fn with_simd<S: Simd>(self, simd: S) -> f32 {
                 let mut total = 0.0f32;
                 let mut buf = [0.0f32; 32];
-                for (bi, (&scale, qb)) in self.scales.iter().zip(self.qs.chunks_exact(32)).enumerate() {
+                for (bi, (&scale, qb)) in
+                    self.scales.iter().zip(self.qs.chunks_exact(32)).enumerate()
+                {
                     for j in 0..32 {
                         buf[j] = qb[j] as f32;
                     }
@@ -210,7 +212,9 @@ impl CpuSimdBackend {
             fn with_simd<S: Simd>(self, simd: S) -> f32 {
                 let mut total = 0.0f32;
                 let mut buf = [0.0f32; 32];
-                for (bi, (&scale, qb)) in self.scales.iter().zip(self.qs.chunks_exact(16)).enumerate() {
+                for (bi, (&scale, qb)) in
+                    self.scales.iter().zip(self.qs.chunks_exact(16)).enumerate()
+                {
                     for j in 0..16 {
                         let byte = qb[j];
                         buf[j] = ((byte & 0x0F) as i32 - 8) as f32;
@@ -508,7 +512,9 @@ impl ComputeBackend for CpuSimdBackend {
         };
 
         if use_par {
-            out.par_chunks_exact_mut(n).enumerate().for_each(compute_row);
+            out.par_chunks_exact_mut(n)
+                .enumerate()
+                .for_each(compute_row);
         } else {
             out.chunks_exact_mut(n).enumerate().for_each(compute_row);
         }
@@ -529,7 +535,9 @@ impl ComputeBackend for CpuSimdBackend {
         }
         let total = checked_mul(rows, dim, "rms_norm")?;
         if x.len() != total || out.len() != total || weight.len() != dim {
-            return Err(EngineError::InvalidInput("rms_norm buffer length mismatch".into()));
+            return Err(EngineError::InvalidInput(
+                "rms_norm buffer length mismatch".into(),
+            ));
         }
         let inv_dim = 1.0 / dim as f32;
         for r in 0..rows {
@@ -560,7 +568,9 @@ impl ComputeBackend for CpuSimdBackend {
         }
         let total = checked_mul(checked_mul(seq_len, num_heads, "rope")?, head_dim, "rope")?;
         if x.len() != total {
-            return Err(EngineError::InvalidInput("rope_neox buffer length mismatch".into()));
+            return Err(EngineError::InvalidInput(
+                "rope_neox buffer length mismatch".into(),
+            ));
         }
         let half = head_dim / 2;
         if half == 0 || seq_len == 0 || num_heads == 0 {
@@ -574,7 +584,11 @@ impl ComputeBackend for CpuSimdBackend {
         let mut heap_cos = Vec::new();
         let mut heap_sin = Vec::new();
         let (inv_freq, cos_buf, sin_buf) = if half <= 256 {
-            (&mut stack_inv[..half], &mut stack_cos[..half], &mut stack_sin[..half])
+            (
+                &mut stack_inv[..half],
+                &mut stack_cos[..half],
+                &mut stack_sin[..half],
+            )
         } else {
             heap_inv.resize(half, 0.0);
             heap_cos.resize(half, 0.0);
@@ -607,7 +621,9 @@ impl ComputeBackend for CpuSimdBackend {
 
     fn swiglu(&self, gate: &[f32], up: &[f32], out: &mut [f32]) -> Result<()> {
         if gate.len() != up.len() || gate.len() != out.len() {
-            return Err(EngineError::InvalidInput("swiglu buffer length mismatch".into()));
+            return Err(EngineError::InvalidInput(
+                "swiglu buffer length mismatch".into(),
+            ));
         }
         for ((o, &g), &u) in out.iter_mut().zip(gate.iter()).zip(up.iter()) {
             *o = silu(g) * u;
@@ -626,7 +642,9 @@ impl ComputeBackend for CpuSimdBackend {
         let out_len = checked_mul(rows, dim, "glu_sigmoid")?;
         let in_len = checked_mul(out_len, 2, "glu_sigmoid")?;
         if x.len() != in_len || out.len() != out_len {
-            return Err(EngineError::InvalidInput("glu_sigmoid buffer length mismatch".into()));
+            return Err(EngineError::InvalidInput(
+                "glu_sigmoid buffer length mismatch".into(),
+            ));
         }
         for r in 0..rows {
             let a = &x[r * 2 * dim..r * 2 * dim + dim];
@@ -655,12 +673,20 @@ impl ComputeBackend for CpuSimdBackend {
         out: &mut [f32],
     ) -> Result<()> {
         if n_kv_heads == 0 || !n_heads.is_multiple_of(n_kv_heads) || head_dim == 0 {
-            return Err(EngineError::InvalidInput("invalid attention head configuration".into()));
+            return Err(EngineError::InvalidInput(
+                "invalid attention head configuration".into(),
+            ));
         }
         let q_sz = checked_mul(checked_mul(q_len, n_heads, "attn q")?, head_dim, "attn q")?;
-        let kv_sz = checked_mul(checked_mul(kv_len, n_kv_heads, "attn kv")?, head_dim, "attn kv")?;
+        let kv_sz = checked_mul(
+            checked_mul(kv_len, n_kv_heads, "attn kv")?,
+            head_dim,
+            "attn kv",
+        )?;
         if q.len() != q_sz || out.len() != q_sz || k.len() != kv_sz || v.len() != kv_sz {
-            return Err(EngineError::InvalidInput("attention_gqa buffer length mismatch".into()));
+            return Err(EngineError::InvalidInput(
+                "attention_gqa buffer length mismatch".into(),
+            ));
         }
 
         let scale = 1.0 / (head_dim as f32).sqrt();
@@ -686,10 +712,10 @@ impl ComputeBackend for CpuSimdBackend {
                 let mut m = f32::NEG_INFINITY;
                 let mut l = 0.0f32;
                 for ki in 0..k_end {
-                    let kh =
-                        &k[(ki * n_kv_heads + kvh) * head_dim..(ki * n_kv_heads + kvh + 1) * head_dim];
-                    let vh =
-                        &v[(ki * n_kv_heads + kvh) * head_dim..(ki * n_kv_heads + kvh + 1) * head_dim];
+                    let kh = &k[(ki * n_kv_heads + kvh) * head_dim
+                        ..(ki * n_kv_heads + kvh + 1) * head_dim];
+                    let vh = &v[(ki * n_kv_heads + kvh) * head_dim
+                        ..(ki * n_kv_heads + kvh + 1) * head_dim];
                     let score = self.dot_f32(qh, kh) * scale;
                     if score == f32::NEG_INFINITY {
                         continue;
@@ -748,8 +774,11 @@ impl ComputeBackend for CpuSimdBackend {
     ) -> Result<()> {
         let total = checked_mul(seq_len, channels, "dwconv1d")?;
         let w_len = checked_mul(channels, kernel_size, "dwconv1d weight")?;
-        if x.len() != total || out.len() != total || weight.len() != w_len || bias.len() != channels {
-            return Err(EngineError::InvalidInput("depthwise_conv1d buffer length mismatch".into()));
+        if x.len() != total || out.len() != total || weight.len() != w_len || bias.len() != channels
+        {
+            return Err(EngineError::InvalidInput(
+                "depthwise_conv1d buffer length mismatch".into(),
+            ));
         }
         for t in 0..seq_len {
             let out_row = &mut out[t * channels..(t + 1) * channels];
