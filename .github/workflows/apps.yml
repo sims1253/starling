@@ -2,7 +2,7 @@ name: Portable apps and contracts
 
 on:
   push:
-    branches: [main, master]
+    branches: [master]
   pull_request:
   workflow_dispatch:
 
@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # Which lanes a pull request touches; pushes and dispatches run them all.
+  # Filter both PRs and master pushes. Manual dispatch runs every lane.
   changes:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -27,12 +27,19 @@ jobs:
       android: ${{ steps.filter.outputs.android }}
       ios: ${{ steps.filter.outputs.ios }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: github.event_name == 'push'
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          sparse-checkout: .github/workflows
       # dorny/paths-filter v4.0.3. On pull requests it lists the changed
       # files through the API, so no checkout is needed.
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d
         id: filter
-        if: github.event_name == 'pull_request'
+        if: github.event_name != 'workflow_dispatch'
         with:
+          base: master
           filters: |
             native: &native
               - 'cpp/**'
@@ -44,29 +51,24 @@ jobs:
               - '.github/workflows/apps.yml'
             contracts:
               - *native
+              - 'benchmarks/experiments/**'
               - 'backends/**'
               - 'quants/**'
               - 'packages/**'
               - 'pyproject.toml'
               - 'uv.lock'
             android:
-              - 'crates/engine/**'
-              - 'crates/engine-jni/**'
               - 'apps/mobile/**'
               - 'packages/contracts/**'
               - 'tests/fixtures/**'
               - '.github/workflows/apps.yml'
-              # Third-party notices' inputs (build.gradle.kts).
-              - 'licenses/**'
-              - 'LICENSE'
-              - 'apps/desktop-gpui/crates/app/assets/fonts/*.txt'
             ios:
               - 'apps/ios/**'
               - '.github/workflows/apps.yml'
 
   api-contracts:
     needs: changes
-    if: github.event_name != 'pull_request' || needs.changes.outputs.contracts == 'true'
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.contracts == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -83,6 +85,11 @@ jobs:
         run: |
           cmake --preset native-cpu
           cmake --build build/native-cpu --target starling-serve-contract-fixture -j2
+      - name: Test the experiments harness against the same fixture
+        run: |
+          uv run --no-project --python 3.12 python -m unittest discover -s benchmarks/experiments -p 'test_*.py'
+          uv run --no-project --python 3.12 python benchmarks/experiments/run_experiment.py demo \
+            --binary build/native-cpu/starling-serve-contract-fixture --out-dir build/experiments/demo
       - run: python -m unittest discover -s backends/native/tests -v
       - run: python -m unittest discover -s quants/tests -v
       - run: uv run --project quants --locked starling-quants check
@@ -91,39 +98,22 @@ jobs:
 
   android:
     needs: changes
-    if: github.event_name != 'pull_request' || needs.changes.outputs.android == 'true'
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.android == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          submodules: recursive
           persist-credentials: false
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
         with:
           distribution: temurin
           java-version: 17
           cache: gradle
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: '1.98.1'
-          targets: aarch64-linux-android,x86_64-linux-android
-      # Swatinem/rust-cache v2.9.2. Only master saves; PRs restore its cache.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          workspaces: crates/engine-jni
-          shared-key: android-rust-jni
-          save-if: ${{ github.event_name == 'push' }}
-      - name: Ensure Android NDK 28.2.13676358 is installed
-        run: |
-          if [ ! -d "$ANDROID_HOME/ndk/28.2.13676358" ]; then
-            SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
-            { yes || true; } | "$SDKMANAGER" "ndk;28.2.13676358" > /dev/null
-            test -d "$ANDROID_HOME/ndk/28.2.13676358"
-          fi
-      - name: Build and test Android
+      # The emulator job builds and uploads the debug APK for both ABIs.
+      - name: Run Android JVM tests and lint
         working-directory: apps/mobile
-        run: ./gradlew --no-daemon testDebugUnitTest lintDebug assembleDebug
+        run: ./gradlew --no-daemon testDebugUnitTest lintDebug
       - name: Check experimental release branding
         # The experimental release overlays the user-visible names; this
         # guards the overlay against colliding with src/main resources.
@@ -140,22 +130,10 @@ jobs:
           grep -q '<string name="screen_title">Starling Experimental</string>' "$merged"
           grep -q '<string name="keyboard_name">Starling Experimental Voice Input</string>' "$merged"
           grep -q '<string name="recognition_service_name">Starling Experimental Voice Recognition</string>' "$merged"
-      - name: Upload the debug APK
-        # Installable build of every push and same-repository PR for
-        # on-device testing; fork PRs (unreviewed code) get no installable
-        # artifact. Debug builds are signed with the runner's ephemeral debug
-        # key, so switching between artifacts needs an uninstall first.
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: starling-mobile-debug-apk
-          path: apps/mobile/app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
-          retention-days: 14
 
   ios:
     needs: changes
-    if: github.event_name != 'pull_request' || needs.changes.outputs.ios == 'true'
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.ios == 'true'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1

@@ -2,7 +2,7 @@ name: Desktop Electron
 
 on:
   pull_request:
-    paths:
+    paths: &paths
       - apps/desktop/**
       - apps/desktop-gpui/crates/app/assets/fonts/**
       - assets/branding/starling-logo.webp
@@ -11,17 +11,11 @@ on:
       - packages/contracts/resident-ipc/**
       - apps/desktop-gpui/crates/resident/**
       - .github/workflows/desktop-electron.yml
+      - apps/desktop-gpui/Cargo.lock
+      - apps/desktop-gpui/rust-toolchain.toml
   push:
-    branches: [main, master]
-    paths:
-      - apps/desktop/**
-      - apps/desktop-gpui/crates/app/assets/fonts/**
-      - assets/branding/starling-logo.webp
-      - tests/fixtures/2086-149220-0033.wav
-      - packages/contracts/runtime-protocol/**
-      - packages/contracts/resident-ipc/**
-      - apps/desktop-gpui/crates/resident/**
-      - .github/workflows/desktop-electron.yml
+    branches: [master]
+    paths: *paths
   workflow_dispatch:
 
 permissions:

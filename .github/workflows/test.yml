@@ -4,15 +4,8 @@ name: tests
 # separately (ci-starling-serve.yml).
 
 on:
-  workflow_dispatch:
-  push:
-    branches: [master, main]
   pull_request:
-    branches: [master, main]
-    # Python, benchmark and engine sources plus what the guards read: docs
-    # (manifest and runtime-contract agreement), scripts and the workflows
-    # the release contract checks. App-only changes skip this workflow.
-    paths:
+    paths: &paths
       - 'tests/**'
       - 'benchmarks/**'
       - 'scripts/**'
@@ -28,7 +21,13 @@ on:
       - 'CMakePresets.json'
       - 'pyproject.toml'
       - 'uv.lock'
-      - '.github/workflows/**'
+      - '.github/workflows/test.yml'
+      - '.github/workflows/release-starling-serve.yml'
+      - '.github/workflows/nightly.yml'
+  push:
+    branches: [master]
+    paths: *paths
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -39,34 +38,6 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # benchmarks/experiments (issue #168): the shared experiment record +
-  # comparison command. Stdlib-only unit/comparator tests over the stub
-  # double, plus the one-command paired CPU reproduction against the real
-  # contract-fixture binary (deterministic engine double, no models).
-  experiments-harness:
-    name: Experiments harness (CPU)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          submodules: recursive
-          persist-credentials: false
-      - name: Install uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
-      - name: Unit and comparator tests (stub double, no models)
-        run: uv run --no-project --python 3.12 python -m unittest discover -s benchmarks/experiments -p 'test_*.py'
-      - name: Paired CPU reproduction (contract fixture binary)
-        run: >
-          cmake -B build-exp -DSTARLING_SERVE=ON -DSTARLING_GGML_TESTS=ON
-          -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF -DGGML_LLAMAFILE=OFF &&
-          cmake --build build-exp -j --target starling-serve-contract-fixture &&
-          uv run --no-project --python 3.12 python
-          benchmarks/experiments/run_experiment.py demo
-          --binary build-exp/starling-serve-contract-fixture
-          --out-dir build-exp/experiments/demo
-
   # The whole Python suite on the locked starling-tools dev group. Without a
   # native build, models, or goldens the engine parity gates skip and report
   # UNAVAILABLE coverage; what runs is the parity contract (manifest schema,

@@ -18,25 +18,6 @@
 name: Release starling-serve binaries
 
 on:
-  workflow_call:
-    inputs:
-      tag:
-        required: true
-        type: string
-      source-ref:
-        required: true
-        type: string
-      experimental:
-        description: Build the dogfooding subset as artifacts; the caller publishes it
-        type: boolean
-        default: false
-      backends:
-        description: >-
-          Restrict the build to 'portable' (CPU and Vulkan) or 'cuda' servers,
-          so a caller can depend on one group without waiting for the other;
-          empty builds every backend
-        type: string
-        default: ''
   push:
     tags:
       - 'v*'
@@ -47,10 +28,9 @@ on:
         required: true
         default: 'v0.1.0-test'
 
-# The backends suffix keeps two subset calls from one caller run apart.
 concurrency:
-  group: release-serve-${{ inputs.tag || github.ref_name }}-${{ inputs.backends }}
-  cancel-in-progress: true
+  group: release-serve-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
 
 # Build jobs only need to read the repository. The release job elevates this
 # permission locally when it uploads the finished artifacts.
@@ -66,9 +46,7 @@ env:
   # versions; the pin is kept in sync with Dockerfile.cuda by check-contract.py.
   CUDA_DRIVER_PACKAGE: libnvidia-compute-610
   CMAKE_BUILD_PARALLEL_LEVEL: 4
-  # Experimental builds replace the arch list with sm_120 only (RTX 50xx
-  # dogfooding); tag releases keep sm_75..sm_120.
-  CUDA_ARCHITECTURES: ${{ inputs.experimental && '120' || '75;80;86;89;90;120' }}
+  CUDA_ARCHITECTURES: '75;80;86;89;90;120'
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
@@ -79,7 +57,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ inputs.source-ref || inputs.tag || github.ref_name }}
+          ref: ${{ inputs.tag || github.ref_name }}
           persist-credentials: false
       - name: Check runtime version guidance
         run: >-
@@ -92,13 +70,12 @@ jobs:
   linux-vulkan:
     permissions:
       contents: read
-    if: inputs.backends != 'cuda'
     needs: runtime-contract
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ inputs.source-ref || inputs.tag || github.ref_name }}
+          ref: ${{ inputs.tag || github.ref_name }}
           submodules: recursive
           persist-credentials: false
 
@@ -144,7 +121,7 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          retention-days: ${{ inputs.experimental && 3 || 90 }}
+          retention-days: 90
           name: starling-serve-linux-vulkan
           path: starling-serve-linux-vulkan.tar.gz
 
@@ -154,13 +131,12 @@ jobs:
   linux-cpu:
     permissions:
       contents: read
-    if: inputs.backends != 'cuda'
     needs: runtime-contract
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ inputs.source-ref || inputs.tag || github.ref_name }}
+          ref: ${{ inputs.tag || github.ref_name }}
           submodules: recursive
           persist-credentials: false
 
@@ -202,7 +178,7 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          retention-days: ${{ inputs.experimental && 3 || 90 }}
+          retention-days: 90
           name: starling-serve-linux-cpu
           path: starling-serve-linux-cpu.tar.gz
 
@@ -212,7 +188,6 @@ jobs:
   linux-cuda:
     permissions:
       contents: read
-    if: inputs.backends != 'portable'
     needs: runtime-contract
     runs-on: ubuntu-22.04
     # Multi-GB toolkit install plus the slowest build in the workflow; never
@@ -221,7 +196,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ inputs.source-ref || inputs.tag || github.ref_name }}
+          ref: ${{ inputs.tag || github.ref_name }}
           submodules: recursive
           persist-credentials: false
 
@@ -296,7 +271,7 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          retention-days: ${{ inputs.experimental && 3 || 90 }}
+          retention-days: 90
           name: starling-serve-linux-cuda
           path: starling-serve-linux-cuda.tar.gz
 
@@ -306,13 +281,12 @@ jobs:
   linux-rocm:
     permissions:
       contents: read
-    if: ${{ !inputs.experimental }}
     needs: runtime-contract
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ inputs.source-ref || inputs.tag || github.ref_name }}
+          ref: ${{ inputs.tag || github.ref_name }}
           submodules: recursive
           persist-credentials: false
 
@@ -359,7 +333,7 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          retention-days: ${{ inputs.experimental && 3 || 90 }}
+          retention-days: 90
           name: starling-serve-linux-rocm
           path: starling-serve-linux-rocm.tar.gz
 
@@ -369,7 +343,6 @@ jobs:
   windows-vulkan:
     permissions:
       contents: read
-    if: inputs.backends != 'cuda'
     needs: runtime-contract
     runs-on: windows-2025-vs2026
     # The SDK download/install and the Vulkan shader build can both stall;
@@ -384,7 +357,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ inputs.source-ref || inputs.tag || github.ref_name }}
+          ref: ${{ inputs.tag || github.ref_name }}
           submodules: recursive
           persist-credentials: false
 
@@ -467,7 +440,7 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          retention-days: ${{ inputs.experimental && 3 || 90 }}
+          retention-days: 90
           name: starling-serve-windows-vulkan
           path: starling-serve-windows-vulkan.zip
 
@@ -477,7 +450,6 @@ jobs:
   windows-cuda:
     permissions:
       contents: read
-    if: inputs.backends != 'portable'
     needs: runtime-contract
     runs-on: windows-2025-vs2026
     # Same rationale as linux-cuda: network-installed toolkit, slowest Windows
@@ -486,7 +458,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ inputs.source-ref || inputs.tag || github.ref_name }}
+          ref: ${{ inputs.tag || github.ref_name }}
           submodules: recursive
           persist-credentials: false
 
@@ -564,7 +536,7 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          retention-days: ${{ inputs.experimental && 3 || 90 }}
+          retention-days: 90
           name: starling-serve-windows-cuda
           path: starling-serve-windows-cuda.zip
 
@@ -574,13 +546,12 @@ jobs:
   windows-cpu:
     permissions:
       contents: read
-    if: inputs.backends != 'cuda'
     needs: runtime-contract
     runs-on: windows-2025-vs2026
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ inputs.source-ref || inputs.tag || github.ref_name }}
+          ref: ${{ inputs.tag || github.ref_name }}
           submodules: recursive
           persist-credentials: false
 
@@ -621,7 +592,7 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          retention-days: ${{ inputs.experimental && 3 || 90 }}
+          retention-days: 90
           name: starling-serve-windows-cpu
           path: starling-serve-windows-cpu.zip
 
@@ -631,14 +602,13 @@ jobs:
   macos-metal:
     permissions:
       contents: read
-    if: ${{ !inputs.experimental }}
     needs: runtime-contract
-    # The standard macos-14 label is an Apple Silicon runner.
-    runs-on: macos-14
+    # The standard macos-15 label is an Apple Silicon runner.
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ inputs.source-ref || inputs.tag || github.ref_name }}
+          ref: ${{ inputs.tag || github.ref_name }}
           submodules: recursive
           persist-credentials: false
 
@@ -670,7 +640,7 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          retention-days: ${{ inputs.experimental && 3 || 90 }}
+          retention-days: 90
           name: starling-serve-macos-metal
           path: starling-serve-macos-metal.tar.gz
 
@@ -680,14 +650,13 @@ jobs:
   macos-cpu:
     permissions:
       contents: read
-    if: ${{ !inputs.experimental }}
     needs: runtime-contract
-    # The standard macos-14 label is an Apple Silicon runner.
-    runs-on: macos-14
+    # The standard macos-15 label is an Apple Silicon runner.
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ inputs.source-ref || inputs.tag || github.ref_name }}
+          ref: ${{ inputs.tag || github.ref_name }}
           submodules: recursive
           persist-credentials: false
 
@@ -717,7 +686,7 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          retention-days: ${{ inputs.experimental && 3 || 90 }}
+          retention-days: 90
           name: starling-serve-macos-cpu
           path: starling-serve-macos-cpu.tar.gz
 
@@ -725,7 +694,6 @@ jobs:
   # Release: upload all artifacts
   # ---------------------------------------------------------------------------
   release:
-    if: ${{ !inputs.experimental }}
     needs: [linux-vulkan, linux-cuda, linux-rocm, linux-cpu, windows-vulkan, windows-cuda, windows-cpu, macos-metal, macos-cpu]
     runs-on: ubuntu-22.04
     permissions:
@@ -776,7 +744,7 @@ jobs:
             | `starling-serve-windows-cpu.zip` | Windows x86_64 | CPU | No GPU required (static application CRT) |
             | `starling-serve-macos-metal.tar.gz` | macOS arm64 | Metal | Apple Silicon |
             | `starling-serve-macos-cpu.tar.gz` | macOS arm64 | CPU | Apple Silicon, no GPU needed |
-            | `starling-mobile-*.apk` | Android 8.0+ (arm64, x86_64) | Server or on-device CPU | Attached by the Release Android app workflow; `-i8mm` variant for Pixel 8+ / Snapdragon 8 Gen 1+ |
+            | `starling-mobile-*.apk` | Android 8.0+ (arm64, x86_64) | Server or on-device Rust engine | Attached by the Release Android app workflow |
 
             ### Runtime requirements
             Read `RUNTIME.md` inside the archive before running it. GPU drivers and

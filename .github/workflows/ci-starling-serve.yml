@@ -1,4 +1,4 @@
-# CI: build starling-serve (CPU smoke build) on every PR / push.
+# CI: build starling-serve (CPU smoke build) on relevant PRs and master pushes.
 #
 # This verifies the native serving layer compiles and --version / --abi-version
 # work. Full GPU builds (CUDA/Vulkan/Metal) are verified in the release workflow.
@@ -10,29 +10,20 @@
 name: CI starling-serve
 
 on:
+  pull_request:
+    paths: &paths
+      - 'cpp/**'
+      - 'CMakeLists.txt'
+      - 'backends/native/**'
+      - 'third_party/**'
+      - 'scripts/apply_ggml_patches.sh'
+      - 'tests/test_native_serve.py'
+      - 'tests/test_compact_quantization.py'
+      - 'quants/recipes/**'
+      - '.github/workflows/ci-starling-serve.yml'
   push:
     branches: [master]
-    paths:
-      - 'cpp/**'
-      - 'CMakeLists.txt'
-      - 'backends/native/**'
-      - 'third_party/**'
-      - 'scripts/apply_ggml_patches.sh'
-      - 'tests/test_native_serve.py'
-      - 'tests/test_compact_quantization.py'
-      - 'quants/recipes/**'
-      - '.github/workflows/ci-starling-serve.yml'
-  pull_request:
-    paths:
-      - 'cpp/**'
-      - 'CMakeLists.txt'
-      - 'backends/native/**'
-      - 'third_party/**'
-      - 'scripts/apply_ggml_patches.sh'
-      - 'tests/test_native_serve.py'
-      - 'tests/test_compact_quantization.py'
-      - 'quants/recipes/**'
-      - '.github/workflows/ci-starling-serve.yml'
+    paths: *paths
   workflow_dispatch:
     inputs:
       run-e2e-real-model:
@@ -40,7 +31,6 @@ on:
         type: boolean
         default: false
 
-# Build/test only: no job needs more than a read-only token.
 permissions:
   contents: read
 
@@ -50,10 +40,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # Real arm64 hardware for the NEON kernels phones run: the dotprod build is
-  # the standard Android APK's target (8x4 repack kernels), the +i8mm build
-  # the Pixel 8+/Snapdragon 8 Gen 1+ APK's (8x8 SMMLA kernels). The repack
-  # test must actually repack every type those kernels cover.
+  # Exercise both native server repack paths independently of the Rust APK.
   build-cpu-arm64:
     name: CPU repack kernels (arm64 ${{ matrix.arch }})
     runs-on: ubuntu-24.04-arm

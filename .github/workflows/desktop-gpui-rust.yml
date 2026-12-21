@@ -1,14 +1,8 @@
 name: desktop-gpui Rust
 
 on:
-  push:
-    branches: [master, main, gpui-port, "gpui/fixes-*"]
   pull_request:
-    # The desktop crates plus what their tests read from outside the
-    # workspace: the contract fixture's native sources (cpp/, ggml and its
-    # patches), the shared contracts, the test WAV, and the third-party
-    # notices' inputs (the Licenses page).
-    paths:
+    paths: &paths
       - 'apps/desktop-gpui/**'
       - 'licenses/**'
       - 'scripts/licenses/**'
@@ -22,6 +16,10 @@ on:
       - 'CMakePresets.json'
       - 'scripts/apply_ggml_patches.sh'
       - '.github/workflows/desktop-gpui-rust.yml'
+      - 'crates/engine/**'
+  push:
+    branches: [master]
+    paths: *paths
   workflow_dispatch:
 
 permissions:
@@ -78,7 +76,7 @@ jobs:
           # A missing fixture fails the lifecycle tests instead of letting
           # them skip and pass vacuously.
           STARLING_REQUIRE_CONTRACT_FIXTURE: "1"
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
   # The service host's Windows named-pipe transport and the storage-v2
   # lease's Windows lock are cfg(windows) — the ubuntu job never compiles
@@ -125,24 +123,14 @@ jobs:
           # A missing fixture fails the engine tests instead of letting
           # them skip and pass vacuously.
           STARLING_REQUIRE_CONTRACT_FIXTURE: "1"
-        run: cargo test -p starling-runtime-host
+        run: cargo test --locked -p starling-runtime-host
       - name: Test the storage-v2 lease
         working-directory: apps/desktop-gpui
-        run: cargo test -p starling-dictation --lib store_v2
-      # The insertion crate's Windows backend and the new resident crates are cfg(windows).
-      - name: Check the insertion and resident crates
-        working-directory: apps/desktop-gpui
-        run: cargo check -p starling-insertion -p starling-platform -p starling-pill -p starling-resident --all-targets
-      # The app's Windows build is otherwise packaged only on master (by the
-      # experimental release), so pull requests compile it here.
+        run: cargo test --locked -p starling-dictation --lib store_v2
       - name: Check the app and resident crates
         working-directory: apps/desktop-gpui
-        run: |
-          cargo check -p starling-gpui
-          cargo check -p starling-insertion -p starling-platform -p starling-pill -p starling-resident --all-targets
+        run: cargo check --locked -p starling-gpui -p starling-insertion -p starling-platform -p starling-pill -p starling-resident --all-targets
 
-  # The app's macOS cfg paths on every run; the universal DMG below is too
-  # slow (~15 min) for every PR push.
   check-macos:
     name: cargo check starling-gpui (macos, aarch64)
     runs-on: macos-latest
@@ -162,48 +150,4 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Check the app and resident crates
         working-directory: apps/desktop-gpui
-        run: |
-          cargo check -p starling-gpui
-          cargo check -p starling-insertion -p starling-platform -p starling-pill -p starling-resident --all-targets
-
-  # Packaged desktop lanes: the universal macOS bundle (DMG) and the portable
-  # Windows archive. Unsigned — artifacts are development builds for testing,
-  # not notarized releases. Neither runs on pull requests (check-macos and
-  # windows-test compile the app there); dispatch the workflow on a branch
-  # for an installable build of it.
-  build-macos:
-    name: package starling-gpui (macos, universal)
-    if: github.event_name != 'pull_request'
-    runs-on: macos-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - name: Install the pinned toolchain
-        # The bare install reads apps/desktop-gpui/rust-toolchain.toml;
-        # package-macos.sh adds both targets to it.
-        working-directory: apps/desktop-gpui
-        run: rustup toolchain install
-      # Swatinem/rust-cache v2.9.2.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          workspaces: apps/desktop-gpui
-          save-if: ${{ github.ref == 'refs/heads/master' }}
-      - name: Build the universal binary and assemble Starling.app + DMG
-        working-directory: apps/desktop-gpui
-        run: scripts/package-macos.sh
-      - name: Upload the macOS disk image
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: starling-gpui-macos-universal-dmg
-          path: apps/desktop-gpui/target/package/Starling-macOS-universal.dmg
-          if-no-files-found: error
-          retention-days: 14
-
-  build-windows:
-    # master gets this same package from the experimental release workflow.
-    if: github.event_name != 'pull_request' && github.ref != 'refs/heads/master'
-    uses: ./.github/workflows/package-desktop.yml
-    with:
-      platforms: '["windows"]'
+        run: cargo check --locked -p starling-gpui -p starling-insertion -p starling-platform -p starling-pill -p starling-resident --all-targets
