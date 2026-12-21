@@ -62,6 +62,7 @@ const STOPWORDS: &[&str] = &[
     "unwrap_or",
     "unwrap_or_else",
     "unwrap_or_default",
+    "with_capacity",
     "to_string",
     "to_owned",
     "to_vec",
@@ -359,7 +360,7 @@ fn read_utf8_if_text(path: &Path, max_bytes: u64) -> Option<String> {
     let mut file = File::open(path).ok()?;
     let mut buf = Vec::new();
     file.by_ref()
-        .take(max_bytes + 1)
+        .take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
         .ok()?;
     if buf.len() as u64 > max_bytes {
@@ -474,11 +475,13 @@ fn classify_identifier(tok: &str, stopwords: &BTreeSet<&'static str>) -> Option<
         return None;
     }
 
-    // camelCase / PascalCase: require at least one lowercase -> uppercase transition.
+    // camelCase / PascalCase (including acronym-prefixed names like HTTPServer / GPUCache).
     let bytes = tok.as_bytes();
-    let has_transition = bytes
-        .windows(2)
-        .any(|w| (w[0].is_ascii_lowercase() || w[0].is_ascii_digit()) && w[1].is_ascii_uppercase());
+    let has_transition = bytes.windows(2).any(|w| {
+        (w[0].is_ascii_lowercase() || w[0].is_ascii_digit()) && w[1].is_ascii_uppercase()
+    }) || bytes
+        .windows(3)
+        .any(|w| w[0].is_ascii_uppercase() && w[1].is_ascii_uppercase() && w[2].is_ascii_lowercase());
     if has_transition {
         return Some(VocabKind::CamelCase);
     }

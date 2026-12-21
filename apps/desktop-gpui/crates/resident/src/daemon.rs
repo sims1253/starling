@@ -32,7 +32,7 @@ use starling_pill::{
 use starling_platform::{
     default_announcer, default_mixer, evaluate, gather, recover_ducking, Activation,
     ActivationConfig, Announcement, AnnouncementPriority, AnnouncementSink, AudioMixer,
-    BindingAction, BindingSet, CheckLine, DeliveryCoordinator, Effect, MediaDuckSession,
+    BindingAction, BindingSet, CheckLine, DeliveryCoordinator, DuckController, Effect,
     NativeAnnouncer, Shortcut, SystemClipboard, ThrottledAnnouncer, Verdict,
 };
 use starling_processing::CancelToken as ProcessingCancelToken;
@@ -301,7 +301,7 @@ struct DaemonDeps {
     clipboard_factory: ClipboardFactory,
     cleanup_cfg: CleanupConfig,
     vad_override: Option<Arc<Mutex<Option<Box<dyn starling_engine::VadProvider>>>>>,
-    audio_mixer: Arc<dyn AudioMixer>,
+    duck: Arc<DuckController>,
     pill_tx: Option<mpsc::Sender<PillState>>,
     placement_note: Option<String>,
     allow_unverified: bool,
@@ -582,6 +582,7 @@ impl ResidentDaemon {
         if recovered_streams > 0 {
             log::info!("recovered volume on {recovered_streams} media stream(s) from duck-restore.json");
         }
+        let duck = Arc::new(DuckController::new(config.data_dir.clone(), audio_mixer));
 
         let vad_backend = if config.vad_override.is_some() {
             "silero-vad-v5"
@@ -670,7 +671,7 @@ impl ResidentDaemon {
             clipboard_factory,
             cleanup_cfg: config.cleanup.clone(),
             vad_override: config.vad_override.clone(),
-            audio_mixer,
+            duck,
             pill_tx: pill_enabled.then_some(pill_tx),
             placement_note,
             allow_unverified: config.allow_unverified,
@@ -778,9 +779,19 @@ impl ResidentDaemon {
                 let _ = w.join();
             }
         }
+        // Drain workers that finished before OR during active-take teardown.
         for w in finished {
             let _ = w.join();
         }
+        let late_finished = {
+            let mut st = self.deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut st.finished_workers)
+        };
+        for w in late_finished {
+            let _ = w.join();
+        }
+        // Synchronously restore any media streams still ducked on exit.
+        self.deps.duck.shutdown_join();
         let threads = {
             let mut guard = self.threads.lock().unwrap_or_else(PoisonError::into_inner);
             std::mem::take(&mut *guard)
@@ -2366,7 +2377,7 @@ fn run_take_worker(
         }
     };
 
-    // Opt-in dB-space smootherstep media ducking (persists duck-restore.json).
+    // Opt-in dB-space smootherstep media ducking via daemon-owned serialized controller.
     let duck_cfg = {
         let st = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
         (
@@ -2374,25 +2385,35 @@ fn run_take_worker(
             st.config.duck_attenuation_db,
         )
     };
-    let duck_session = if duck_cfg.0 {
-        let s = MediaDuckSession::begin(&deps.data_dir, deps.audio_mixer.clone(), duck_cfg.1);
-        (s.tracked_stream_count() > 0).then_some(s)
+    let duck_started = if duck_cfg.0 {
+        deps.duck.begin_take(duck_cfg.1);
+        true
     } else {
-        None
+        false
     };
-    let restore_duck_async = |deps: &Arc<DaemonDeps>, session: Option<MediaDuckSession>| {
-        if let Some(s) = session {
-            if let Ok(handle) = std::thread::Builder::new()
-                .name("starling-media-duck-up".into())
-                .spawn(move || s.restore())
-            {
-                deps.shared
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .finished_workers
-                    .push(handle);
+    struct DuckGuard {
+        duck: Arc<DuckController>,
+        active: bool,
+    }
+    impl DuckGuard {
+        fn finish(&mut self) {
+            if self.active {
+                self.active = false;
+                self.duck.end_take();
             }
         }
+    }
+    impl Drop for DuckGuard {
+        fn drop(&mut self) {
+            if self.active {
+                self.active = false;
+                self.duck.end_take();
+            }
+        }
+    }
+    let mut duck_guard = DuckGuard {
+        duck: deps.duck.clone(),
+        active: duck_started,
     };
 
     let sample_rate = active_capture.sample_rate();
@@ -2525,7 +2546,7 @@ fn run_take_worker(
     preview.stop();
 
     if cancelled || cancel.is_cancelled() || deps.shutdown.load(Ordering::SeqCst) {
-        restore_duck_async(&deps, duck_session);
+        duck_guard.finish();
         let report = match active_capture.stop() {
             Ok(take) => take.journal,
             Err(starling_dictation::recorder::RecorderError::QuiesceTimeout { journal, .. }) => {
@@ -2540,7 +2561,7 @@ fn run_take_worker(
 
     let _ = vad.flush();
     // Restore ducked media smoothly off the critical path as soon as recording stops.
-    restore_duck_async(&deps, duck_session);
+    duck_guard.finish();
     // Stop capture and drain remaining tail — ALWAYS transcribe full buffer even
     // if VAD never triggered (preserves manual hold/toggle for quiet speech!).
     let (tail_samples, journal_report, stop_fault) = match active_capture.stop() {

@@ -45,6 +45,20 @@ pub struct CubeclAsrLoader;
 impl CubeclAsrLoader {
     fn resolve_backend(pref: BackendPreference) -> Result<(Arc<dyn ComputeBackend>, String), String> {
         if let Some(requested) = pref.to_backend_kind() {
+            if requested != BackendKind::CpuSimd {
+                // Probe explicit GPU backends in the isolated child process first so a
+                // flaky driver cannot crash or wedge `starlingd`.
+                let probe = crate::gpu_probe::probe_gpu_cached(pref);
+                if !probe.available {
+                    let detail = probe
+                        .error
+                        .unwrap_or_else(|| "adapter unavailable".to_string());
+                    return Err(format!(
+                        "requested backend {} failed isolated probe: {detail}",
+                        backend_kind_str(requested)
+                    ));
+                }
+            }
             let b = create_backend(requested).map_err(|err| {
                 format!(
                     "requested backend {} is unavailable: {err}",

@@ -2,16 +2,17 @@
 //!
 //! Avoids repeating load-time `BF16 -> FP16` conversion and `Q8_0` quantization
 //! across `starling-engine` restarts. Each cache file is validated against:
-//! - magic bytes and binary format version
-//! - engine version hash (compile-time crate version + cache schema tag)
+//! - magic bytes and binary format version (`v2`)
+//! - engine version hash (compile-time crate version + endianness + schema tag)
 //! - GPU quantization policy and backend capability flags
 //! - source checkpoint byte length and fast sampled FNV-1a fingerprint
-//! - header and entry-table FNV-1a checksums
-//! - 256-byte alignment and strict bounds checking on every payload slice
+//! - header, entry-table, **and full payload** checksums
+//! - 256-byte alignment, strict bounds, non-overlap, and per-kind shape/cap invariants
 //!
-//! Updates use atomic write-to-temp + `sync_all` + rename so readers never
-//! observe partially written files, and any corrupt/stale cache falls back
-//! seamlessly to live repacking.
+//! Cold writes **stream** aligned weight blobs straight into a temporary file
+//! (never retaining a second full copy of the model in host RAM), seek back to
+//! commit the header and entry table, `sync_all()`, and atomically rename. Any
+//! corrupt, stale, or incompatible cache falls back cleanly to live repacking.
 
 use crate::backend::GpuQuantPolicy;
 use std::fs::{File, OpenOptions};
@@ -20,9 +21,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Magic prefix identifying Starling GPU weight cache files.
-pub const CACHE_MAGIC: &[u8; 8] = b"STLRWC01";
+pub const CACHE_MAGIC: &[u8; 8] = b"STLRWC02";
 /// Binary layout version (bump whenever header/entry layout or packing changes).
-pub const CACHE_FORMAT_VERSION: u32 = 1;
+pub const CACHE_FORMAT_VERSION: u32 = 2;
 /// Required byte alignment for the header, data section, and every blob offset.
 pub const CACHE_ALIGN: u64 = 256;
 /// Fixed size of the file header in bytes.
@@ -42,6 +43,8 @@ pub const CAP_USE_F16: u32 = 1 << 0;
 pub const CAP_VEC4_U32: u32 = 1 << 1;
 /// Backend capability bit: uniform hardware plane size (32 or 64).
 pub const CAP_FIXED_PLANE: u32 = 1 << 2;
+
+const CAPS_ALL_F16: u32 = CAP_USE_F16 | CAP_VEC4_U32 | CAP_FIXED_PLANE;
 
 static TMP_NONCE: AtomicU64 = AtomicU64::new(0);
 
@@ -87,7 +90,7 @@ impl WeightCacheTarget {
         if cache_disabled_by_env() {
             return None;
         }
-        let cache_path = default_cache_path(source_path);
+        let cache_path = default_cache_path_for(source_path, quant_policy, backend_caps);
         Some(Self {
             source_path: source_path.to_path_buf(),
             cache_path,
@@ -123,7 +126,7 @@ fn cache_disabled_by_env() -> bool {
         .unwrap_or(false)
 }
 
-/// Default sidecar path: `<source>.wcache`, or `<STARLING_GPU_CACHE_DIR>/<hash>.wcache`.
+/// Default sidecar path without policy/caps suffix (retained for callers using default policy lookup).
 pub fn default_cache_path(source_path: &Path) -> PathBuf {
     if let Ok(dir) = std::env::var("STARLING_GPU_CACHE_DIR") {
         let trimmed = dir.trim();
@@ -140,6 +143,29 @@ pub fn default_cache_path(source_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// Sidecar path keyed by source path, quantization policy, and backend caps so
+/// switching policies/GPUs never overwrites another valid cache file.
+pub fn default_cache_path_for(
+    source_path: &Path,
+    quant_policy: GpuQuantPolicy,
+    backend_caps: u32,
+) -> PathBuf {
+    let p = quant_policy_code(quant_policy);
+    if let Ok(dir) = std::env::var("STARLING_GPU_CACHE_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            let key = source_path
+                .canonicalize()
+                .unwrap_or_else(|_| source_path.to_path_buf());
+            let hash = fnv1a_bytes(key.to_string_lossy().as_bytes());
+            return PathBuf::from(trimmed).join(format!("{hash:016x}-p{p}-c{backend_caps:x}.wcache"));
+        }
+    }
+    let mut os = source_path.as_os_str().to_os_string();
+    os.push(format!(".p{p}-c{backend_caps:x}.wcache"));
+    PathBuf::from(os)
+}
+
 /// Encodes `GpuQuantPolicy` to a stable integer tag for the cache header.
 pub fn quant_policy_code(policy: GpuQuantPolicy) -> u32 {
     match policy {
@@ -150,9 +176,17 @@ pub fn quant_policy_code(policy: GpuQuantPolicy) -> u32 {
     }
 }
 
-/// Stable hash tying cache files to this engine version and packing schema.
+/// Stable hash tying cache files to this engine version, target endianness, and packing schema.
 pub fn engine_version_hash() -> u64 {
-    let tag = concat!("starling-engine:", env!("CARGO_PKG_VERSION"), ":wcache-v1");
+    let endian = if cfg!(target_endian = "little") {
+        "le"
+    } else {
+        "be"
+    };
+    let tag = format!(
+        "starling-engine:{}:{endian}:wcache-v{CACHE_FORMAT_VERSION}",
+        env!("CARGO_PKG_VERSION")
+    );
     fnv1a_bytes(tag.as_bytes())
 }
 
@@ -161,6 +195,28 @@ fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
     for &b in bytes {
         hash ^= b as u64;
         hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+/// Fast word-wise 64-bit checksum for multi-hundred-MB weight payloads.
+/// Detects every single-byte flip, swap, or truncation across the full file.
+#[inline]
+fn payload_hash_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
+        hash ^= word;
+        hash = hash.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        hash = hash.rotate_left(27);
+    }
+    if !rem.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..rem.len()].copy_from_slice(rem);
+        let word = u64::from_le_bytes(tail);
+        hash ^= word;
+        hash = hash.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        hash = hash.rotate_left(27);
     }
     hash
 }
@@ -279,7 +335,13 @@ impl WeightCacheEntry {
         })
     }
 
-    fn validate_shape_and_bounds(&self, data_offset: u64, total_bytes: u64) -> bool {
+    fn validate_shape_and_bounds(
+        &self,
+        data_offset: u64,
+        total_bytes: u64,
+        policy: GpuQuantPolicy,
+        backend_caps: u32,
+    ) -> bool {
         let out_f = self.out_features as u64;
         let in_f = self.in_features as u64;
         let Some(elems) = out_f.checked_mul(in_f) else {
@@ -290,7 +352,16 @@ impl WeightCacheEntry {
         }
         let (exp_primary, exp_secondary) = match self.kind {
             CachedWeightKind::F32 => (elems.checked_mul(4), Some(0)),
-            CachedWeightKind::PackedF16 | CachedWeightKind::PackedBf16 => {
+            CachedWeightKind::PackedF16 => {
+                if policy == GpuQuantPolicy::Bf16
+                    || (backend_caps & CAPS_ALL_F16) != CAPS_ALL_F16
+                    || !in_f.is_multiple_of(8)
+                {
+                    return false;
+                }
+                (elems.checked_mul(2), Some(0))
+            }
+            CachedWeightKind::PackedBf16 => {
                 if !in_f.is_multiple_of(2) {
                     return false;
                 }
@@ -343,8 +414,9 @@ pub struct MappedWeightCache {
 }
 
 impl MappedWeightCache {
-    /// Opens and strictly validates an existing cache file for `target`.
-    /// Returns `None` on missing, stale, incompatible, or corrupted files.
+    /// Opens and strictly validates an existing cache file for `target`,
+    /// including the full payload checksum. Returns `None` on missing, stale,
+    /// incompatible, or corrupted files.
     pub fn open(target: &WeightCacheTarget) -> Option<Self> {
         let (src_size, src_fp) = sampled_fnv1a_file(&target.source_path).ok()?;
         let file = File::open(&target.cache_path).ok()?;
@@ -376,9 +448,10 @@ impl MappedWeightCache {
         let data_offset = u64::from_le_bytes(hdr[56..64].try_into().ok()?);
         let total_bytes = u64::from_le_bytes(hdr[64..72].try_into().ok()?);
         let table_checksum = u64::from_le_bytes(hdr[72..80].try_into().ok()?);
-        let header_checksum = u64::from_le_bytes(hdr[80..88].try_into().ok()?);
+        let payload_checksum = u64::from_le_bytes(hdr[80..88].try_into().ok()?);
+        let header_checksum = u64::from_le_bytes(hdr[88..96].try_into().ok()?);
 
-        if fnv1a_bytes(&hdr[0..80]) != header_checksum {
+        if fnv1a_bytes(&hdr[0..88]) != header_checksum {
             return None;
         }
         if format_version != CACHE_FORMAT_VERSION
@@ -390,6 +463,7 @@ impl MappedWeightCache {
             || total_bytes != file_len
             || table_offset != HEADER_SIZE as u64
             || !data_offset.is_multiple_of(CACHE_ALIGN)
+            || entry_count == 0
             || entry_count > MAX_ENTRIES
         {
             return None;
@@ -414,7 +488,12 @@ impl MappedWeightCache {
             if entry.entry_index as usize != i {
                 return None;
             }
-            if !entry.validate_shape_and_bounds(data_offset, total_bytes) {
+            if !entry.validate_shape_and_bounds(
+                data_offset,
+                total_bytes,
+                target.quant_policy,
+                target.backend_caps,
+            ) {
                 return None;
             }
             entries.push(entry);
@@ -441,7 +520,13 @@ impl MappedWeightCache {
                 cursor = align_up(entry.bias_offset.checked_add(entry.bias_len)?, CACHE_ALIGN)?;
             }
         }
-        if cursor > total_bytes {
+        if cursor != total_bytes {
+            return None;
+        }
+
+        // Verify full payload integrity across all weights, scales, biases, and padding.
+        let data_slice = &mmap[data_offset as usize..total_bytes as usize];
+        if payload_hash_update(FNV_OFFSET_BASIS, data_slice) != payload_checksum {
             return None;
         }
 
@@ -452,7 +537,14 @@ impl MappedWeightCache {
         self.entries.len()
     }
 
-    pub fn get(&self, index: usize) -> Option<(&WeightCacheEntry, &[u8], Option<&[u8]>, Option<&[u8]>)> {
+    pub fn entry(&self, index: usize) -> Option<&WeightCacheEntry> {
+        self.entries.get(index)
+    }
+
+    pub fn get(
+        &self,
+        index: usize,
+    ) -> Option<(&WeightCacheEntry, &[u8], Option<&[u8]>, Option<&[u8]>)> {
         let entry = self.entries.get(index)?;
         let primary = self.slice(entry.primary_offset, entry.primary_len)?;
         let secondary = if entry.secondary_len > 0 {
@@ -475,64 +567,38 @@ impl MappedWeightCache {
     }
 }
 
-struct PendingEntry {
-    kind: CachedWeightKind,
-    out_features: u32,
-    in_features: u32,
-    primary: Vec<u8>,
-    secondary: Option<Vec<u8>>,
-    bias: Option<Vec<u8>>,
-}
-
-/// Accumulates repacked GPU weights and writes a single 256-byte-aligned cache
-/// file atomically via temp file + `sync_all` + rename.
+/// Streaming single-file writer for repacked GPU weights.
+///
+/// Reserves the header and fixed-size entry table upfront, streams each
+/// 256-byte-aligned payload straight to the temp file with zero extra full-model
+/// RAM buffering, then seeks back to commit header + table before `sync_all` + rename.
 pub struct WeightCacheBuilder {
     target: WeightCacheTarget,
-    entries: Vec<PendingEntry>,
+    tmp_path: PathBuf,
+    writer: BufWriter<File>,
+    expected_entries: usize,
+    data_offset: u64,
+    cursor: u64,
+    payload_hash: u64,
+    table: Vec<u8>,
+    written_entries: usize,
+    src_size: u64,
+    src_fp: u64,
+    committed: bool,
 }
 
 impl WeightCacheBuilder {
-    pub fn new(target: WeightCacheTarget) -> Self {
-        Self {
-            target,
-            entries: Vec::new(),
+    /// Opens a streaming temporary cache file expecting exactly `expected_entries`.
+    pub fn create(target: WeightCacheTarget, expected_entries: usize) -> std::io::Result<Self> {
+        if expected_entries == 0 || expected_entries > MAX_ENTRIES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("weight cache entry count {expected_entries} out of range 1..={MAX_ENTRIES}"),
+            ));
         }
-    }
-
-    pub fn push(
-        &mut self,
-        kind: CachedWeightKind,
-        out_features: usize,
-        in_features: usize,
-        primary: Vec<u8>,
-        secondary: Option<Vec<u8>>,
-        bias: Option<Vec<u8>>,
-    ) {
-        let Ok(out_f) = u32::try_from(out_features) else {
-            return;
-        };
-        let Ok(in_f) = u32::try_from(in_features) else {
-            return;
-        };
-        self.entries.push(PendingEntry {
-            kind,
-            out_features: out_f,
-            in_features: in_f,
-            primary,
-            secondary,
-            bias,
-        });
-    }
-
-    /// Commits the cache file atomically.
-    pub fn finish(self) -> std::io::Result<()> {
-        if self.entries.is_empty() {
-            return Ok(());
-        }
-        let (src_size, src_fp) = sampled_fnv1a_file(&self.target.source_path)?;
-
+        let (src_size, src_fp) = sampled_fnv1a_file(&target.source_path)?;
         let table_offset = HEADER_SIZE as u64;
-        let table_len = (self.entries.len() as u64)
+        let table_len = (expected_entries as u64)
             .checked_mul(ENTRY_SIZE as u64)
             .ok_or_else(|| std::io::Error::other("weight cache table overflow"))?;
         let data_offset = align_up(
@@ -543,164 +609,183 @@ impl WeightCacheBuilder {
         )
         .ok_or_else(|| std::io::Error::other("weight cache align overflow"))?;
 
-        let mut cursor = data_offset;
-        let mut table = Vec::with_capacity(self.entries.len() * ENTRY_SIZE);
-        for (i, pe) in self.entries.iter().enumerate() {
-            let primary_offset = cursor;
-            let primary_len = pe.primary.len() as u64;
-            cursor = align_up(
-                cursor
-                    .checked_add(primary_len)
-                    .ok_or_else(|| std::io::Error::other("weight cache size overflow"))?,
-                CACHE_ALIGN,
-            )
-            .ok_or_else(|| std::io::Error::other("weight cache align overflow"))?;
-
-            let (secondary_offset, secondary_len) = match &pe.secondary {
-                Some(sec) if !sec.is_empty() => {
-                    let off = cursor;
-                    let len = sec.len() as u64;
-                    cursor = align_up(
-                        cursor
-                            .checked_add(len)
-                            .ok_or_else(|| std::io::Error::other("weight cache size overflow"))?,
-                        CACHE_ALIGN,
-                    )
-                    .ok_or_else(|| std::io::Error::other("weight cache align overflow"))?;
-                    (off, len)
-                }
-                _ => (0, 0),
-            };
-
-            let (bias_offset, bias_len) = match &pe.bias {
-                Some(b) if !b.is_empty() => {
-                    let off = cursor;
-                    let len = b.len() as u64;
-                    cursor = align_up(
-                        cursor
-                            .checked_add(len)
-                            .ok_or_else(|| std::io::Error::other("weight cache size overflow"))?,
-                        CACHE_ALIGN,
-                    )
-                    .ok_or_else(|| std::io::Error::other("weight cache align overflow"))?;
-                    (off, len)
-                }
-                _ => (0, 0),
-            };
-
-            let desc = WeightCacheEntry {
-                entry_index: i as u32,
-                kind: pe.kind,
-                has_bias: pe.bias.as_ref().is_some_and(|b| !b.is_empty()),
-                out_features: pe.out_features,
-                in_features: pe.in_features,
-                primary_offset,
-                primary_len,
-                secondary_offset,
-                secondary_len,
-                bias_offset,
-                bias_len,
-            };
-            let mut raw = [0u8; ENTRY_SIZE];
-            desc.encode(&mut raw);
-            table.extend_from_slice(&raw);
-        }
-        let total_bytes = cursor;
-        let table_checksum = fnv1a_bytes(&table);
-
-        let mut hdr = [0u8; HEADER_SIZE];
-        hdr[0..8].copy_from_slice(CACHE_MAGIC);
-        hdr[8..12].copy_from_slice(&CACHE_FORMAT_VERSION.to_le_bytes());
-        hdr[12..16].copy_from_slice(&quant_policy_code(self.target.quant_policy).to_le_bytes());
-        hdr[16..20].copy_from_slice(&self.target.backend_caps.to_le_bytes());
-        hdr[20..24].copy_from_slice(&(self.entries.len() as u32).to_le_bytes());
-        hdr[24..32].copy_from_slice(&engine_version_hash().to_le_bytes());
-        hdr[32..40].copy_from_slice(&src_size.to_le_bytes());
-        hdr[40..48].copy_from_slice(&src_fp.to_le_bytes());
-        hdr[48..56].copy_from_slice(&table_offset.to_le_bytes());
-        hdr[56..64].copy_from_slice(&data_offset.to_le_bytes());
-        hdr[64..72].copy_from_slice(&total_bytes.to_le_bytes());
-        hdr[72..80].copy_from_slice(&table_checksum.to_le_bytes());
-        let header_checksum = fnv1a_bytes(&hdr[0..80]);
-        hdr[80..88].copy_from_slice(&header_checksum.to_le_bytes());
-
-        if let Some(parent) = self.target.cache_path.parent() {
+        if let Some(parent) = target.cache_path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
             }
         }
         let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
         let tmp_path = {
-            let mut s = self.target.cache_path.as_os_str().to_os_string();
+            let mut s = target.cache_path.as_os_str().to_os_string();
             s.push(format!(".{}.{nonce}.tmp", std::process::id()));
             PathBuf::from(s)
         };
-
-        let write_result = (|| -> std::io::Result<()> {
-            let file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)?;
-            let mut w = BufWriter::with_capacity(1024 * 1024, file);
-            w.write_all(&hdr)?;
-            w.write_all(&table)?;
-
-            let pad = vec![0u8; CACHE_ALIGN as usize];
-            let mut pos = table_offset + table.len() as u64;
-            let write_pad = |w: &mut BufWriter<File>, pos: &mut u64| -> std::io::Result<()> {
-                let target_pos = (*pos + CACHE_ALIGN - 1) & !(CACHE_ALIGN - 1);
-                let rem = (target_pos - *pos) as usize;
-                if rem > 0 {
-                    w.write_all(&pad[..rem])?;
-                    *pos = target_pos;
-                }
-                Ok(())
-            };
-            write_pad(&mut w, &mut pos)?;
-
-            for pe in &self.entries {
-                w.write_all(&pe.primary)?;
-                pos += pe.primary.len() as u64;
-                write_pad(&mut w, &mut pos)?;
-                if let Some(sec) = &pe.secondary {
-                    if !sec.is_empty() {
-                        w.write_all(sec)?;
-                        pos += sec.len() as u64;
-                        write_pad(&mut w, &mut pos)?;
-                    }
-                }
-                if let Some(bias) = &pe.bias {
-                    if !bias.is_empty() {
-                        w.write_all(bias)?;
-                        pos += bias.len() as u64;
-                        write_pad(&mut w, &mut pos)?;
-                    }
-                }
-            }
-            debug_assert_eq!(pos, total_bytes);
-            w.flush()?;
-            w.into_inner()
-                .map_err(|e| e.into_error())?
-                .sync_all()?;
-            std::fs::rename(&tmp_path, &self.target.cache_path)?;
-            #[cfg(unix)]
-            if let Some(parent) = self.target.cache_path.parent() {
-                let dir = if parent.as_os_str().is_empty() {
-                    Path::new(".")
-                } else {
-                    parent
-                };
-                if let Ok(d) = File::open(dir) {
-                    let _ = d.sync_all();
-                }
-            }
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        let mut writer = BufWriter::with_capacity(1024 * 1024, file);
+        let init_res = (|| -> std::io::Result<()> {
+            // Reserve zeroed header + table + alignment padding up to `data_offset`.
+            writer.write_all(&vec![0u8; data_offset as usize])?;
             Ok(())
         })();
-
-        if write_result.is_err() {
+        if let Err(err) = init_res {
             let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
         }
-        write_result
+
+        Ok(Self {
+            target,
+            tmp_path,
+            writer,
+            expected_entries,
+            data_offset,
+            cursor: data_offset,
+            payload_hash: FNV_OFFSET_BASIS,
+            table: Vec::with_capacity(expected_entries * ENTRY_SIZE),
+            written_entries: 0,
+            src_size,
+            src_fp,
+            committed: false,
+        })
+    }
+
+    fn write_aligned_blob(&mut self, bytes: &[u8]) -> std::io::Result<(u64, u64)> {
+        const ZEROS: [u8; CACHE_ALIGN as usize] = [0u8; CACHE_ALIGN as usize];
+        let off = self.cursor;
+        let len = bytes.len() as u64;
+        self.writer.write_all(bytes)?;
+        self.payload_hash = payload_hash_update(self.payload_hash, bytes);
+        self.cursor = self
+            .cursor
+            .checked_add(len)
+            .ok_or_else(|| std::io::Error::other("weight cache offset overflow"))?;
+        let aligned = align_up(self.cursor, CACHE_ALIGN)
+            .ok_or_else(|| std::io::Error::other("weight cache align overflow"))?;
+        let rem = (aligned - self.cursor) as usize;
+        if rem > 0 {
+            self.writer.write_all(&ZEROS[..rem])?;
+            self.payload_hash = payload_hash_update(self.payload_hash, &ZEROS[..rem]);
+            self.cursor = aligned;
+        }
+        Ok((off, len))
+    }
+
+    /// Streams one repacked weight matrix straight into the cache file.
+    pub fn push_slice(
+        &mut self,
+        kind: CachedWeightKind,
+        out_features: usize,
+        in_features: usize,
+        primary: &[u8],
+        secondary: Option<&[u8]>,
+        bias: Option<&[u8]>,
+    ) -> std::io::Result<()> {
+        if self.written_entries >= self.expected_entries {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "weight cache exceeded expected entry count",
+            ));
+        }
+        let out_f = u32::try_from(out_features)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "out_features overflow"))?;
+        let in_f = u32::try_from(in_features)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "in_features overflow"))?;
+
+        let (primary_offset, primary_len) = self.write_aligned_blob(primary)?;
+        let (secondary_offset, secondary_len) = match secondary {
+            Some(sec) if !sec.is_empty() => self.write_aligned_blob(sec)?,
+            _ => (0, 0),
+        };
+        let (bias_offset, bias_len) = match bias {
+            Some(b) if !b.is_empty() => self.write_aligned_blob(b)?,
+            _ => (0, 0),
+        };
+
+        let desc = WeightCacheEntry {
+            entry_index: self.written_entries as u32,
+            kind,
+            has_bias: bias_len > 0,
+            out_features: out_f,
+            in_features: in_f,
+            primary_offset,
+            primary_len,
+            secondary_offset,
+            secondary_len,
+            bias_offset,
+            bias_len,
+        };
+        let mut raw = [0u8; ENTRY_SIZE];
+        desc.encode(&mut raw);
+        self.table.extend_from_slice(&raw);
+        self.written_entries += 1;
+        Ok(())
+    }
+
+    /// Finalizes the header and entry table, `sync_all()`s, and atomically renames.
+    pub fn finish(mut self) -> std::io::Result<()> {
+        if self.written_entries != self.expected_entries {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "weight cache wrote {} entries, expected {}",
+                    self.written_entries, self.expected_entries
+                ),
+            ));
+        }
+
+        let table_offset = HEADER_SIZE as u64;
+        let total_bytes = self.cursor;
+        let table_checksum = fnv1a_bytes(&self.table);
+
+        let mut hdr = [0u8; HEADER_SIZE];
+        hdr[0..8].copy_from_slice(CACHE_MAGIC);
+        hdr[8..12].copy_from_slice(&CACHE_FORMAT_VERSION.to_le_bytes());
+        hdr[12..16].copy_from_slice(&quant_policy_code(self.target.quant_policy).to_le_bytes());
+        hdr[16..20].copy_from_slice(&self.target.backend_caps.to_le_bytes());
+        hdr[20..24].copy_from_slice(&(self.written_entries as u32).to_le_bytes());
+        hdr[24..32].copy_from_slice(&engine_version_hash().to_le_bytes());
+        hdr[32..40].copy_from_slice(&self.src_size.to_le_bytes());
+        hdr[40..48].copy_from_slice(&self.src_fp.to_le_bytes());
+        hdr[48..56].copy_from_slice(&table_offset.to_le_bytes());
+        hdr[56..64].copy_from_slice(&self.data_offset.to_le_bytes());
+        hdr[64..72].copy_from_slice(&total_bytes.to_le_bytes());
+        hdr[72..80].copy_from_slice(&table_checksum.to_le_bytes());
+        hdr[80..88].copy_from_slice(&self.payload_hash.to_le_bytes());
+        let header_checksum = fnv1a_bytes(&hdr[0..88]);
+        hdr[88..96].copy_from_slice(&header_checksum.to_le_bytes());
+
+        self.writer.flush()?;
+        let mut file = self.writer.get_ref().try_clone()?;
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&hdr)?;
+        file.write_all(&self.table)?;
+        file.sync_all()?;
+        drop(file);
+
+        std::fs::rename(&self.tmp_path, &self.target.cache_path)?;
+        self.committed = true;
+        #[cfg(unix)]
+        if let Some(parent) = self.target.cache_path.parent() {
+            let dir = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            if let Ok(d) = File::open(dir) {
+                let _ = d.sync_all();
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for WeightCacheBuilder {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.tmp_path);
+        }
     }
 }
 
@@ -720,7 +805,7 @@ mod tests {
     }
 
     #[test]
-    fn roundtrip_alignment_and_staleness_checks() {
+    fn roundtrip_alignment_payload_checksum_and_staleness_checks() {
         let dir = temp_dir("roundtrip");
         let src = dir.join("model.gguf");
         let cache = dir.join("model.gguf.wcache");
@@ -732,30 +817,34 @@ mod tests {
             &src,
             &cache,
             GpuQuantPolicy::HybridF16EncQ8Dec,
-            CAP_USE_F16 | CAP_VEC4_U32 | CAP_FIXED_PLANE,
+            CAPS_ALL_F16,
         );
 
-        let mut builder = WeightCacheBuilder::new(target.clone());
+        let mut builder = WeightCacheBuilder::create(target.clone(), 2).unwrap();
         let f16_bytes = vec![0xABu8; 64 * 32 * 2];
         let bias_bytes = vec![0x01u8; 64 * 4];
-        builder.push(
-            CachedWeightKind::PackedF16,
-            64,
-            32,
-            f16_bytes.clone(),
-            None,
-            Some(bias_bytes.clone()),
-        );
+        builder
+            .push_slice(
+                CachedWeightKind::PackedF16,
+                64,
+                32,
+                &f16_bytes,
+                None,
+                Some(&bias_bytes),
+            )
+            .unwrap();
         let q8_qs = vec![7u8; 32 * 64];
         let q8_scales = vec![0x3Fu8; 32 * 2 * 4];
-        builder.push(
-            CachedWeightKind::PackedQ8_0,
-            32,
-            64,
-            q8_qs.clone(),
-            Some(q8_scales.clone()),
-            None,
-        );
+        builder
+            .push_slice(
+                CachedWeightKind::PackedQ8_0,
+                32,
+                64,
+                &q8_qs,
+                Some(&q8_scales),
+                None,
+            )
+            .unwrap();
         builder.finish().unwrap();
 
         // Warm hit succeeds with 256-byte aligned offsets and exact byte equality.
@@ -777,6 +866,9 @@ mod tests {
         assert_eq!(s1, Some(q8_scales.as_slice()));
         assert!(b1.is_none());
 
+        let (p0_off, b0_off, s1_off) = (e0.primary_offset as usize, e0.bias_offset as usize, e1.secondary_offset as usize);
+        drop(mapped);
+
         // Policy mismatch rejected.
         let mut wrong_policy = target.clone();
         wrong_policy.quant_policy = GpuQuantPolicy::AllQ8_0;
@@ -787,21 +879,50 @@ mod tests {
         wrong_caps.backend_caps = 0;
         assert!(MappedWeightCache::open(&wrong_caps).is_none());
 
-        // Corruption rejected.
-        let mut raw = std::fs::read(&cache).unwrap();
-        let last = raw.len() - 1;
-        raw[0] ^= 0xff;
-        std::fs::write(&cache, &raw).unwrap();
-        assert!(MappedWeightCache::open(&target).is_none());
-        raw[0] ^= 0xff;
-        raw[last] ^= 0x01; // trailing pad byte is fine; corrupt entry table instead:
-        raw[HEADER_SIZE + 5] = 9;
-        std::fs::write(&cache, &raw).unwrap();
-        assert!(MappedWeightCache::open(&target).is_none());
+        // PackedF16 rejected under Bf16 policy or missing f16 caps.
+        let bad_entry = WeightCacheEntry {
+            entry_index: 0,
+            kind: CachedWeightKind::PackedF16,
+            has_bias: false,
+            out_features: 8,
+            in_features: 4, // not % 8!
+            primary_offset: 512,
+            primary_len: 64,
+            secondary_offset: 0,
+            secondary_len: 0,
+            bias_offset: 0,
+            bias_len: 0,
+        };
+        assert!(!bad_entry.validate_shape_and_bounds(512, 1024, GpuQuantPolicy::F16, CAPS_ALL_F16));
+        let ok_entry = WeightCacheEntry {
+            in_features: 8,
+            primary_len: 128,
+            ..bad_entry
+        };
+        assert!(!ok_entry.validate_shape_and_bounds(512, 1024, GpuQuantPolicy::Bf16, CAPS_ALL_F16));
+        assert!(!ok_entry.validate_shape_and_bounds(512, 1024, GpuQuantPolicy::F16, 0));
+
+        // Corruption inside header, entry table, primary weights, scales, and bias ALL rejected.
+        let good = std::fs::read(&cache).unwrap();
+        for (label, idx) in [
+            ("header", 0usize),
+            ("table", HEADER_SIZE + 5),
+            ("primary", p0_off + 3),
+            ("bias", b0_off + 1),
+            ("scales", s1_off + 2),
+        ] {
+            let mut bad = good.clone();
+            bad[idx] ^= 0x55;
+            std::fs::write(&cache, &bad).unwrap();
+            assert!(
+                MappedWeightCache::open(&target).is_none(),
+                "corruption in {label} (offset {idx}) must be rejected"
+            );
+        }
+        std::fs::write(&cache, &good).unwrap();
+        assert!(MappedWeightCache::open(&target).is_some());
 
         // Source mutation invalidates fingerprint.
-        builder_rewrite(&target);
-        assert!(MappedWeightCache::open(&target).is_some());
         model_bytes[0] ^= 0x01;
         std::fs::write(&src, &model_bytes).unwrap();
         assert!(MappedWeightCache::open(&target).is_none());
@@ -809,9 +930,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn builder_rewrite(target: &WeightCacheTarget) {
-        let mut b = WeightCacheBuilder::new(target.clone());
-        b.push(CachedWeightKind::F32, 4, 4, vec![0u8; 64], None, None);
-        b.finish().unwrap();
+    #[test]
+    fn builder_drop_cleans_temp_file_on_abort() {
+        let dir = temp_dir("abort");
+        let src = dir.join("m.gguf");
+        let cache = dir.join("m.gguf.wcache");
+        std::fs::write(&src, vec![1u8; 64]).unwrap();
+        let target = WeightCacheTarget::with_path(&src, &cache, GpuQuantPolicy::F16, CAPS_ALL_F16);
+        let builder = WeightCacheBuilder::create(target, 2).unwrap();
+        let tmp = builder.tmp_path.clone();
+        assert!(tmp.exists());
+        drop(builder);
+        assert!(!tmp.exists(), "aborted builder must clean temp file");
+        assert!(!cache.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

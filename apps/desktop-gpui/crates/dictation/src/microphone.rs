@@ -81,39 +81,103 @@ fn is_monitor_or_virtual_alias(name: &str) -> bool {
         )
 }
 
-/// Chooses the default input device index from `devices`, preferring a non-BT
-/// physical microphone when `avoid_bluetooth_hfp` is `true` and the system
-/// default is a Bluetooth HFP/HSP headset input.
+/// Chooses the default input device index from `devices`, preferring a concrete
+/// non-Bluetooth physical microphone when `avoid_bluetooth_hfp` is `true` and
+/// `default_is_bluetooth` is `true` (or the default device name matches
+/// [`is_bluetooth_hfp_name`]).
+///
+/// Never selects `.monitor` loopbacks or virtual sound-server aliases
+/// (`default`, `pulse`, `pipewire`, `jack`, `null`), which could silently loop
+/// back to the Bluetooth HFP source or record digital silence.
 ///
 /// Returns `(selected_index, avoided_bluetooth_device_name)`.
 pub fn select_default_device(
     devices: &[InputDevice],
     avoid_bluetooth_hfp: bool,
 ) -> Option<(usize, Option<String>)> {
+    select_default_device_with_override(devices, avoid_bluetooth_hfp, None)
+}
+
+/// Same as [`select_default_device`], accepting an external sound-server
+/// default source name (e.g. `pactl get-default-source` on Linux ALSA where
+/// CPAL only sees the `"default"` PCM alias).
+pub fn select_default_device_with_override(
+    devices: &[InputDevice],
+    avoid_bluetooth_hfp: bool,
+    resolved_default_source: Option<&str>,
+) -> Option<(usize, Option<String>)> {
     if devices.is_empty() {
         return None;
     }
     let default_idx = devices.iter().position(|d| d.is_default).unwrap_or(0);
     let default_dev = &devices[default_idx];
-    if !avoid_bluetooth_hfp || !is_bluetooth_hfp_name(&default_dev.name) {
+    if !avoid_bluetooth_hfp {
         return Some((default_idx, None));
     }
-    // Prefer a concrete non-BT, non-monitor physical microphone.
+    let bt_name = if is_bluetooth_hfp_name(&default_dev.name) {
+        Some(default_dev.name.clone())
+    } else if resolved_default_source.is_some_and(is_bluetooth_hfp_name) {
+        resolved_default_source.map(str::to_string)
+    } else {
+        None
+    };
+    let Some(avoided) = bt_name else {
+        return Some((default_idx, None));
+    };
+    // Only pick a concrete non-BT, non-monitor, non-alias physical microphone.
     if let Some(alt_idx) = devices
         .iter()
         .position(|d| !is_bluetooth_hfp_name(&d.name) && !is_monitor_or_virtual_alias(&d.name))
     {
-        return Some((alt_idx, Some(default_dev.name.clone())));
+        return Some((alt_idx, Some(avoided)));
     }
-    // Fall back to a non-BT sound-server alias (never a `.monitor` loopback).
-    if let Some(alt_idx) = devices
-        .iter()
-        .position(|d| !is_bluetooth_hfp_name(&d.name) && !d.name.to_ascii_lowercase().ends_with(".monitor"))
-    {
-        return Some((alt_idx, Some(default_dev.name.clone())));
-    }
-    // Only Bluetooth mic(s) available — keep the default so dictation still works.
+    // No concrete non-BT mic available — keep the default so dictation still works.
     Some((default_idx, None))
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_linux_default_source() -> Option<String> {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let mut child = Command::new("pactl")
+        .arg("get-default-source")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_millis(400);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut out = String::new();
+                if let Some(mut stdout) = child.stdout.take() {
+                    use std::io::Read;
+                    let _ = stdout.read_to_string(&mut out);
+                }
+                let trimmed = out.trim();
+                return (!trimmed.is_empty()).then(|| trimmed.to_string());
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn resolve_linux_default_source() -> Option<String> {
+    None
 }
 
 /// Why a take opened the device it did.
@@ -264,41 +328,66 @@ pub(crate) fn open_input_with_policy(
         },
     };
     let default_device = host.default_input_device();
-    let default_name = default_device
-        .as_ref()
-        .and_then(|d| d.description().map(input_device_name).ok());
+    let default_desc = default_device.as_ref().and_then(|d| d.description().ok());
+    let default_name = default_desc.clone().map(input_device_name);
+    let default_friendly = default_desc.as_ref().map(|d| d.name().to_string());
 
-    if avoid_bluetooth_hfp
-        && matches!(reason, RouteReason::FollowingDefault)
-        && default_name
+    if avoid_bluetooth_hfp && matches!(reason, RouteReason::FollowingDefault) {
+        let is_sound_server_alias = default_name
             .as_deref()
-            .is_some_and(is_bluetooth_hfp_name)
-    {
-        if let Ok(iter) = host.input_devices() {
-            let mut candidates: Vec<(cpal::Device, InputDevice)> = Vec::new();
-            for dev in iter {
-                if let Ok(desc) = dev.description() {
-                    let name = input_device_name(desc);
-                    candidates.push((
-                        dev,
-                        InputDevice {
-                            is_default: default_name.as_deref() == Some(name.as_str()),
-                            name,
+            .is_some_and(|n| matches!(n, "default" | "pulse" | "pipewire"));
+        let resolved_source = if is_sound_server_alias {
+            resolve_linux_default_source()
+        } else {
+            None
+        };
+        let default_is_bt = default_name.as_deref().is_some_and(is_bluetooth_hfp_name)
+            || default_friendly
+                .as_deref()
+                .is_some_and(is_bluetooth_hfp_name)
+            || resolved_source.as_deref().is_some_and(is_bluetooth_hfp_name);
+
+        if default_is_bt {
+            if let Ok(iter) = host.input_devices() {
+                let mut candidates: Vec<(cpal::Device, InputDevice)> = Vec::new();
+                for dev in iter {
+                    if let Ok(desc) = dev.description() {
+                        let friendly = desc.name().to_string();
+                        let name = input_device_name(desc);
+                        // Skip devices whose friendly description identifies them as BT HFP.
+                        if is_bluetooth_hfp_name(&friendly) {
+                            continue;
+                        }
+                        candidates.push((
+                            dev,
+                            InputDevice {
+                                is_default: default_name.as_deref() == Some(name.as_str()),
+                                name,
+                            },
+                        ));
+                    }
+                }
+                let infos: Vec<InputDevice> = candidates.iter().map(|(_, i)| i.clone()).collect();
+                let override_bt = resolved_source
+                    .as_deref()
+                    .filter(|s| is_bluetooth_hfp_name(s))
+                    .or(default_friendly
+                        .as_deref()
+                        .filter(|s| is_bluetooth_hfp_name(s)))
+                    .or(default_name.as_deref());
+                if let Some((idx, Some(avoided))) =
+                    select_default_device_with_override(&infos, true, override_bt)
+                {
+                    let (selected_dev, selected_info) = candidates.swap_remove(idx);
+                    return Ok((
+                        selected_dev,
+                        InputRoute {
+                            preferred: None,
+                            device: selected_info.name,
+                            reason: RouteReason::BluetoothAvoided { avoided },
                         },
                     ));
                 }
-            }
-            let infos: Vec<InputDevice> = candidates.iter().map(|(_, i)| i.clone()).collect();
-            if let Some((idx, Some(avoided))) = select_default_device(&infos, true) {
-                let (selected_dev, selected_info) = candidates.swap_remove(idx);
-                return Ok((
-                    selected_dev,
-                    InputRoute {
-                        preferred: None,
-                        device: selected_info.name,
-                        reason: RouteReason::BluetoothAvoided { avoided },
-                    },
-                ));
             }
         }
     }
@@ -740,6 +829,57 @@ mod tests {
         let (idx, avoided) = select_default_device(&bt_only, true).unwrap();
         assert_eq!(idx, 0);
         assert_eq!(avoided, None);
+
+        // Only BT + virtual aliases exist -> keep default rather than choosing "null" or looping back.
+        let alias_only = vec![
+            InputDevice {
+                name: "default".into(),
+                is_default: true,
+            },
+            InputDevice {
+                name: "null".into(),
+                is_default: false,
+            },
+            InputDevice {
+                name: "pipewire".into(),
+                is_default: false,
+            },
+        ];
+        let (idx, avoided) = select_default_device_with_override(
+            &alias_only,
+            true,
+            Some("bluez_input.AA_BB_CC.headset-head-unit"),
+        )
+        .unwrap();
+        assert_eq!(idx, 0);
+        assert_eq!(avoided, None);
+
+        // Resolved Linux sound-server BT source selects concrete physical non-BT mic.
+        let linux_devs = vec![
+            InputDevice {
+                name: "default".into(),
+                is_default: true,
+            },
+            InputDevice {
+                name: "null".into(),
+                is_default: false,
+            },
+            InputDevice {
+                name: "hw:CARD=USB,DEV=0".into(),
+                is_default: false,
+            },
+        ];
+        let (idx, avoided) = select_default_device_with_override(
+            &linux_devs,
+            true,
+            Some("bluez_input.AA_BB_CC.headset-head-unit"),
+        )
+        .unwrap();
+        assert_eq!(idx, 2);
+        assert_eq!(
+            avoided.as_deref(),
+            Some("bluez_input.AA_BB_CC.headset-head-unit")
+        );
 
         // Notice explains why BT was skipped.
         let r = InputRoute {

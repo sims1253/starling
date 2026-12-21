@@ -51,7 +51,7 @@ fn main() {
     let mut opt_mode: Option<String> = None;
     let mut opt_tier: Option<CleanupTier> = None;
     let mut opt_offset: usize = 0;
-    let mut opt_limit: usize = 25;
+    let mut opt_limit: Option<usize> = None;
 
     let set_flag = |slot: &mut Option<ResidentCommand>, cmd: ResidentCommand, name: &str| {
         if slot.is_some() {
@@ -86,7 +86,7 @@ fn main() {
             }
             "--limit" => {
                 let raw = args.next().unwrap_or_else(|| die("--limit requires a number"));
-                opt_limit = raw.parse().unwrap_or_else(|_| die(&format!("invalid --limit {raw:?}")));
+                opt_limit = Some(raw.parse().unwrap_or_else(|_| die(&format!("invalid --limit {raw:?}"))));
             }
             "--toggle" => set_flag(&mut flag_cmd, ResidentCommand::Toggle, "--toggle"),
             "--start" => set_flag(&mut flag_cmd, ResidentCommand::Start, "--start"),
@@ -177,7 +177,7 @@ fn main() {
             Some("unload-model") => ResidentCommand::UnloadModel,
             Some("history") => ResidentCommand::ListHistory {
                 offset: opt_offset,
-                limit: opt_limit,
+                limit: opt_limit.unwrap_or(25),
             },
             Some("get-take") => {
                 let capture_id = positional.get(1).unwrap_or_else(|| die("`get-take` requires a capture id"));
@@ -198,7 +198,8 @@ fn main() {
                     .map(PathBuf::from)
                     .unwrap_or_else(|| PathBuf::from("."));
                 let opts = starling_dictation::vocab_miner::VocabMineOptions {
-                    max_suggestions: opt_limit,
+                    max_suggestions: opt_limit
+                        .unwrap_or(starling_dictation::vocab_miner::DEFAULT_MAX_SUGGESTIONS),
                     ..Default::default()
                 };
                 match starling_dictation::vocab_miner::mine_repo_vocab(&target, &opts) {

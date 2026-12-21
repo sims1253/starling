@@ -48,7 +48,7 @@ USAGE:
               [--theme <dark|light|high-contrast>] [--mode <name>]
               [--hotkey <spec>] [--no-hotkeys] [--idle-evict-secs <secs>]
               [--allow-unverified] [--preview-lifecycle]
-              [--probe-gpu] [--export-schema] [--help] [--version]",
+              [--probe-gpu [--backend <name>]] [--export-schema] [--help] [--version]",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -67,6 +67,7 @@ fn main() {
     let mut allow_unverified = false;
     let mut preview_lifecycle = false;
     let mut probe_gpu = false;
+    let mut probe_backend: Option<String> = None;
     let mut export_schema = false;
 
     let mut args = std::env::args().skip(1);
@@ -125,6 +126,13 @@ fn main() {
             "--allow-unverified" => allow_unverified = true,
             "--preview-lifecycle" => preview_lifecycle = true,
             "--probe-gpu" => probe_gpu = true,
+            "--backend" => {
+                let Some(val) = args.next() else {
+                    eprintln!("starlingd: --backend requires a backend name");
+                    std::process::exit(2);
+                };
+                probe_backend = Some(val);
+            }
             "--export-schema" => export_schema = true,
             "--help" | "-h" => {
                 print_help();
@@ -142,12 +150,33 @@ fn main() {
     }
 
     if probe_gpu {
-        let report = starling_resident::gpu_probe::run_in_process_probe();
+        use std::io::Write;
+        let pref = match probe_backend.as_deref() {
+            None => None,
+            Some(raw) => match starling_resident::models::BackendPreference::parse(raw) {
+                Some(p) => Some(p),
+                None => {
+                    let report = starling_resident::gpu_probe::GpuProbeReport::fallback(format!(
+                        "unknown backend {raw:?}"
+                    ));
+                    println!(
+                        "{}",
+                        serde_json::to_string(&report).expect("valid gpu probe json")
+                    );
+                    let _ = std::io::stdout().flush();
+                    std::process::exit(2);
+                }
+            },
+        };
+        let report = starling_resident::gpu_probe::run_in_process_probe(pref);
         println!(
             "{}",
             serde_json::to_string(&report).expect("valid gpu probe json")
         );
-        return;
+        let _ = std::io::stdout().flush();
+        // Exit immediately so buggy Vulkan/wgpu `atexit` destructors cannot
+        // segfault after a successful probe.
+        std::process::exit(0);
     }
 
     if export_schema {

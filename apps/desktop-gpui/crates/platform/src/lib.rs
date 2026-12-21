@@ -52,9 +52,9 @@ pub use delivery::{
     CAPTURE_BUDGET, LOCATE_BUDGET, READ_BUDGET,
 };
 pub use ducking::{
-    db_to_linear, default_mixer, duck_curve_volumes, recover_ducking, scale_pa_volume,
-    smootherstep, AudioMixer, MediaDuckSession, MediaStream, NoopMixer, DEFAULT_DUCK_DB,
-    DUCK_DOWN_DURATION, DUCK_RESTORE_FILENAME, DUCK_UP_DURATION, PA_VOLUME_NORM,
+    db_to_linear, db_to_pa_factor, default_mixer, duck_curve_volumes, recover_ducking,
+    scale_pa_volume, smootherstep, AudioMixer, DuckController, MediaStream, NoopMixer,
+    DEFAULT_DUCK_DB, DUCK_DOWN_DURATION, DUCK_RESTORE_FILENAME, DUCK_UP_DURATION, PA_VOLUME_NORM,
 };
 pub use portal::{PortalKeys, PortalShortcuts, PortalSignal, PortalStatus, APP_ID};
 pub use shortcut::{

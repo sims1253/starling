@@ -142,20 +142,22 @@ impl GpuWeight {
         };
 
         let mut cache_builder = cache_builder;
-        let record = |cb: &mut Option<&mut super::weight_cache::WeightCacheBuilder>,
-                      ckind: super::weight_cache::CachedWeightKind,
-                      primary: &[u8],
-                      secondary: Option<&[u8]>,
-                      bias: Option<&[f32]>| {
-            if let Some(builder) = cb.as_deref_mut() {
-                builder.push(
+        let mut record = |ckind: super::weight_cache::CachedWeightKind,
+                          primary: &[u8],
+                          secondary: Option<&[u8]>,
+                          bias: Option<&[f32]>| {
+            if let Some(builder) = cache_builder.as_deref_mut() {
+                if let Err(err) = builder.push_slice(
                     ckind,
                     out_features,
                     in_features,
-                    primary.to_vec(),
-                    secondary.map(|s| s.to_vec()),
-                    bias.map(|b| f32::as_bytes(b).to_vec()),
-                );
+                    primary,
+                    secondary,
+                    bias.map(f32::as_bytes),
+                ) {
+                    eprintln!("starling-engine: disabling GPU weight cache write ({err})");
+                    cache_builder = None;
+                }
             }
         };
 
@@ -177,7 +179,6 @@ impl GpuWeight {
                 let qs_bytes = u32::as_bytes(&packed);
                 let scale_bytes = f32::as_bytes(scales);
                 record(
-                    &mut cache_builder,
                     super::weight_cache::CachedWeightKind::PackedQ8_0,
                     qs_bytes,
                     Some(scale_bytes),
@@ -192,7 +193,6 @@ impl GpuWeight {
                 if let Some(packed) = pack_bf16_as_f16(v) {
                     let bytes = u32::as_bytes(&packed);
                     record(
-                        &mut cache_builder,
                         super::weight_cache::CachedWeightKind::PackedF16,
                         bytes,
                         None,
@@ -206,7 +206,6 @@ impl GpuWeight {
                     }
                     let bytes = u32::as_bytes(&packed);
                     record(
-                        &mut cache_builder,
                         super::weight_cache::CachedWeightKind::PackedBf16,
                         bytes,
                         None,
@@ -222,7 +221,6 @@ impl GpuWeight {
                 }
                 let bytes = u32::as_bytes(&packed);
                 record(
-                    &mut cache_builder,
                     super::weight_cache::CachedWeightKind::PackedF16,
                     bytes,
                     None,
@@ -233,7 +231,6 @@ impl GpuWeight {
             PackedWeightData::F32(v) => {
                 let bytes = f32::as_bytes(v);
                 record(
-                    &mut cache_builder,
                     super::weight_cache::CachedWeightKind::F32,
                     bytes,
                     None,
@@ -248,7 +245,6 @@ impl GpuWeight {
                 }
                 let bytes = u32::as_bytes(&packed);
                 record(
-                    &mut cache_builder,
                     super::weight_cache::CachedWeightKind::PackedBf16,
                     bytes,
                     None,
@@ -268,7 +264,6 @@ impl GpuWeight {
                 let qs_bytes = u32::as_bytes(&packed);
                 let scale_bytes = f32::as_bytes(scales);
                 record(
-                    &mut cache_builder,
                     super::weight_cache::CachedWeightKind::PackedQ8_0,
                     qs_bytes,
                     Some(scale_bytes),
@@ -284,7 +279,6 @@ impl GpuWeight {
                 let f = w.to_f32_row_major()?;
                 let bytes = f32::as_bytes(&f);
                 record(
-                    &mut cache_builder,
                     super::weight_cache::CachedWeightKind::F32,
                     bytes,
                     None,
@@ -3263,6 +3257,7 @@ pub struct GpuCohere2Session {
     client: Client,
     device_name: String,
     quant_policy: GpuQuantPolicy,
+    loaded_from_cache: bool,
     subsampler: GpuSubsampler,
     enc_layers: Vec<GpuEncLayer>,
     enc_final_norm: Handle,
@@ -3348,44 +3343,90 @@ impl GpuCohere2Session {
             ));
         }
 
+        // Enumerate the exact upload sequence once so cache count and upfront
+        // validation can never drift from the actual layer uploads.
+        let mut expected_slots: Vec<(&LinearWeight, bool)> =
+            Vec::with_capacity(3 + encoder.layers.len() * 12 + decoder.layers.len() * 11);
+        expected_slots.push((&encoder.subsampler.out, false));
+        for l in &encoder.layers {
+            expected_slots.extend([
+                (&l.ffn1.gate, false),
+                (&l.ffn1.up, false),
+                (&l.ffn1.down, false),
+                (&l.attn.q, false),
+                (&l.attn.k, false),
+                (&l.attn.v, false),
+                (&l.attn.o, false),
+                (&l.conv.pw1, false),
+                (&l.conv.pw2, false),
+                (&l.ffn2.gate, false),
+                (&l.ffn2.up, false),
+                (&l.ffn2.down, false),
+            ]);
+        }
+        for l in &decoder.layers {
+            expected_slots.extend([
+                (&l.self_q, true),
+                (&l.self_k, true),
+                (&l.self_v, true),
+                (&l.self_o, true),
+                (&l.cross_q, true),
+                (&l.cross_k, true),
+                (&l.cross_v, true),
+                (&l.cross_o, true),
+                (&l.ffn_gate, true),
+                (&l.ffn_up, true),
+                (&l.ffn_down, true),
+            ]);
+        }
+        expected_slots.push((projector, false));
+        expected_slots.push((&decoder.embed, true));
+
         let caps = Self::backend_caps(&client);
         let cache_target = cache_source.and_then(|src| {
             super::weight_cache::WeightCacheTarget::for_source(src, policy, caps)
         });
-        let expected_entries = 1 + encoder.layers.len() * 13 + 1 + decoder.layers.len() * 11 + 1;
         let mapped_cache = cache_target
             .as_ref()
             .and_then(super::weight_cache::MappedWeightCache::open)
-            .filter(|m| m.entry_count() == expected_entries);
+            .filter(|m| {
+                m.entry_count() == expected_slots.len()
+                    && expected_slots.iter().enumerate().all(|(idx, (w, _))| {
+                        m.entry(idx).is_some_and(|e| {
+                            e.out_features as usize == w.out_features()
+                                && e.in_features as usize == w.in_features()
+                                && e.has_bias == w.bias().is_some()
+                        })
+                    })
+            });
         let mut cache_cursor = 0usize;
         let mut cache_builder = if mapped_cache.is_none() {
-            cache_target
-                .clone()
-                .map(super::weight_cache::WeightCacheBuilder::new)
+            cache_target.clone().and_then(|target| {
+                match super::weight_cache::WeightCacheBuilder::create(target, expected_slots.len())
+                {
+                    Ok(b) => Some(b),
+                    Err(err) => {
+                        eprintln!("starling-engine: failed to create GPU weight cache ({err})");
+                        None
+                    }
+                }
+            })
         } else {
             None
         };
-        let mut cache_hit = mapped_cache.is_some();
+        let used_cache = mapped_cache.is_some();
 
         let mut upload_w = |w: &LinearWeight, is_decoder: bool| -> Result<GpuWeight> {
             let idx = cache_cursor;
             cache_cursor += 1;
-            if cache_hit {
-                if let Some(mapped) = mapped_cache.as_ref() {
-                    if let Some((entry, primary, secondary, bias)) = mapped.get(idx) {
-                        if entry.out_features as usize == w.out_features()
-                            && entry.in_features as usize == w.in_features()
-                            && entry.has_bias == w.bias().is_some()
-                        {
-                            if let Some(gw) = GpuWeight::upload_from_cache_entry(
-                                &client, entry, primary, secondary, bias,
-                            ) {
-                                return Ok(gw);
-                            }
-                        }
-                    }
-                }
-                cache_hit = false;
+            if let Some(mapped) = mapped_cache.as_ref() {
+                let (entry, primary, secondary, bias) = mapped.get(idx).ok_or_else(|| {
+                    EngineError::InvalidInput("validated weight cache entry missing".into())
+                })?;
+                return GpuWeight::upload_from_cache_entry(&client, entry, primary, secondary, bias)
+                    .ok_or_else(|| {
+                        EngineError::InvalidInput("validated weight cache entry malformed".into())
+                    });
             }
             GpuWeight::upload_with_cache(&client, w, policy, is_decoder, cache_builder.as_mut())
         };
@@ -3502,9 +3543,12 @@ impl GpuCohere2Session {
         let proj = upload_w(projector, false)?;
         let dec_embed = upload_w(&decoder.embed, true)?;
         drop(upload_w);
-        if let Some(builder) = cache_builder {
-            if let Err(err) = builder.finish() {
-                eprintln!("starling-engine: failed to write GPU weight cache ({err})");
+        debug_assert_eq!(cache_cursor, expected_slots.len());
+        if !used_cache {
+            if let Some(builder) = cache_builder {
+                if let Err(err) = builder.finish() {
+                    eprintln!("starling-engine: failed to write GPU weight cache ({err})");
+                }
             }
         }
         Ok(Self {
@@ -3514,6 +3558,7 @@ impl GpuCohere2Session {
             projector: proj,
             dec_embed,
             quant_policy: policy,
+            loaded_from_cache: used_cache,
             dec_final_norm: up_f32(&decoder.final_norm),
             enc_layers,
             dec_layers,
@@ -3549,6 +3594,11 @@ impl GpuCohere2Session {
 
     pub fn quant_policy(&self) -> GpuQuantPolicy {
         self.quant_policy
+    }
+
+    /// Returns `true` when GPU weights were streamed from the mmap'd sidecar cache.
+    pub fn loaded_from_cache(&self) -> bool {
+        self.loaded_from_cache
     }
 
     /// Runs the 3-stage ConvSubsampler entirely on GPU, keeping output `h: [t_enc, H_enc]`

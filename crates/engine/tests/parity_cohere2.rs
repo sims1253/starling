@@ -1232,15 +1232,24 @@ fn real_cohere2_nano_weight_cache_cold_vs_warm_and_parity() {
         Cohere2Model::load_hf_snapshot_with_preference(&snapshot, BackendPreference::Gpu)
             .expect("cold load gpu");
     let cold_load_s = t_cold.elapsed().as_secs_f64();
+    assert!(!cold_model.loaded_gpu_cache(), "cold load must miss cache");
     let cold_tx = cold_model
         .transcribe(&pcm, &opts, &CancelToken::new())
         .expect("cold transcribe");
     let device = cold_model.active_device_name().to_owned();
+    let quant_policy = cold_model
+        .active_gpu_quant_policy()
+        .unwrap_or(GpuQuantPolicy::HybridF16EncQ8Dec);
     drop(cold_model);
 
-    let cache_path =
-        starling_engine::backend::weight_cache::default_cache_path(&snapshot.join("model.safetensors"));
-    let cache_mb = std::fs::metadata(&cache_path)
+    let cache_files: Vec<_> = std::fs::read_dir(&cache_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("wcache"))
+        .collect();
+    assert_eq!(cache_files.len(), 1, "expected 1 .wcache file for {quant_policy:?}, got {cache_files:?}");
+    let cache_mb = std::fs::metadata(&cache_files[0])
         .expect("cache file should exist after cold load")
         .len() as f64
         / (1024.0 * 1024.0);
@@ -1250,6 +1259,7 @@ fn real_cohere2_nano_weight_cache_cold_vs_warm_and_parity() {
         Cohere2Model::load_hf_snapshot_with_preference(&snapshot, BackendPreference::Gpu)
             .expect("warm load gpu");
     let warm1_load_s = t_warm1.elapsed().as_secs_f64();
+    assert!(warm_model.loaded_gpu_cache(), "warm1 load MUST hit mmap cache");
     let warm_tx = warm_model
         .transcribe(&pcm, &opts, &CancelToken::new())
         .expect("warm transcribe");
@@ -1260,10 +1270,12 @@ fn real_cohere2_nano_weight_cache_cold_vs_warm_and_parity() {
         Cohere2Model::load_hf_snapshot_with_preference(&snapshot, BackendPreference::Gpu)
             .expect("warm load gpu 2");
     let warm2_load_s = t_warm2.elapsed().as_secs_f64();
+    assert!(warm_model2.loaded_gpu_cache(), "warm2 load MUST hit mmap cache");
     drop(warm_model2);
 
     eprintln!(
-        "[WCACHE {device}] cache={cache_mb:.1}MB base={base_load_s:.3}s cold_write={cold_load_s:.3}s warm1={warm1_load_s:.3}s warm2={warm2_load_s:.3}s base/warm2={:.2}x cold_text={:?} warm_text={:?}",
+        "[WCACHE {device}] cache={cache_mb:.1}MB base={base_load_s:.3}s cold_write={cold_load_s:.3}s warm1={warm1_load_s:.3}s warm2={warm2_load_s:.3}s base/warm1={:.2}x base/warm2={:.2}x cold_text={:?} warm_text={:?}",
+        base_load_s / warm1_load_s,
         base_load_s / warm2_load_s,
         cold_tx.text,
         warm_tx.text

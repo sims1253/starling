@@ -7889,6 +7889,7 @@ dependencies = [
  "core-graphics",
  "dirs 7.0.0",
  "global-hotkey",
+ "libc",
  "log",
  "serde",
  "serde_json",

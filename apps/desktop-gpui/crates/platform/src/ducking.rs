@@ -1,21 +1,25 @@
-//! dB-space smootherstep media ducking with manual-override detection and
-//! crash recovery (`duck-restore.json`).
+//! dB-space smootherstep media ducking with manual-override detection,
+//! serialized rapid-take coordination, and crash recovery (`duck-restore.json`).
 //!
 //! When recording starts (opt-in via `duckMediaDuringRecording`), active
-//! non-Starling media streams are attenuated by `-15 dB` (configurable) in
-//! decibel space along a Ken Perlin smootherstep S-curve
-//! (`6t^5 - 15t^4 + 10t^3`), ramping down in ~0.3 s and back up in ~1.2 s.
+//! non-Starling media streams are attenuated by `-15 dB` (configurable) along
+//! a Ken Perlin smootherstep S-curve (`6t^5 - 15t^4 + 10t^3`), ramping down in
+//! ~0.3 s and back up in ~1.2 s.
+//!
+//! PulseAudio / PipeWire `pa_volume_t` is cubic in amplitude
+//! (`linear = (vol / 65536)^3`, i.e. `dB = 60 * log10(vol / 65536)`), so a
+//! `db` attenuation scales raw `pa_volume_t` by `10^(db / 60)`.
 //!
 //! If the user adjusts a stream's volume manually mid-dictation, Starling
 //! stops modifying that stream so the user's change always wins. Original
-//! volumes are persisted atomically to `<data_dir>/duck-restore.json` so a
-//! daemon crash recovers media volumes cleanly on the next startup.
-//!
-//! On platforms or environments without PipeWire/PulseAudio (`pactl`), all
-//! operations degrade cleanly to no-ops.
+//! volumes and stream identity are persisted atomically to
+//! `<data_dir>/duck-restore.json` so a daemon crash recovers media volumes
+//! cleanly on the next startup. Unresolved entries are retained when the mixer
+//! is unavailable or a read/write fails.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -37,7 +41,10 @@ pub const DUCK_RESTORE_FILENAME: &str = "duck-restore.json";
 /// (~0.1% of nominal volume, tolerates PulseAudio rounding).
 const USER_CHANGE_TOLERANCE: u32 = 64;
 const RAMP_STEP_INTERVAL: Duration = Duration::from_millis(20);
-const RESTORE_FORMAT_VERSION: u32 = 1;
+const PACTL_TIMEOUT: Duration = Duration::from_millis(500);
+const RESTORE_FORMAT_VERSION: u32 = 2;
+
+static TMP_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// Ken Perlin smootherstep S-curve: `6t^5 - 15t^4 + 10t^3` for `t` clamped to `[0, 1]`.
 #[inline]
@@ -52,10 +59,18 @@ pub fn db_to_linear(db: f64) -> f64 {
     10.0f64.powf(db / 20.0)
 }
 
-/// Scales a raw PulseAudio channel volume by `attenuation_db` in dB space.
+/// Converts decibels to a PulseAudio/PipeWire cubic `pa_volume_t` multiplier
+/// (`10^(db / 60)`, matching `pa_sw_volume_from_dB`).
+#[inline]
+pub fn db_to_pa_factor(db: f64) -> f64 {
+    10.0f64.powf(db / 60.0)
+}
+
+/// Scales a raw PulseAudio/PipeWire `pa_volume_t` channel value by
+/// `attenuation_db` using PulseAudio's cubic dB curve (`10^(db / 60)`).
 #[inline]
 pub fn scale_pa_volume(original: u32, attenuation_db: f64) -> u32 {
-    let scaled = (original as f64 * db_to_linear(attenuation_db)).round();
+    let scaled = (original as f64 * db_to_pa_factor(attenuation_db)).round();
     scaled.clamp(0.0, u32::MAX as f64) as u32
 }
 
@@ -82,6 +97,29 @@ impl MediaStream {
     pub fn is_starling(&self) -> bool {
         let matches = |s: &str| s.to_ascii_lowercase().contains("starling");
         matches(&self.app_name) || matches(&self.binary) || matches(&self.name)
+    }
+
+    /// Stable human/app identity used alongside numeric stream ID during crash recovery
+    /// to avoid restoring an unrelated process that reused a sink-input index.
+    pub fn identity_key(&self) -> String {
+        let app = self.app_name.trim().to_ascii_lowercase();
+        let bin = self.binary.trim().to_ascii_lowercase();
+        if !app.is_empty() || !bin.is_empty() {
+            format!("{app}|{bin}")
+        } else {
+            self.name.trim().to_ascii_lowercase()
+        }
+    }
+
+    /// Human-readable display label.
+    pub fn display_name(&self) -> String {
+        if !self.app_name.is_empty() {
+            self.app_name.clone()
+        } else if !self.binary.is_empty() {
+            self.binary.clone()
+        } else {
+            self.name.clone()
+        }
     }
 }
 
@@ -124,8 +162,99 @@ pub fn default_mixer() -> Arc<dyn AudioMixer> {
     Arc::new(NoopMixer)
 }
 
-/// Linux PipeWire/PulseAudio mixer backed by `pactl -f json list sink-inputs`
-/// and `pactl set-sink-input-volume`.
+#[cfg(target_os = "linux")]
+fn run_pactl_bounded(mut cmd: std::process::Command, timeout: Duration) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let mut child = cmd.spawn().map_err(|e| format!("failed to run pactl: {e}"))?;
+    let mut stdout_pipe = child.stdout.take();
+    #[cfg(unix)]
+    if let Some(ref f) = stdout_pipe {
+        use std::os::unix::io::AsRawFd;
+        unsafe {
+            let flags = libc::fcntl(f.as_raw_fd(), libc::F_GETFL);
+            if flags >= 0 {
+                let _ = libc::fcntl(f.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+    }
+
+    let deadline = Instant::now() + timeout;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut eof = stdout_pipe.is_none();
+    const MAX_OUT: usize = 512 * 1024;
+
+    loop {
+        if let Some(ref mut out) = stdout_pipe {
+            loop {
+                match out.read(&mut chunk) {
+                    Ok(0) => {
+                        eof = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        if buf.len() + n <= MAX_OUT {
+                            buf.extend_from_slice(&chunk[..n]);
+                        } else {
+                            break;
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        eof = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !eof {
+                    if let Some(ref mut out) = stdout_pipe {
+                        while let Ok(n) = out.read(&mut chunk) {
+                            if n == 0 || buf.len() + n > MAX_OUT {
+                                break;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                        }
+                    }
+                }
+                return if status.success() {
+                    Ok(buf)
+                } else {
+                    Err(format!("pactl exited with {status}"))
+                };
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    #[cfg(unix)]
+                    unsafe {
+                        let _ = libc::kill(-(child.id() as i32), libc::SIGKILL);
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("pactl timed out after {}ms", timeout.as_millis()));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => return Err(format!("pactl wait failed: {err}")),
+        }
+    }
+}
+
+/// Linux PipeWire/PulseAudio mixer backed by bounded `pactl` invocations.
 #[cfg(target_os = "linux")]
 pub struct PactlMixer {
     available: bool,
@@ -141,12 +270,9 @@ impl Default for PactlMixer {
 #[cfg(target_os = "linux")]
 impl PactlMixer {
     pub fn new() -> Self {
-        let available = std::process::Command::new("pactl")
-            .arg("--version")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
+        let mut cmd = std::process::Command::new("pactl");
+        cmd.arg("--version");
+        let available = run_pactl_bounded(cmd, PACTL_TIMEOUT).is_ok();
         Self { available }
     }
 }
@@ -155,21 +281,19 @@ impl PactlMixer {
 impl AudioMixer for PactlMixer {
     fn list_streams(&self) -> Result<Vec<MediaStream>, String> {
         if !self.available {
-            return Ok(Vec::new());
+            return Err("pactl unavailable".to_string());
         }
-        let out = std::process::Command::new("pactl")
-            .args(["-f", "json", "list", "sink-inputs"])
-            .stderr(std::process::Stdio::null())
-            .output()
-            .map_err(|e| format!("failed to run pactl: {e}"))?;
-        if !out.status.success() {
-            return Err("pactl list sink-inputs exited non-zero".to_string());
-        }
-        parse_pactl_sink_inputs(&out.stdout)
+        let mut cmd = std::process::Command::new("pactl");
+        cmd.args(["-f", "json", "list", "sink-inputs"]);
+        let out = run_pactl_bounded(cmd, PACTL_TIMEOUT)?;
+        parse_pactl_sink_inputs(&out)
     }
 
     fn set_stream_volume(&self, id: u32, channel_volumes: &[u32]) -> Result<(), String> {
-        if !self.available || channel_volumes.is_empty() {
+        if !self.available {
+            return Err("pactl unavailable".to_string());
+        }
+        if channel_volumes.is_empty() {
             return Ok(());
         }
         let mut cmd = std::process::Command::new("pactl");
@@ -177,14 +301,7 @@ impl AudioMixer for PactlMixer {
         for &v in channel_volumes {
             cmd.arg(v.to_string());
         }
-        let status = cmd
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map_err(|e| format!("failed to run pactl set-sink-input-volume: {e}"))?;
-        if !status.success() {
-            return Err(format!("pactl set-sink-input-volume failed for stream {id}"));
-        }
+        run_pactl_bounded(cmd, PACTL_TIMEOUT)?;
         Ok(())
     }
 
@@ -272,6 +389,8 @@ pub fn parse_pactl_sink_inputs(json_bytes: &[u8]) -> Result<Vec<MediaStream>, St
 struct PersistedDuckStream {
     id: u32,
     name: String,
+    #[serde(default)]
+    identity: String,
     original_volumes: Vec<u32>,
     last_written_volumes: Vec<u32>,
 }
@@ -294,7 +413,7 @@ fn restore_path(data_dir: &Path) -> PathBuf {
     data_dir.join(DUCK_RESTORE_FILENAME)
 }
 
-fn save_restore_state(data_dir: &Path, state: &DuckRestoreState) -> Result<(), String> {
+fn save_restore_state(data_dir: &Path, state: &DuckRestoreState, sync: bool) -> Result<(), String> {
     if state.streams.is_empty() {
         let _ = std::fs::remove_file(restore_path(data_dir));
         return Ok(());
@@ -302,17 +421,22 @@ fn save_restore_state(data_dir: &Path, state: &DuckRestoreState) -> Result<(), S
     std::fs::create_dir_all(data_dir)
         .map_err(|e| format!("failed to create {}: {e}", data_dir.display()))?;
     let path = restore_path(data_dir);
+    let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
     let tmp = data_dir.join(format!(
-        "{DUCK_RESTORE_FILENAME}.{}.tmp",
+        "{DUCK_RESTORE_FILENAME}.{}.{nonce}.tmp",
         std::process::id()
     ));
     let bytes = serde_json::to_vec_pretty(state)
         .map_err(|e| format!("failed to serialize duck restore state: {e}"))?;
     let write_res = (|| -> std::io::Result<()> {
-        use std::io::Write;
-        let mut f = std::fs::File::create(&tmp)?;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
         f.write_all(&bytes)?;
-        f.sync_all()?;
+        if sync {
+            f.sync_all()?;
+        }
         drop(f);
         std::fs::rename(&tmp, &path)?;
         Ok(())
@@ -326,9 +450,11 @@ fn save_restore_state(data_dir: &Path, state: &DuckRestoreState) -> Result<(), S
 
 /// Recovers any media volumes left attenuated by a previous `starlingd` crash.
 ///
-/// Only restores streams whose current volume still matches the last ducked
-/// volume written by Starling (so manual user adjustments are preserved).
-/// Removes `duck-restore.json` once processed. Returns the number of streams restored.
+/// Only restores streams matching both numeric `id` and app `identity` whose
+/// current volume still matches `last_written_volumes` (preserving manual user
+/// changes and avoiding clobbering reused IDs). Unresolved entries are **kept**
+/// in `duck-restore.json` when the mixer is unavailable, listing fails, or a
+/// volume write fails.
 pub fn recover_ducking(data_dir: &Path, mixer: &dyn AudioMixer) -> usize {
     let path = restore_path(data_dir);
     let Ok(bytes) = std::fs::read(&path) else {
@@ -337,324 +463,455 @@ pub fn recover_ducking(data_dir: &Path, mixer: &dyn AudioMixer) -> usize {
     let parsed: DuckRestoreState = match serde_json::from_slice::<DuckRestoreState>(&bytes) {
         Ok(s) if s.version == RESTORE_FORMAT_VERSION => s,
         _ => {
+            // Unrecognized/corrupt schema: remove so startup doesn't loop on garbage.
             let _ = std::fs::remove_file(&path);
             return 0;
         }
     };
+    if !mixer.is_available() {
+        // Keep recovery journal intact until a mixer becomes available.
+        return 0;
+    }
+    let Ok(live) = mixer.list_streams() else {
+        // Keep recovery journal intact for retry on transient listing failure.
+        return 0;
+    };
+
     let mut restored = 0usize;
-    if mixer.is_available() {
-        if let Ok(live) = mixer.list_streams() {
-            for entry in &parsed.streams {
-                if let Some(stream) = live.iter().find(|s| s.id == entry.id) {
-                    if volumes_close(
-                        &stream.channel_volumes,
-                        &entry.last_written_volumes,
-                        USER_CHANGE_TOLERANCE,
-                    ) {
-                        if mixer
-                            .set_stream_volume(entry.id, &entry.original_volumes)
-                            .is_ok()
-                        {
-                            restored += 1;
-                        }
-                    }
-                }
-            }
+    let mut unresolved: Vec<PersistedDuckStream> = Vec::new();
+    for entry in parsed.streams {
+        let Some(stream) = live.iter().find(|s| s.id == entry.id) else {
+            // Confirmed absent from live stream list — drop.
+            continue;
+        };
+        if !entry.identity.is_empty() && stream.identity_key() != entry.identity {
+            // Reused numeric ID belongs to a different application — drop.
+            continue;
+        }
+        if !volumes_close(
+            &stream.channel_volumes,
+            &entry.last_written_volumes,
+            USER_CHANGE_TOLERANCE,
+        ) {
+            // User changed volume manually — preserve user choice and drop.
+            continue;
+        }
+        if stream.channel_volumes == entry.original_volumes {
+            continue;
+        }
+        match mixer.set_stream_volume(entry.id, &entry.original_volumes) {
+            Ok(()) => restored += 1,
+            Err(_) => unresolved.push(entry),
         }
     }
-    let _ = std::fs::remove_file(&path);
+
+    if unresolved.is_empty() {
+        let _ = std::fs::remove_file(&path);
+    } else {
+        let _ = save_restore_state(
+            data_dir,
+            &DuckRestoreState {
+                version: RESTORE_FORMAT_VERSION,
+                streams: unresolved,
+            },
+            true,
+        );
+    }
     restored
 }
 
+#[derive(Clone)]
 struct TrackedStream {
     id: u32,
     name: String,
+    identity: String,
     original_volumes: Vec<u32>,
     last_written_volumes: Vec<u32>,
     user_adjusted: bool,
     gone: bool,
+    restore_failed: bool,
 }
 
 impl TrackedStream {
+    fn needs_restore(&self) -> bool {
+        !self.user_adjusted && !self.gone && self.last_written_volumes != self.original_volumes
+    }
+
     fn to_persisted(&self) -> Option<PersistedDuckStream> {
         if self.user_adjusted || self.gone {
+            return None;
+        }
+        if self.last_written_volumes == self.original_volumes && !self.restore_failed {
             return None;
         }
         Some(PersistedDuckStream {
             id: self.id,
             name: self.name.clone(),
+            identity: self.identity.clone(),
             original_volumes: self.original_volumes.clone(),
             last_written_volumes: self.last_written_volumes.clone(),
         })
     }
 }
 
-struct DuckShared {
+struct DuckState {
     streams: Vec<TrackedStream>,
     current_db: f64,
+    active_ramp: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
 }
 
-/// Active media ducking session. Restores streams smoothly on [`MediaDuckSession::restore`]
-/// or drop.
-pub struct MediaDuckSession {
+/// Daemon-owned serialized controller for media ducking.
+///
+/// Prevents overlapping ramp-down/ramp-up workers across back-to-back takes:
+/// starting a new take cancels any in-flight restore ramp and retains the
+/// surviving `original_volumes` baseline so playback is never permanently lowered.
+pub struct DuckController {
     data_dir: PathBuf,
     mixer: Arc<dyn AudioMixer>,
-    shared: Arc<Mutex<DuckShared>>,
-    stop_ramp: Arc<AtomicBool>,
-    ramp_thread: Option<JoinHandle<()>>,
     down_duration: Duration,
     up_duration: Duration,
-    restored: bool,
+    inner: Arc<Mutex<DuckState>>,
 }
 
-impl MediaDuckSession {
-    /// Starts ducking all unmuted non-Starling media streams with default
-    /// `0.3 s` down / `1.2 s` up smootherstep curves.
-    pub fn begin(data_dir: &Path, mixer: Arc<dyn AudioMixer>, attenuation_db: f32) -> Self {
-        Self::begin_with_durations(
-            data_dir,
-            mixer,
-            attenuation_db,
-            DUCK_DOWN_DURATION,
-            DUCK_UP_DURATION,
-        )
+impl DuckController {
+    pub fn new(data_dir: PathBuf, mixer: Arc<dyn AudioMixer>) -> Self {
+        Self::with_durations(data_dir, mixer, DUCK_DOWN_DURATION, DUCK_UP_DURATION)
     }
 
-    /// Starts ducking with custom ramp durations (useful for fast deterministic tests).
-    pub fn begin_with_durations(
-        data_dir: &Path,
+    pub fn with_durations(
+        data_dir: PathBuf,
         mixer: Arc<dyn AudioMixer>,
-        attenuation_db: f32,
         down_duration: Duration,
         up_duration: Duration,
     ) -> Self {
+        Self {
+            data_dir,
+            mixer,
+            down_duration,
+            up_duration,
+            inner: Arc::new(Mutex::new(DuckState {
+                streams: Vec::new(),
+                current_db: 0.0,
+                active_ramp: None,
+            })),
+        }
+    }
+
+    fn cancel_and_join_ramp(&self) {
+        let ramp = {
+            let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((stop, handle)) = st.active_ramp.take() {
+                stop.store(true, Ordering::SeqCst);
+                Some(handle)
+            } else {
+                None
+            }
+        };
+        if let Some(handle) = ramp {
+            let _ = handle.join();
+        }
+    }
+
+    /// Starts (or seamlessly continues) ducking active non-Starling media streams.
+    pub fn begin_take(&self, attenuation_db: f32) {
         let target_db = if attenuation_db.is_finite() {
             (attenuation_db as f64).min(0.0)
         } else {
             DEFAULT_DUCK_DB as f64
         };
-        let mut tracked = Vec::new();
-        if target_db < -0.05 && mixer.is_available() {
-            if let Ok(live) = mixer.list_streams() {
-                for s in live {
-                    if !s.muted && !s.is_starling() && !s.channel_volumes.is_empty() {
-                        tracked.push(TrackedStream {
-                            id: s.id,
-                            name: if s.app_name.is_empty() {
-                                s.name
-                            } else {
-                                s.app_name
-                            },
-                            last_written_volumes: s.channel_volumes.clone(),
-                            original_volumes: s.channel_volumes,
-                            user_adjusted: false,
-                            gone: false,
+        if target_db >= -0.05 || !self.mixer.is_available() {
+            return;
+        }
+        // Cancel and join any previous ramp-up FIRST so we never race or overwrite baselines.
+        self.cancel_and_join_ramp();
+
+        let Ok(live) = self.mixer.list_streams() else {
+            return;
+        };
+
+        let start_db = {
+            let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            // Retain existing baseline for streams still alive & not user-adjusted.
+            let mut next_streams: Vec<TrackedStream> = Vec::new();
+            for prev in st.streams.drain(..) {
+                if prev.user_adjusted || prev.gone {
+                    continue;
+                }
+                if let Some(cur) = live.iter().find(|s| s.id == prev.id) {
+                    if cur.identity_key() == prev.identity
+                        && volumes_close(
+                            &cur.channel_volumes,
+                            &prev.last_written_volumes,
+                            USER_CHANGE_TOLERANCE,
+                        )
+                    {
+                        next_streams.push(TrackedStream {
+                            restore_failed: false,
+                            ..prev
                         });
                     }
                 }
             }
-        }
-
-        let shared = Arc::new(Mutex::new(DuckShared {
-            streams: tracked,
-            current_db: 0.0,
-        }));
-        let stop_ramp = Arc::new(AtomicBool::new(false));
-        let has_streams = !shared
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .streams
-            .is_empty();
-
-        let ramp_thread = if has_streams {
-            persist_snapshot(data_dir, &shared);
-            let data_dir_t = data_dir.to_path_buf();
-            let mixer_t = mixer.clone();
-            let shared_t = shared.clone();
-            let stop_t = stop_ramp.clone();
-            std::thread::Builder::new()
-                .name("starling-media-duck-down".into())
-                .spawn(move || {
-                    ramp_volumes(
-                        &data_dir_t,
-                        mixer_t.as_ref(),
-                        &shared_t,
-                        0.0,
-                        target_db,
-                        down_duration,
-                        Some(&stop_t),
-                    );
-                })
-                .ok()
-        } else {
-            None
+            for s in live {
+                if s.muted || s.is_starling() || s.channel_volumes.is_empty() {
+                    continue;
+                }
+                if next_streams.iter().any(|t| t.id == s.id) {
+                    continue;
+                }
+                next_streams.push(TrackedStream {
+                    id: s.id,
+                    name: s.display_name(),
+                    identity: s.identity_key(),
+                    last_written_volumes: s.channel_volumes.clone(),
+                    original_volumes: s.channel_volumes,
+                    user_adjusted: false,
+                    gone: false,
+                    restore_failed: false,
+                });
+            }
+            let start = if st.streams.is_empty() && next_streams.iter().all(|s| s.last_written_volumes == s.original_volumes) {
+                0.0
+            } else {
+                st.current_db
+            };
+            st.streams = next_streams;
+            st.current_db = start;
+            if st.streams.is_empty() {
+                return;
+            }
+            let persisted = build_restore_state(&st.streams);
+            if !persisted.streams.is_empty() {
+                let _ = save_restore_state(&self.data_dir, &persisted, true);
+            }
+            start
         };
 
-        Self {
-            data_dir: data_dir.to_path_buf(),
-            mixer,
-            shared,
-            stop_ramp,
-            ramp_thread,
-            down_duration,
-            up_duration,
-            restored: false,
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_t = stop.clone();
+        let data_dir = self.data_dir.clone();
+        let mixer = self.mixer.clone();
+        let inner = self.inner.clone();
+        let down = self.down_duration;
+        let handle = std::thread::Builder::new()
+            .name("starling-media-duck-down".into())
+            .spawn(move || {
+                ramp_volumes(&data_dir, mixer.as_ref(), &inner, start_db, target_db, down, Some(&stop_t), false);
+            });
+        if let Ok(h) = handle {
+            self.inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .active_ramp = Some((stop, h));
         }
     }
 
-    /// Returns the number of streams initially captured for ducking.
+    /// Smoothly ramps surviving tracked streams back to their original volumes.
+    pub fn end_take(&self) {
+        self.cancel_and_join_ramp();
+        let (start_db, has_work) = {
+            let st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let needs = st.streams.iter().any(TrackedStream::needs_restore);
+            (st.current_db, needs)
+        };
+        if !has_work {
+            let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if !st.streams.is_empty() {
+                let persisted = build_restore_state(&st.streams);
+                if persisted.streams.is_empty() {
+                    let _ = std::fs::remove_file(restore_path(&self.data_dir));
+                } else {
+                    let _ = save_restore_state(&self.data_dir, &persisted, true);
+                }
+                st.streams.clear();
+                st.current_db = 0.0;
+            }
+            return;
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_t = stop.clone();
+        let data_dir = self.data_dir.clone();
+        let mixer = self.mixer.clone();
+        let inner = self.inner.clone();
+        let up = self.up_duration;
+        let handle = std::thread::Builder::new()
+            .name("starling-media-duck-up".into())
+            .spawn(move || {
+                ramp_volumes(&data_dir, mixer.as_ref(), &inner, start_db, 0.0, up, Some(&stop_t), true);
+            });
+        if let Ok(h) = handle {
+            self.inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .active_ramp = Some((stop, h));
+        }
+    }
+
+    /// Synchronously finishes any in-flight ramp / restores surviving streams on daemon shutdown.
+    pub fn shutdown_join(&self) {
+        self.cancel_and_join_ramp();
+        let (start_db, needs) = {
+            let st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            (st.current_db, st.streams.iter().any(TrackedStream::needs_restore))
+        };
+        if needs {
+            ramp_volumes(
+                &self.data_dir,
+                self.mixer.as_ref(),
+                &self.inner,
+                start_db,
+                0.0,
+                Duration::ZERO,
+                None,
+                true,
+            );
+        }
+    }
+
+    /// Returns count of currently tracked streams (for diagnostics/tests).
     pub fn tracked_stream_count(&self) -> usize {
-        self.shared
+        self.inner
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .streams
             .len()
     }
-
-    /// Ramps surviving non-user-adjusted streams smoothly back up to their
-    /// original volumes and removes `duck-restore.json`.
-    pub fn restore(mut self) {
-        self.restore_inner();
-    }
-
-    fn restore_inner(&mut self) {
-        if self.restored {
-            return;
-        }
-        self.restored = true;
-        self.stop_ramp.store(true, Ordering::SeqCst);
-        if let Some(t) = self.ramp_thread.take() {
-            let _ = t.join();
-        }
-        let (start_db, has_active) = {
-            let guard = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-            let active = guard.streams.iter().any(|s| !s.user_adjusted && !s.gone);
-            (guard.current_db, active)
-        };
-        if has_active && start_db < -0.05 {
-            ramp_volumes(
-                &self.data_dir,
-                self.mixer.as_ref(),
-                &self.shared,
-                start_db,
-                0.0,
-                self.up_duration,
-                None,
-            );
-        }
-        let _ = self.down_duration;
-        let _ = std::fs::remove_file(restore_path(&self.data_dir));
-    }
 }
 
-impl Drop for MediaDuckSession {
+impl Drop for DuckController {
     fn drop(&mut self) {
-        self.restore_inner();
+        self.cancel_and_join_ramp();
     }
 }
 
-fn persist_snapshot(data_dir: &Path, shared: &Mutex<DuckShared>) {
-    let streams: Vec<PersistedDuckStream> = shared
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .streams
-        .iter()
-        .filter_map(TrackedStream::to_persisted)
-        .collect();
-    let state = DuckRestoreState {
+fn build_restore_state(streams: &[TrackedStream]) -> DuckRestoreState {
+    DuckRestoreState {
         version: RESTORE_FORMAT_VERSION,
-        streams,
-    };
-    if let Err(err) = save_restore_state(data_dir, &state) {
-        log::warn!("media ducking crash-recovery persist failed: {err}");
+        streams: streams.iter().filter_map(TrackedStream::to_persisted).collect(),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ramp_volumes(
     data_dir: &Path,
     mixer: &dyn AudioMixer,
-    shared: &Mutex<DuckShared>,
+    inner: &Mutex<DuckState>,
     from_db: f64,
     to_db: f64,
     duration: Duration,
     cancel: Option<&AtomicBool>,
+    is_restore: bool,
 ) {
-    let total_steps = if duration.is_zero() {
-        1usize
-    } else {
-        ((duration.as_secs_f64() / RAMP_STEP_INTERVAL.as_secs_f64()).ceil() as usize).max(1)
-    };
     let started = Instant::now();
-    for step in 1..=total_steps {
+    let mut read_failed = false;
+
+    loop {
         if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
             break;
         }
-        let t = if step == total_steps {
+        let elapsed = started.elapsed();
+        let t = if duration.is_zero() || elapsed >= duration {
             1.0
         } else {
-            (step as f64) / (total_steps as f64)
+            (elapsed.as_secs_f64() / duration.as_secs_f64()).clamp(0.0, 1.0)
         };
-        let eased = smootherstep(t);
-        let db = from_db + (to_db - from_db) * eased;
+        let db = from_db + (to_db - from_db) * smootherstep(t);
 
-        // Read live volumes to detect manual user overrides mid-dictation.
         let Ok(live) = mixer.list_streams() else {
+            // Preserve recovery state on transient listing failure.
+            read_failed = true;
             break;
         };
 
-        let mut dirty = false;
         let mut updates: Vec<(u32, Vec<u32>)> = Vec::new();
         {
-            let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
-            for s in &mut guard.streams {
+            let mut st = inner.lock().unwrap_or_else(PoisonError::into_inner);
+            for s in &mut st.streams {
                 if s.user_adjusted || s.gone {
                     continue;
                 }
                 let Some(cur) = live.iter().find(|l| l.id == s.id) else {
                     s.gone = true;
-                    dirty = true;
                     continue;
                 };
+                if cur.identity_key() != s.identity {
+                    s.gone = true;
+                    continue;
+                }
                 if !volumes_close(
                     &cur.channel_volumes,
                     &s.last_written_volumes,
                     USER_CHANGE_TOLERANCE,
                 ) {
                     s.user_adjusted = true;
-                    dirty = true;
                     continue;
                 }
-                let next_vols: Vec<u32> = s
-                    .original_volumes
-                    .iter()
-                    .map(|&v| scale_pa_volume(v, db))
-                    .collect();
+                let next_vols: Vec<u32> = if is_restore && t >= 1.0 {
+                    s.original_volumes.clone()
+                } else {
+                    s.original_volumes
+                        .iter()
+                        .map(|&v| scale_pa_volume(v, db))
+                        .collect()
+                };
                 if next_vols != s.last_written_volumes {
                     updates.push((s.id, next_vols));
                 }
             }
-            guard.current_db = db;
+            st.current_db = db;
         }
 
         for (id, vols) in updates {
-            if mixer.set_stream_volume(id, &vols).is_ok() {
-                let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Some(s) = guard.streams.iter_mut().find(|x| x.id == id) {
-                    s.last_written_volumes = vols;
-                    dirty = true;
+            match mixer.set_stream_volume(id, &vols) {
+                Ok(()) => {
+                    let mut st = inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(s) = st.streams.iter_mut().find(|x| x.id == id) {
+                        s.last_written_volumes = vols;
+                        s.restore_failed = false;
+                    }
+                }
+                Err(_) => {
+                    let mut st = inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(s) = st.streams.iter_mut().find(|x| x.id == id) {
+                        s.restore_failed = true;
+                    }
                 }
             }
         }
-        if dirty {
-            persist_snapshot(data_dir, shared);
+
+        // Persist without fsync on intermediate animation ticks; sync at end.
+        let snapshot = {
+            let st = inner.lock().unwrap_or_else(PoisonError::into_inner);
+            build_restore_state(&st.streams)
+        };
+        if !snapshot.streams.is_empty() {
+            let _ = save_restore_state(data_dir, &snapshot, t >= 1.0);
         }
 
-        if step < total_steps && !duration.is_zero() {
-            let target_at = Duration::from_secs_f64(duration.as_secs_f64() * t);
-            let elapsed = started.elapsed();
-            if let Some(rem) = target_at.checked_sub(elapsed) {
-                std::thread::sleep(rem);
+        if t >= 1.0 {
+            break;
+        }
+        std::thread::sleep(RAMP_STEP_INTERVAL);
+    }
+
+    if is_restore && !cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+        let mut st = inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if read_failed {
+            // Keep persisted duck-restore.json untouched for next startup retry.
+            let persisted = build_restore_state(&st.streams);
+            if !persisted.streams.is_empty() {
+                let _ = save_restore_state(data_dir, &persisted, true);
             }
+            return;
+        }
+        let persisted = build_restore_state(&st.streams);
+        if persisted.streams.is_empty() {
+            let _ = std::fs::remove_file(restore_path(data_dir));
+            st.streams.clear();
+            st.current_db = 0.0;
+        } else {
+            let _ = save_restore_state(data_dir, &persisted, true);
         }
     }
 }
@@ -666,6 +923,8 @@ mod tests {
 
     struct FakeMixer {
         streams: Mutex<HashMap<u32, MediaStream>>,
+        fail_list: AtomicBool,
+        fail_set: AtomicBool,
     }
 
     impl FakeMixer {
@@ -673,6 +932,8 @@ mod tests {
             let map = initial.into_iter().map(|s| (s.id, s)).collect();
             Self {
                 streams: Mutex::new(map),
+                fail_list: AtomicBool::new(false),
+                fail_set: AtomicBool::new(false),
             }
         }
 
@@ -687,10 +948,16 @@ mod tests {
 
     impl AudioMixer for FakeMixer {
         fn list_streams(&self) -> Result<Vec<MediaStream>, String> {
+            if self.fail_list.load(Ordering::SeqCst) {
+                return Err("mixer offline".into());
+            }
             Ok(self.streams.lock().unwrap().values().cloned().collect())
         }
 
         fn set_stream_volume(&self, id: u32, channel_volumes: &[u32]) -> Result<(), String> {
+            if self.fail_set.load(Ordering::SeqCst) {
+                return Err("set failed".into());
+            }
             if let Some(s) = self.streams.lock().unwrap().get_mut(&id) {
                 s.channel_volumes = channel_volumes.to_vec();
             }
@@ -703,19 +970,20 @@ mod tests {
     }
 
     #[test]
-    fn smootherstep_and_db_math_match_spec() {
+    fn smootherstep_and_cubic_pa_db_math_match_spec() {
         assert_eq!(smootherstep(-1.0), 0.0);
         assert_eq!(smootherstep(0.0), 0.0);
         assert!((smootherstep(0.5) - 0.5).abs() < 1e-12);
         assert_eq!(smootherstep(1.0), 1.0);
         assert_eq!(smootherstep(2.0), 1.0);
-        // Monotonic and S-shaped (gentle near endpoints, steeper in middle).
         assert!(smootherstep(0.1) < 0.02);
         assert!(smootherstep(0.9) > 0.98);
 
+        // PulseAudio cubic scale: -15 dB from 65536 is ~36854 (60 * log10(v/65536) == -15.0).
         let minus_15 = scale_pa_volume(PA_VOLUME_NORM, -15.0);
-        // -15 dB ≈ 0.1778 * 65536 ≈ 11654.
-        assert!((minus_15 as i32 - 11_654).abs() <= 2, "got {minus_15}");
+        assert!((minus_15 as i32 - 36_854).abs() <= 2, "got {minus_15}");
+        let db_back = 60.0 * (minus_15 as f64 / PA_VOLUME_NORM as f64).log10();
+        assert!((db_back - (-15.0)).abs() < 0.01, "got {db_back} dB");
         assert_eq!(scale_pa_volume(PA_VOLUME_NORM, 0.0), PA_VOLUME_NORM);
     }
 
@@ -745,7 +1013,7 @@ mod tests {
     }
 
     #[test]
-    fn duck_respects_user_override_and_skips_starling_and_muted() {
+    fn controller_preserves_baseline_across_rapid_takes_and_respects_user_override() {
         let tmp = tempfile::tempdir().unwrap();
         let mixer = Arc::new(FakeMixer::new(vec![
             MediaStream {
@@ -782,38 +1050,38 @@ mod tests {
             },
         ]));
 
-        let session = MediaDuckSession::begin_with_durations(
-            tmp.path(),
+        let ctrl = DuckController::with_durations(
+            tmp.path().to_path_buf(),
             mixer.clone(),
-            -15.0,
             Duration::from_millis(60),
-            Duration::from_millis(60),
+            Duration::from_millis(120),
         );
-        assert_eq!(session.tracked_stream_count(), 2);
-        // Wait for ramp-down to complete.
-        std::thread::sleep(Duration::from_millis(120));
-        let ducked_expected = scale_pa_volume(65_536, -15.0);
-        assert_eq!(mixer.volume_of(1), vec![ducked_expected, ducked_expected]);
-        assert_eq!(mixer.volume_of(2), vec![ducked_expected, ducked_expected]);
+        ctrl.begin_take(-15.0);
+        std::thread::sleep(Duration::from_millis(100));
+        let ducked = scale_pa_volume(65_536, -15.0);
+        assert_eq!(mixer.volume_of(1), vec![ducked, ducked]);
         assert_eq!(mixer.volume_of(3), vec![65_536], "Starling stream untouched");
         assert_eq!(mixer.volume_of(4), vec![50_000], "muted stream untouched");
-        assert!(tmp.path().join(DUCK_RESTORE_FILENAME).exists());
 
-        // User manually boosts stream 2 mid-dictation.
+        // Start a second take mid-restore — baseline MUST stay 65536 (not ducked)!
+        ctrl.end_take();
+        std::thread::sleep(Duration::from_millis(30));
+        ctrl.begin_take(-15.0);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(mixer.volume_of(1), vec![ducked, ducked]);
+
+        // User adjusts stream 2 manually.
         mixer.user_set_volume(2, vec![45_000, 45_000]);
-        session.restore();
+        ctrl.end_take();
+        ctrl.shutdown_join();
 
-        assert_eq!(mixer.volume_of(1), vec![65_536, 65_536], "stream 1 restored");
-        assert_eq!(
-            mixer.volume_of(2),
-            vec![45_000, 45_000],
-            "user-adjusted stream 2 must NOT be overwritten"
-        );
+        assert_eq!(mixer.volume_of(1), vec![65_536, 65_536], "stream 1 restored to original 65536");
+        assert_eq!(mixer.volume_of(2), vec![45_000, 45_000], "user override preserved");
         assert!(!tmp.path().join(DUCK_RESTORE_FILENAME).exists());
     }
 
     #[test]
-    fn crash_recovery_restores_ducked_stream_and_preserves_user_changes() {
+    fn recovery_retains_journal_on_failure_and_checks_identity() {
         let tmp = tempfile::tempdir().unwrap();
         let ducked = scale_pa_volume(65_536, -15.0);
         let state = DuckRestoreState {
@@ -822,18 +1090,20 @@ mod tests {
                 PersistedDuckStream {
                     id: 10,
                     name: "Spotify".into(),
+                    identity: "spotify|spotify".into(),
                     original_volumes: vec![65_536, 65_536],
                     last_written_volumes: vec![ducked, ducked],
                 },
                 PersistedDuckStream {
                     id: 11,
                     name: "VLC".into(),
+                    identity: "vlc|vlc".into(),
                     original_volumes: vec![65_536, 65_536],
                     last_written_volumes: vec![ducked, ducked],
                 },
             ],
         };
-        save_restore_state(tmp.path(), &state).unwrap();
+        save_restore_state(tmp.path(), &state, true).unwrap();
 
         let mixer = FakeMixer::new(vec![
             MediaStream {
@@ -844,20 +1114,33 @@ mod tests {
                 muted: false,
                 channel_volumes: vec![ducked, ducked],
             },
+            // Reused ID 11 belongs to a different app!
             MediaStream {
                 id: 11,
                 name: "".into(),
-                app_name: "VLC".into(),
-                binary: "vlc".into(),
+                app_name: "Discord".into(),
+                binary: "discord".into(),
                 muted: false,
-                channel_volumes: vec![40_000, 40_000],
+                channel_volumes: vec![ducked, ducked],
             },
         ]);
 
-        let count = recover_ducking(tmp.path(), &mixer);
-        assert_eq!(count, 1);
+        // Transient list failure MUST keep duck-restore.json.
+        mixer.fail_list.store(true, Ordering::SeqCst);
+        assert_eq!(recover_ducking(tmp.path(), &mixer), 0);
+        assert!(tmp.path().join(DUCK_RESTORE_FILENAME).exists());
+        mixer.fail_list.store(false, Ordering::SeqCst);
+
+        // Transient set failure MUST keep unresolved stream 10 in duck-restore.json.
+        mixer.fail_set.store(true, Ordering::SeqCst);
+        assert_eq!(recover_ducking(tmp.path(), &mixer), 0);
+        assert!(tmp.path().join(DUCK_RESTORE_FILENAME).exists());
+        mixer.fail_set.store(false, Ordering::SeqCst);
+
+        // Now recovery succeeds for Spotify (id 10) and ignores Discord (reused id 11).
+        assert_eq!(recover_ducking(tmp.path(), &mixer), 1);
         assert_eq!(mixer.volume_of(10), vec![65_536, 65_536]);
-        assert_eq!(mixer.volume_of(11), vec![40_000, 40_000]);
+        assert_eq!(mixer.volume_of(11), vec![ducked, ducked]);
         assert!(!tmp.path().join(DUCK_RESTORE_FILENAME).exists());
     }
 }

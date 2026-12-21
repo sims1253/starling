@@ -1,19 +1,25 @@
 //! Child-process GPU adapter probing so flaky Vulkan/CUDA/Metal drivers can
 //! never crash or wedge the always-on `starlingd` daemon.
+//!
+//! Spawns `starlingd --probe-gpu [--backend <name>]` in its own process group
+//! on Unix, collects stdout non-blockingly into a rolling 64 KiB tail buffer
+//! (immune to inherited-pipe hangs and >64 KiB driver log spam), kills the
+//! entire process group on timeout, and falls back cleanly on any failure.
 
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use starling_engine::backend::try_default_gpu;
+use starling_engine::backend::{create_backend, try_default_gpu};
 
-use crate::models::backend_kind_str;
+use crate::models::{backend_kind_str, BackendPreference};
 
 /// Default hard timeout for the short-lived `--probe-gpu` child process.
 pub const DEFAULT_GPU_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+const MAX_PROBE_TAIL_BYTES: usize = 64 * 1024;
 
 /// Result emitted by `starlingd --probe-gpu` and consumed by the parent daemon.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,6 +29,8 @@ pub struct GpuProbeReport {
     pub backend: String,
     pub device: Option<String>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub transient: bool,
 }
 
 impl GpuProbeReport {
@@ -32,27 +40,49 @@ impl GpuProbeReport {
             backend: "cpu-simd".to_string(),
             device: None,
             error: Some(reason.into()),
+            transient: false,
+        }
+    }
+
+    pub fn timeout(reason: impl Into<String>) -> Self {
+        Self {
+            available: false,
+            backend: "cpu-simd".to_string(),
+            device: None,
+            error: Some(reason.into()),
+            transient: true,
         }
     }
 }
 
 /// Runs the CubeCL GPU probe in the current process (called only inside the
 /// short-lived `starlingd --probe-gpu` child process).
-pub fn run_in_process_probe() -> GpuProbeReport {
-    let result = std::panic::catch_unwind(try_default_gpu);
+pub fn run_in_process_probe(backend_filter: Option<BackendPreference>) -> GpuProbeReport {
+    let result = std::panic::catch_unwind(|| match backend_filter {
+        Some(pref) => match pref.to_backend_kind() {
+            Some(kind) => create_backend(kind)
+                .map(Some)
+                .map_err(|e| format!("{e}")),
+            None => Ok(try_default_gpu()),
+        },
+        None => Ok(try_default_gpu()),
+    });
     match result {
-        Ok(Some(backend)) => GpuProbeReport {
+        Ok(Ok(Some(backend))) => GpuProbeReport {
             available: true,
             backend: backend_kind_str(backend.kind()).to_string(),
             device: Some(backend.device_name().to_string()),
             error: None,
+            transient: false,
         },
-        Ok(None) => GpuProbeReport {
+        Ok(Ok(None)) => GpuProbeReport {
             available: false,
             backend: "cpu-simd".to_string(),
             device: None,
             error: None,
+            transient: false,
         },
+        Ok(Err(err)) => GpuProbeReport::fallback(err),
         Err(_) => GpuProbeReport::fallback("GPU probe panicked during runtime initialization"),
     }
 }
@@ -72,52 +102,126 @@ pub fn parse_probe_output(stdout: &str) -> GpuProbeReport {
     GpuProbeReport::fallback("GPU probe produced no valid JSON report")
 }
 
-/// Executes `exe --probe-gpu` with a strict deadline, killing and reaping the
-/// child on timeout and falling back cleanly to CPU SIMD on any crash/error.
+fn append_rolling_tail(buf: &mut Vec<u8>, chunk: &[u8]) {
+    if chunk.len() >= MAX_PROBE_TAIL_BYTES {
+        buf.clear();
+        buf.extend_from_slice(&chunk[chunk.len() - MAX_PROBE_TAIL_BYTES..]);
+        return;
+    }
+    let excess = (buf.len() + chunk.len()).saturating_sub(MAX_PROBE_TAIL_BYTES);
+    if excess > 0 {
+        buf.drain(0..excess);
+    }
+    buf.extend_from_slice(chunk);
+}
+
+/// Executes `exe --probe-gpu [--backend <pref>]` with a strict hard deadline.
+///
+/// Uses non-blocking pipe reads into a rolling 64 KiB tail buffer and kills
+/// the entire process group on timeout so inherited stdout handles in
+/// descendant processes can never hang the daemon.
 pub fn probe_gpu_subprocess(exe: &Path, timeout: Duration) -> GpuProbeReport {
-    let mut child = match Command::new(exe)
-        .arg("--probe-gpu")
-        .stdin(Stdio::null())
+    probe_gpu_subprocess_for(exe, None, timeout)
+}
+
+/// Same as [`probe_gpu_subprocess`], probing a specific requested backend.
+pub fn probe_gpu_subprocess_for(
+    exe: &Path,
+    backend_pref: Option<BackendPreference>,
+    timeout: Duration,
+) -> GpuProbeReport {
+    let mut cmd = Command::new(exe);
+    cmd.arg("--probe-gpu");
+    if let Some(pref) = backend_pref {
+        cmd.arg("--backend").arg(pref.as_str());
+    }
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
+        .stderr(Stdio::null());
+    #[cfg(unix)]
     {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) => {
             return GpuProbeReport::fallback(format!("failed to spawn GPU probe: {err}"));
         }
     };
 
-    let stdout_pipe = child.stdout.take();
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut out) = stdout_pipe {
-            let _ = out.by_ref().take(64 * 1024).read_to_end(&mut buf);
+    let mut stdout_pipe = child.stdout.take();
+    #[cfg(unix)]
+    if let Some(ref f) = stdout_pipe {
+        use std::os::unix::io::AsRawFd;
+        unsafe {
+            let flags = libc::fcntl(f.as_raw_fd(), libc::F_GETFL);
+            if flags >= 0 {
+                let _ = libc::fcntl(f.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
         }
-        String::from_utf8_lossy(&buf).into_owned()
-    });
+    }
 
     let deadline = Instant::now() + timeout;
+    let mut tail = Vec::new();
+    let mut chunk = [0u8; 4096];
+
+    let mut drain_available = |pipe: &mut Option<std::process::ChildStdout>, buf: &mut Vec<u8>| {
+        if let Some(out) = pipe.as_mut() {
+            loop {
+                match out.read(&mut chunk) {
+                    Ok(0) => {
+                        *pipe = None;
+                        break;
+                    }
+                    Ok(n) => append_rolling_tail(buf, &chunk[..n]),
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        *pipe = None;
+                        break;
+                    }
+                }
+            }
+        }
+    };
+
+    let kill_group = |child: &mut std::process::Child| {
+        #[cfg(unix)]
+        unsafe {
+            let _ = libc::kill(-(child.id() as i32), libc::SIGKILL);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+
     let status = loop {
+        drain_available(&mut stdout_pipe, &mut tail);
         match child.try_wait() {
-            Ok(Some(st)) => break Ok(st),
+            Ok(Some(st)) => {
+                // One final non-blocking drain after child exit (never waits on
+                // inherited stdout held open by background descendants!).
+                drain_available(&mut stdout_pipe, &mut tail);
+                break Ok(st);
+            }
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = reader.join();
-                    return GpuProbeReport::fallback(format!(
+                    kill_group(&mut child);
+                    return GpuProbeReport::timeout(format!(
                         "GPU probe timed out after {:.1}s",
                         timeout.as_secs_f64()
                     ));
                 }
-                std::thread::sleep(Duration::from_millis(15));
+                std::thread::sleep(Duration::from_millis(10));
             }
-            Err(err) => break Err(err),
+            Err(err) => {
+                kill_group(&mut child);
+                break Err(err);
+            }
         }
     };
 
-    let stdout = reader.join().unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&tail);
     match status {
         Ok(st) if st.success() => parse_probe_output(&stdout),
         Ok(st) => GpuProbeReport::fallback(format!("GPU probe exited abnormally ({st})")),
@@ -125,26 +229,48 @@ pub fn probe_gpu_subprocess(exe: &Path, timeout: Duration) -> GpuProbeReport {
     }
 }
 
-/// Cached once-per-process subprocess GPU probe result for `starlingd`.
+/// Probes `backend_pref` (default `Auto`) via the isolated `--probe-gpu` child
+/// process, failing closed to CPU SIMD if the executable cannot be re-exec'd.
 ///
-/// Only spawns `--probe-gpu` when the current binary is `starlingd` itself so
-/// `cargo test` harnesses never re-invoke themselves with an unknown CLI flag.
-pub fn cached_gpu_probe() -> &'static GpuProbeReport {
-    static CACHED: OnceLock<GpuProbeReport> = OnceLock::new();
-    CACHED.get_or_init(|| {
-        let Ok(exe) = std::env::current_exe() else {
-            return GpuProbeReport::fallback("unable to locate starlingd executable for GPU probe");
-        };
-        let is_starlingd = exe
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .is_some_and(|s| s == "starlingd");
-        if is_starlingd {
-            probe_gpu_subprocess(&exe, DEFAULT_GPU_PROBE_TIMEOUT)
-        } else {
-            run_in_process_probe()
+/// Definitive results for `Auto` are cached for the daemon lifetime; transient
+/// timeouts are retried on subsequent checks.
+pub fn probe_gpu_cached(backend_pref: BackendPreference) -> GpuProbeReport {
+    static AUTO_CACHE: Mutex<Option<GpuProbeReport>> = Mutex::new(None);
+    if backend_pref == BackendPreference::Auto {
+        let guard = AUTO_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(ref cached) = *guard {
+            if !cached.transient {
+                return cached.clone();
+            }
         }
-    })
+    }
+
+    let report = {
+        #[cfg(test)]
+        {
+            run_in_process_probe(Some(backend_pref))
+        }
+        #[cfg(not(test))]
+        {
+            match std::env::current_exe() {
+                Ok(exe) => probe_gpu_subprocess_for(&exe, Some(backend_pref), DEFAULT_GPU_PROBE_TIMEOUT),
+                Err(err) => GpuProbeReport::fallback(format!(
+                    "unable to locate executable for isolated GPU probe: {err}"
+                )),
+            }
+        }
+    };
+
+    if backend_pref == BackendPreference::Auto && !report.transient {
+        let mut guard = AUTO_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        *guard = Some(report.clone());
+    }
+    report
+}
+
+/// Convenience wrapper returning the cached `Auto` probe report.
+pub fn cached_gpu_probe() -> GpuProbeReport {
+    probe_gpu_cached(BackendPreference::Auto)
 }
 
 #[cfg(test)]
@@ -166,9 +292,22 @@ mod tests {
         assert!(bad.error.is_some());
     }
 
+    #[test]
+    fn rolling_tail_preserves_trailing_json_past_64k() {
+        let mut buf = Vec::new();
+        let noise = vec![b'x'; MAX_PROBE_TAIL_BYTES * 2];
+        append_rolling_tail(&mut buf, &noise);
+        let line = b"\n{\"available\":true,\"backend\":\"cubecl-wgpu\",\"device\":\"Tail GPU\",\"error\":null}\n";
+        append_rolling_tail(&mut buf, line);
+        assert!(buf.len() <= MAX_PROBE_TAIL_BYTES);
+        let report = parse_probe_output(&String::from_utf8_lossy(&buf));
+        assert!(report.available);
+        assert_eq!(report.device.as_deref(), Some("Tail GPU"));
+    }
+
     #[cfg(unix)]
     #[test]
-    fn subprocess_probe_handles_ok_crash_and_timeout() {
+    fn subprocess_probe_handles_ok_crash_timeout_and_inherited_stdout() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
@@ -195,11 +334,27 @@ mod tests {
         assert_eq!(crash.backend, "cpu-simd");
         assert!(crash.error.unwrap_or_default().contains("139"));
 
-        let hang_bin = make_script("hang.sh", "sleep 10");
-        let hang = probe_gpu_subprocess(&hang_bin, Duration::from_millis(120));
+        // Inherited stdout pipe held open by a background descendant MUST NOT hang past timeout.
+        let hang_bin = make_script("hang.sh", "sleep 10 &\nwait");
+        let t0 = Instant::now();
+        let hang = probe_gpu_subprocess(&hang_bin, Duration::from_millis(150));
+        let elapsed = t0.elapsed();
         assert!(!hang.available);
-        assert_eq!(hang.backend, "cpu-simd");
+        assert!(hang.transient);
         assert!(hang.error.unwrap_or_default().contains("timed out"));
+        assert!(elapsed < Duration::from_millis(1500), "probe hung for {elapsed:?}");
+
+        // Child exits quickly after spawning background process holding stdout open.
+        let exit_descendant = make_script(
+            "exit_desc.sh",
+            "sleep 10 &\nprintf '%s\\n' '{\"available\":true,\"backend\":\"cubecl-wgpu\",\"device\":\"Fast GPU\",\"error\":null}'\nexit 0",
+        );
+        let t1 = Instant::now();
+        let fast = probe_gpu_subprocess(&exit_descendant, Duration::from_secs(2));
+        let elapsed_fast = t1.elapsed();
+        assert!(fast.available);
+        assert_eq!(fast.device.as_deref(), Some("Fast GPU"));
+        assert!(elapsed_fast < Duration::from_millis(1000), "exit with descendant hung for {elapsed_fast:?}");
 
         let junk_bin = make_script("junk.sh", "echo not-json");
         let junk = probe_gpu_subprocess(&junk_bin, Duration::from_secs(2));

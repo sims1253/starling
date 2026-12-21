@@ -1219,6 +1219,34 @@ impl Cohere2Model {
         self.backend.device_name()
     }
 
+    /// Returns `true` if GPU weights were loaded from the validated mmap'd sidecar cache.
+    pub fn loaded_gpu_cache(&self) -> bool {
+        #[cfg(any(
+            feature = "wgpu",
+            feature = "vulkan",
+            feature = "metal",
+            feature = "cuda",
+            feature = "rocm",
+            feature = "cubecl-cpu"
+        ))]
+        {
+            self.gpu_session
+                .as_ref()
+                .is_some_and(|g| g.loaded_from_cache())
+        }
+        #[cfg(not(any(
+            feature = "wgpu",
+            feature = "vulkan",
+            feature = "metal",
+            feature = "cuda",
+            feature = "rocm",
+            feature = "cubecl-cpu"
+        )))]
+        {
+            false
+        }
+    }
+
     /// Loads a Starling `cohere2` GGUF checkpoint using a user-facing [`BackendPreference`].
     pub fn load_gguf_with_preference(
         path: impl AsRef<Path>,
