@@ -63,6 +63,8 @@ struct State {
     /// `capture` panics, like a backend with a bug.
     capture_panics: bool,
     key_hook: Option<KeyHook>,
+    paste_hook: Option<PasteHook>,
+    paste_chords: Vec<(String, crate::paste::PasteChord)>,
     insertions: Vec<(String, String)>,
     /// Every key `insert_guarded` sent, in arrival order, as one field
     /// would receive them.
@@ -73,6 +75,8 @@ struct State {
 
 /// Runs before each character `insert_guarded` types, with its index.
 type KeyHook = Arc<dyn Fn(usize) + Send + Sync>;
+/// Runs after a paste chord is recorded.
+type PasteHook = Arc<dyn Fn(crate::paste::PasteChord) + Send + Sync>;
 
 impl State {
     fn current_ref(&self) -> Option<String> {
@@ -118,6 +122,8 @@ impl FakeBackend {
                 availability_checks: 0,
                 capture_panics: false,
                 key_hook: None,
+                paste_hook: None,
+                paste_chords: Vec::new(),
                 insertions: Vec::new(),
                 field: String::new(),
                 surrounding: Surrounding::Unsupported,
@@ -216,6 +222,15 @@ impl FakeBackend {
     /// mixed.
     pub fn field(&self) -> String {
         self.state().field.clone()
+    }
+
+    /// Hook invoked when [`FakeBackend::send_paste_chord`] fires.
+    pub fn on_paste_chord(&self, hook: impl Fn(crate::paste::PasteChord) + Send + Sync + 'static) {
+        self.state().paste_hook = Some(Arc::new(hook));
+    }
+
+    pub fn paste_chords(&self) -> Vec<(String, crate::paste::PasteChord)> {
+        self.state().paste_chords.clone()
     }
 }
 
@@ -352,6 +367,37 @@ impl InsertionBackend for FakeBackend {
         Ok(InsertReceipt {
             evidence: EVIDENCE_SYNTHETIC_KEYS,
         })
+    }
+
+    fn send_paste_chord(
+        &self,
+        target: &TargetSnapshot,
+        chord: crate::paste::PasteChord,
+        stop: &dyn Fn() -> Option<InsertError>,
+    ) -> Result<(), InsertError> {
+        if let Some(error) = stop() {
+            return Err(error);
+        }
+        match self.revalidate(target)? {
+            TargetCheck::Same => {}
+            TargetCheck::Changed { expected, actual } => {
+                return Err(InsertError::TargetChanged { expected, actual })
+            }
+            TargetCheck::Gone => return Err(InsertError::TargetGone),
+        }
+        let hook = {
+            let mut state = self.state();
+            let live_pid = state.focus.as_ref().and_then(|focus| focus.pid);
+            if live_pid.is_some_and(|pid| self.excluded_pids.contains(&pid)) {
+                return Err(InsertError::TargetIsStarling);
+            }
+            state.paste_chords.push((target.target_ref.clone(), chord));
+            state.paste_hook.clone()
+        };
+        if let Some(hook) = hook {
+            hook(chord);
+        }
+        Ok(())
     }
 }
 

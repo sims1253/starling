@@ -22,8 +22,9 @@ use windows_sys::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-    KEYEVENTF_UNICODE, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, VK_CONTROL,
+    VK_INSERT, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_V,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetGUIThreadInfo, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
@@ -214,6 +215,85 @@ impl InsertionBackend for WindowsBackend {
             },
         )
     }
+
+    fn send_paste_chord(
+        &self,
+        target: &TargetSnapshot,
+        chord: crate::paste::PasteChord,
+        stop: &dyn Fn() -> Option<InsertError>,
+    ) -> Result<(), InsertError> {
+        if target
+            .pid
+            .is_some_and(|pid| self.excluded_pids.contains(&pid))
+        {
+            return Err(InsertError::TargetIsStarling);
+        }
+        let Some((_, active, _, _)) = parse_ref(&target.target_ref) else {
+            return Err(InsertError::Rejected {
+                reason: format!("malformed target ref: {}", target.target_ref),
+            });
+        };
+        if let Some(error) = stop() {
+            return Err(error);
+        }
+        self.chunk_check(&target.target_ref)?;
+        if let Some(error) = stop() {
+            return Err(error);
+        }
+        let (mod_vk, key_vk, key_flags) = match chord {
+            crate::paste::PasteChord::CtrlV => (VK_CONTROL, VK_V, 0),
+            crate::paste::PasteChord::ShiftInsert => {
+                // VK_INSERT must carry KEYEVENTF_EXTENDEDKEY so consoles/terminals
+                // distinguish Insert from Numpad 0.
+                (VK_SHIFT, VK_INSERT, KEYEVENTF_EXTENDEDKEY)
+            }
+            crate::paste::PasteChord::CmdV => {
+                return Err(InsertError::Unavailable {
+                    reason: "Cmd+V is not a Windows paste chord".to_string(),
+                });
+            }
+        };
+        if foreground_id() != active {
+            return Err(InsertError::TargetChanged {
+                expected: target.target_ref.clone(),
+                actual: format!("win:{:x}", foreground_id()),
+            });
+        }
+        let events = [
+            vk_event(mod_vk, 0),
+            vk_event(key_vk, key_flags),
+            vk_event(key_vk, key_flags | KEYEVENTF_KEYUP),
+            vk_event(mod_vk, KEYEVENTF_KEYUP),
+        ];
+        let sent = unsafe {
+            SendInput(
+                events.len() as u32,
+                events.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            )
+        } as usize;
+        if sent == events.len() {
+            return Ok(());
+        }
+        // Best-effort release any key/modifier left down by a partial SendInput.
+        if sent >= 1 {
+            let mut releases = Vec::new();
+            if sent >= 2 && sent < 3 {
+                releases.push(vk_event(key_vk, key_flags | KEYEVENTF_KEYUP));
+            }
+            releases.push(vk_event(mod_vk, KEYEVENTF_KEYUP));
+            unsafe {
+                let _ = SendInput(
+                    releases.len() as u32,
+                    releases.as_ptr(),
+                    std::mem::size_of::<INPUT>() as i32,
+                );
+            }
+        }
+        Err(InsertError::Rejected {
+            reason: format!("Windows blocked the {} paste chord", chord.label()),
+        })
+    }
 }
 
 /// The ref carries 32 bits per handle: Windows guarantees only those are
@@ -328,6 +408,22 @@ fn key_event(unit: u16, flags: u32) -> INPUT {
                 wVk: 0,
                 wScan: unit,
                 dwFlags: KEYEVENTF_UNICODE | flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+fn vk_event(vk: u16, flags: u32) -> INPUT {
+    let scan = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) } as u16;
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: scan,
+                dwFlags: flags,
                 time: 0,
                 dwExtraInfo: 0,
             },

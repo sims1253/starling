@@ -106,7 +106,7 @@ constexpr double kRelativeMinRate = 0.6;
 constexpr size_t kRateHistory = 16;
 constexpr double kMinVoicedSeconds = 2.0;
 // Earlier starts tried for an implausible window, in order, as fractions of
-// the window overlap (1.5, 0.75 and 2.25 s at the default 3 s): below one
+// the window overlap (0.5, 0.25 and 0.75 s at the default 1 s): below one
 // overlap, a window moved back still overlaps the next one.
 constexpr double kRedecodeShifts[] = {0.5, 0.25, 0.75};
 // A sparse window is replaced only by a candidate this much denser.

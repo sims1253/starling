@@ -1,0 +1,779 @@
+{
+  "$defs": {
+    "ActiveAppDto": {
+      "description": "Active app summary DTO (app ID + window title only; never screenshots).",
+      "properties": {
+        "appId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "backend": {
+          "type": "string"
+        },
+        "isTerminal": {
+          "type": "boolean"
+        },
+        "pid": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "windowTitle": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "backend",
+        "isTerminal"
+      ],
+      "type": "object"
+    },
+    "CheckLineDto": {
+      "description": "Diagnostic line serialized over IPC (mirrors `starling_platform::CheckLine`).",
+      "properties": {
+        "fix": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "summary": {
+          "type": "string"
+        },
+        "topic": {
+          "type": "string"
+        },
+        "verdict": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "topic",
+        "verdict",
+        "summary"
+      ],
+      "type": "object"
+    },
+    "DaemonPhase": {
+      "description": "High-level resident daemon state.",
+      "enum": [
+        "idle",
+        "starting",
+        "listening",
+        "finishing",
+        "processing",
+        "delivering",
+        "delivered",
+        "failed",
+        "cancelled"
+      ],
+      "type": "string"
+    },
+    "DaemonStatus": {
+      "description": "Complete status snapshot returned by `status --json` and pushed on state changes.",
+      "properties": {
+        "a11yAvailable": {
+          "type": "boolean"
+        },
+        "a11yBackend": {
+          "type": "string"
+        },
+        "activeAppId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "activeTake": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "activeWindowTitle": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "allowUnverified": {
+          "type": "boolean"
+        },
+        "elapsedMs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "lastDictationAvailable": {
+          "type": "boolean"
+        },
+        "livePreview": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string"
+        },
+        "phase": {
+          "$ref": "#/$defs/DaemonPhase"
+        },
+        "pid": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "pillPlacement": {
+          "type": "string"
+        },
+        "pillPlacementReason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "protocolVersion": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "residentRssBytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "shortcutBackend": {
+          "type": "string"
+        },
+        "stableWords": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "protocolVersion",
+        "pid",
+        "phase",
+        "elapsedMs",
+        "mode",
+        "lastDictationAvailable",
+        "livePreview",
+        "stableWords",
+        "pillPlacement",
+        "shortcutBackend",
+        "a11yBackend",
+        "a11yAvailable",
+        "allowUnverified"
+      ],
+      "type": "object"
+    },
+    "ResidentCommand": {
+      "description": "Commands sent from `starling` CLI, `starling-pill`, or the Electron UI to `starlingd`.",
+      "oneOf": [
+        {
+          "properties": {
+            "type": {
+              "const": "toggle",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "const": "start",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "const": "stop",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "const": "cancel",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "const": "paste_last",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "mode": {
+              "type": "string"
+            },
+            "type": {
+              "const": "set_mode",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "mode"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "const": "status",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "const": "system_check",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "const": "subscribe",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "const": "export_schema",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "const": "shutdown",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ResidentEvent": {
+      "description": "Semantic events pushed from `starlingd` to subscribed clients.",
+      "oneOf": [
+        {
+          "properties": {
+            "status": {
+              "$ref": "#/$defs/DaemonStatus"
+            },
+            "type": {
+              "const": "state_changed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "status"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "elapsedMs": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "level": {
+              "format": "float",
+              "type": "number"
+            },
+            "type": {
+              "const": "audio_level",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "level",
+            "elapsedMs"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "stableWords": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "const": "live_text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "text",
+            "stableWords"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "app": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ActiveAppDto"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "const": "active_app",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "mode": {
+              "type": "string"
+            },
+            "type": {
+              "const": "mode_changed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "mode"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "message": {
+              "type": "string"
+            },
+            "priority": {
+              "type": "string"
+            },
+            "type": {
+              "const": "announcement",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "message",
+            "priority"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "clipboardRestored": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "evidence": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "ok": {
+              "type": "boolean"
+            },
+            "pasteChord": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "delivery_result",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "ok"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "clickThrough": {
+              "type": "boolean"
+            },
+            "screenShareExcluded": {
+              "type": "boolean"
+            },
+            "theme": {
+              "type": "string"
+            },
+            "type": {
+              "const": "pill_config",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "theme",
+            "clickThrough",
+            "screenShareExcluded"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            },
+            "type": {
+              "const": "error",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "code",
+            "message"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ResidentReply": {
+      "description": "Replies to a specific [`ResidentRequest`].",
+      "oneOf": [
+        {
+          "properties": {
+            "message": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "ok": {
+              "type": "boolean"
+            },
+            "type": {
+              "const": "ack",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "ok"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "status": {
+              "$ref": "#/$defs/DaemonStatus"
+            },
+            "type": {
+              "const": "status",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "status"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "report": {
+              "$ref": "#/$defs/SystemCheckDto"
+            },
+            "type": {
+              "const": "system_check",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "report"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "protocol": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "status": {
+              "$ref": "#/$defs/DaemonStatus"
+            },
+            "type": {
+              "const": "subscribed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "protocol",
+            "status"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "schema": true,
+            "type": {
+              "const": "schema",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "schema"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            },
+            "type": {
+              "const": "error",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "code",
+            "message"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ResidentRequest": {
+      "description": "Client → Daemon request envelope.",
+      "properties": {
+        "command": {
+          "$ref": "#/$defs/ResidentCommand"
+        },
+        "id": {
+          "type": "string"
+        },
+        "v": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "command"
+      ],
+      "type": "object"
+    },
+    "ResidentResponse": {
+      "description": "Daemon → Client frame envelope carrying either a request reply or a pushed event.",
+      "oneOf": [
+        {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "reply",
+              "type": "string"
+            },
+            "reply": {
+              "$ref": "#/$defs/ResidentReply"
+            },
+            "v": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "v",
+            "id",
+            "reply"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "event": {
+              "$ref": "#/$defs/ResidentEvent"
+            },
+            "kind": {
+              "const": "event",
+              "type": "string"
+            },
+            "v": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "v",
+            "event"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "SystemCheckDto": {
+      "properties": {
+        "lines": {
+          "items": {
+            "$ref": "#/$defs/CheckLineDto"
+          },
+          "type": "array"
+        },
+        "ok": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok",
+        "lines"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://starling.dev/schemas/resident-ipc.v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Length-prefixed (u32 big-endian) JSON protocol between starlingd, starling CLI, starling-pill, and the Electron + Effect UI main app.",
+  "framing": {
+    "encoding": "utf-8-json",
+    "header": "u32_be_length",
+    "maxFrameBytes": 262144
+  },
+  "properties": {
+    "command": {
+      "$ref": "#/$defs/ResidentCommand"
+    },
+    "event": {
+      "$ref": "#/$defs/ResidentEvent"
+    },
+    "reply": {
+      "$ref": "#/$defs/ResidentReply"
+    },
+    "request": {
+      "$ref": "#/$defs/ResidentRequest"
+    },
+    "response": {
+      "$ref": "#/$defs/ResidentResponse"
+    },
+    "status": {
+      "$ref": "#/$defs/DaemonStatus"
+    }
+  },
+  "protocolVersion": 1,
+  "required": [
+    "request",
+    "response",
+    "command",
+    "reply",
+    "event",
+    "status"
+  ],
+  "title": "Starling Resident IPC Protocol v1",
+  "type": "object"
+}

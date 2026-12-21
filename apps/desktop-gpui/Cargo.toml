@@ -6,6 +6,9 @@ members = [
     "crates/host",
     "crates/app",
     "crates/insertion",
+    "crates/platform",
+    "crates/pill",
+    "crates/resident",
 ]
 exclude = ["vendor/xattr"]
 resolver = "2"
