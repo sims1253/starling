@@ -11,6 +11,7 @@
 //! - All encoder layers (24/48) and decoder layers (4/8) dispatch asynchronously
 //!   into one GPU stream with zero host round-trips between layers.
 
+use crate::backend::GpuQuantPolicy;
 use crate::cohere2::decoder::Cohere2Decoder;
 use crate::conformer::FastConformerEncoder;
 use crate::tensor::{LinearWeight, PackedWeightData};
@@ -71,21 +72,29 @@ pub struct GpuWeight {
 }
 
 impl GpuWeight {
-    /// Uploads a [`LinearWeight`] to GPU VRAM once in its most compact/fastest supported format.
+    /// Uploads a [`LinearWeight`] to GPU VRAM once using the default [`GpuQuantPolicy`]
+    /// for encoder/general projections.
     pub fn upload(client: &Client, w: &LinearWeight) -> Result<Self> {
-        Self::upload_with_q8(client, w, std::env::var_os("STARLING_GPU_ALL_Q8").is_some())
+        Self::upload_with_policy(client, w, GpuQuantPolicy::default(), false)
     }
 
-    /// Uploads a [`LinearWeight`], optionally quantizing `BF16` weights to packed `Q8_0`
-    /// (ideal for memory-bandwidth-bound autoregressive decoders and 2B VRAM savings).
-    pub fn upload_with_q8(client: &Client, w: &LinearWeight, allow_q8: bool) -> Result<Self> {
+    /// Uploads a [`LinearWeight`] using an explicit [`GpuQuantPolicy`] and role
+    /// (`is_decoder` enables `Q8_0` quantization under [`GpuQuantPolicy::HybridF16EncQ8Dec`]).
+    pub fn upload_with_policy(
+        client: &Client,
+        w: &LinearWeight,
+        policy: GpuQuantPolicy,
+        is_decoder: bool,
+    ) -> Result<Self> {
         let out_features = w.out_features();
         let in_features = w.in_features();
-        let use_f16 = super::gpu_fast_gemm::supports_f16(client)
+        let allow_q8 = matches!(policy, GpuQuantPolicy::AllQ8_0)
+            || (is_decoder && matches!(policy, GpuQuantPolicy::HybridF16EncQ8Dec));
+        let use_f16 = policy != GpuQuantPolicy::Bf16
+            && super::gpu_fast_gemm::supports_f16(client)
             && super::gpu_fast_gemm::supports_vec4_u32(client)
             && fixed_plane_size(client).is_some()
-            && in_features.is_multiple_of(8)
-            && std::env::var_os("STARLING_GPU_NO_F16").is_none();
+            && in_features.is_multiple_of(8);
 
         let pack_bf16_as_f16 = |v: &[u16]| -> Option<Vec<u32>> {
             use rayon::prelude::*;
@@ -2932,6 +2941,7 @@ struct GpuSubsampler {
 pub struct GpuCohere2Session {
     client: Client,
     device_name: String,
+    quant_policy: GpuQuantPolicy,
     subsampler: GpuSubsampler,
     enc_layers: Vec<GpuEncLayer>,
     enc_final_norm: Handle,
@@ -2961,17 +2971,16 @@ pub struct GpuCohere2Session {
 }
 
 impl GpuCohere2Session {
-    /// Uploads all encoder + projector + decoder weights once into GPU VRAM.
+    /// Uploads all encoder + projector + decoder weights once into GPU VRAM using `policy`.
     pub fn upload(
         client: Client,
         device_name: String,
         encoder: &FastConformerEncoder,
         projector: &LinearWeight,
         decoder: &Cohere2Decoder,
+        policy: GpuQuantPolicy,
     ) -> Result<Self> {
         let up_f32 = |v: &[f32]| client.create_from_slice(f32::as_bytes(v));
-        let q8_all = std::env::var_os("STARLING_GPU_ALL_Q8").is_some();
-        let q8_dec = q8_all || std::env::var_os("STARLING_GPU_Q8").is_some();
         let sub = &encoder.subsampler;
         let subsampler = GpuSubsampler {
             channels: sub.channels,
@@ -2985,54 +2994,54 @@ impl GpuCohere2Session {
             conv5_b: up_f32(&sub.conv5_b),
             conv6_w: up_f32(&sub.conv6_w),
             conv6_b: up_f32(&sub.conv6_b),
-            out: GpuWeight::upload_with_q8(&client, &sub.out, q8_all)?,
+            out: GpuWeight::upload_with_policy(&client, &sub.out, policy, false)?,
         };
         let mut enc_layers = Vec::with_capacity(encoder.layers.len());
         for l in &encoder.layers {
             enc_layers.push(GpuEncLayer {
                 ffn1_norm: up_f32(&l.ffn1.norm),
-                ffn1_gate: GpuWeight::upload_with_q8(&client, &l.ffn1.gate, q8_all)?,
-                ffn1_up: GpuWeight::upload_with_q8(&client, &l.ffn1.up, q8_all)?,
-                ffn1_down: GpuWeight::upload_with_q8(&client, &l.ffn1.down, q8_all)?,
+                ffn1_gate: GpuWeight::upload_with_policy(&client, &l.ffn1.gate, policy, false)?,
+                ffn1_up: GpuWeight::upload_with_policy(&client, &l.ffn1.up, policy, false)?,
+                ffn1_down: GpuWeight::upload_with_policy(&client, &l.ffn1.down, policy, false)?,
                 attn_norm: up_f32(&l.attn.norm),
-                attn_q: GpuWeight::upload_with_q8(&client, &l.attn.q, q8_all)?,
-                attn_k: GpuWeight::upload_with_q8(&client, &l.attn.k, q8_all)?,
-                attn_v: GpuWeight::upload_with_q8(&client, &l.attn.v, q8_all)?,
-                attn_o: GpuWeight::upload_with_q8(&client, &l.attn.o, q8_all)?,
+                attn_q: GpuWeight::upload_with_policy(&client, &l.attn.q, policy, false)?,
+                attn_k: GpuWeight::upload_with_policy(&client, &l.attn.k, policy, false)?,
+                attn_v: GpuWeight::upload_with_policy(&client, &l.attn.v, policy, false)?,
+                attn_o: GpuWeight::upload_with_policy(&client, &l.attn.o, policy, false)?,
                 q_norm: up_f32(&l.attn.q_norm),
                 k_norm: up_f32(&l.attn.k_norm),
                 conv_norm: up_f32(&l.conv.norm),
-                conv_pw1: GpuWeight::upload_with_q8(&client, &l.conv.pw1, q8_all)?,
+                conv_pw1: GpuWeight::upload_with_policy(&client, &l.conv.pw1, policy, false)?,
                 dw_w: up_f32(&l.conv.dw_weight),
                 dw_b: up_f32(&l.conv.dw_bias),
-                conv_pw2: GpuWeight::upload_with_q8(&client, &l.conv.pw2, q8_all)?,
+                conv_pw2: GpuWeight::upload_with_policy(&client, &l.conv.pw2, policy, false)?,
                 ffn2_norm: up_f32(&l.ffn2.norm),
-                ffn2_gate: GpuWeight::upload_with_q8(&client, &l.ffn2.gate, q8_all)?,
-                ffn2_up: GpuWeight::upload_with_q8(&client, &l.ffn2.up, q8_all)?,
-                ffn2_down: GpuWeight::upload_with_q8(&client, &l.ffn2.down, q8_all)?,
+                ffn2_gate: GpuWeight::upload_with_policy(&client, &l.ffn2.gate, policy, false)?,
+                ffn2_up: GpuWeight::upload_with_policy(&client, &l.ffn2.up, policy, false)?,
+                ffn2_down: GpuWeight::upload_with_policy(&client, &l.ffn2.down, policy, false)?,
             });
         }
         let mut dec_layers = Vec::with_capacity(decoder.layers.len());
         for l in &decoder.layers {
             dec_layers.push(GpuDecLayer {
                 self_norm: up_f32(&l.self_norm),
-                self_q: GpuWeight::upload_with_q8(&client, &l.self_q, q8_dec)?,
-                self_k: GpuWeight::upload_with_q8(&client, &l.self_k, q8_dec)?,
-                self_v: GpuWeight::upload_with_q8(&client, &l.self_v, q8_dec)?,
-                self_o: GpuWeight::upload_with_q8(&client, &l.self_o, q8_dec)?,
+                self_q: GpuWeight::upload_with_policy(&client, &l.self_q, policy, true)?,
+                self_k: GpuWeight::upload_with_policy(&client, &l.self_k, policy, true)?,
+                self_v: GpuWeight::upload_with_policy(&client, &l.self_v, policy, true)?,
+                self_o: GpuWeight::upload_with_policy(&client, &l.self_o, policy, true)?,
                 self_q_norm: up_f32(&l.self_q_norm),
                 self_k_norm: up_f32(&l.self_k_norm),
                 cross_norm: up_f32(&l.cross_norm),
-                cross_q: GpuWeight::upload_with_q8(&client, &l.cross_q, q8_dec)?,
-                cross_k: GpuWeight::upload_with_q8(&client, &l.cross_k, q8_dec)?,
-                cross_v: GpuWeight::upload_with_q8(&client, &l.cross_v, q8_dec)?,
-                cross_o: GpuWeight::upload_with_q8(&client, &l.cross_o, q8_dec)?,
+                cross_q: GpuWeight::upload_with_policy(&client, &l.cross_q, policy, true)?,
+                cross_k: GpuWeight::upload_with_policy(&client, &l.cross_k, policy, true)?,
+                cross_v: GpuWeight::upload_with_policy(&client, &l.cross_v, policy, true)?,
+                cross_o: GpuWeight::upload_with_policy(&client, &l.cross_o, policy, true)?,
                 cross_q_norm: up_f32(&l.cross_q_norm),
                 cross_k_norm: up_f32(&l.cross_k_norm),
                 ffn_norm: up_f32(&l.ffn_norm),
-                ffn_gate: GpuWeight::upload_with_q8(&client, &l.ffn_gate, q8_dec)?,
-                ffn_up: GpuWeight::upload_with_q8(&client, &l.ffn_up, q8_dec)?,
-                ffn_down: GpuWeight::upload_with_q8(&client, &l.ffn_down, q8_dec)?,
+                ffn_gate: GpuWeight::upload_with_policy(&client, &l.ffn_gate, policy, true)?,
+                ffn_up: GpuWeight::upload_with_policy(&client, &l.ffn_up, policy, true)?,
+                ffn_down: GpuWeight::upload_with_policy(&client, &l.ffn_down, policy, true)?,
             });
         }
 
@@ -3042,8 +3051,9 @@ impl GpuCohere2Session {
             zero_bias: client.create_from_slice(f32::as_bytes(&[0.0f32])),
             subsampler,
             enc_final_norm: up_f32(&encoder.final_norm),
-            projector: GpuWeight::upload_with_q8(&client, projector, q8_all)?,
-            dec_embed: GpuWeight::upload_with_q8(&client, &decoder.embed, q8_dec)?,
+            projector: GpuWeight::upload_with_policy(&client, projector, policy, false)?,
+            dec_embed: GpuWeight::upload_with_policy(&client, &decoder.embed, policy, true)?,
+            quant_policy: policy,
             dec_final_norm: up_f32(&decoder.final_norm),
             enc_layers,
             dec_layers,
@@ -3075,6 +3085,10 @@ impl GpuCohere2Session {
 
     pub fn device_name(&self) -> &str {
         &self.device_name
+    }
+
+    pub fn quant_policy(&self) -> GpuQuantPolicy {
+        self.quant_policy
     }
 
     /// Runs the 3-stage ConvSubsampler entirely on GPU, keeping output `h: [t_enc, H_enc]`

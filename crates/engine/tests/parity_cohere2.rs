@@ -1,6 +1,6 @@
 use starling_engine::audio::{FrontendConfig, MelFrontend, split_audio_chunks_energy};
 use starling_engine::backend::{
-    BackendKind, BackendPreference, ComputeBackend, CpuSimdBackend, try_default_gpu,
+    BackendKind, BackendPreference, ComputeBackend, CpuSimdBackend, GpuQuantPolicy, try_default_gpu,
 };
 use starling_engine::cohere2::Cohere2Model;
 use starling_engine::cohere2::alignment::{
@@ -516,6 +516,22 @@ fn backend_preference_parsing() {
         BackendPreference::Specific(BackendKind::CubeclRocm)
     );
     assert!(BackendPreference::parse("bogus").is_err());
+
+    assert_eq!(
+        GpuQuantPolicy::parse("hybrid").unwrap(),
+        GpuQuantPolicy::HybridF16EncQ8Dec
+    );
+    assert_eq!(
+        GpuQuantPolicy::parse("auto").unwrap(),
+        GpuQuantPolicy::HybridF16EncQ8Dec
+    );
+    assert_eq!(GpuQuantPolicy::parse("FP16").unwrap(), GpuQuantPolicy::F16);
+    assert_eq!(GpuQuantPolicy::parse("bf16").unwrap(), GpuQuantPolicy::Bf16);
+    assert_eq!(
+        GpuQuantPolicy::parse("q8_0").unwrap(),
+        GpuQuantPolicy::AllQ8_0
+    );
+    assert!(GpuQuantPolicy::parse("bogus").is_err());
 }
 
 #[cfg(any(

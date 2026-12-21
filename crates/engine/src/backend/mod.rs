@@ -57,8 +57,9 @@ pub enum BackendKind {
 /// User-facing execution backend selection policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BackendPreference {
-    /// Automatically choose the fastest available backend (currently CPU SIMD for
-    /// small/integrated setups; pass `Gpu` or `Specific(...)` to force CubeCL GPU).
+    /// Automatically prefer a device-resident CubeCL GPU backend when available,
+    /// falling back seamlessly to [`CpuSimdBackend`] on CPU-only hosts or builds
+    /// compiled without GPU features.
     #[default]
     Auto,
     /// Force the pure-Rust SIMD CPU backend (`pulp` + `faer`).
@@ -68,6 +69,55 @@ pub enum BackendPreference {
     Gpu,
     /// Force a specific backend runtime.
     Specific(BackendKind),
+}
+
+/// Precision/quantization policy for device-resident GPU weight uploads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GpuQuantPolicy {
+    /// Hybrid policy (default): native `FP16` packed compute for the compute-bound
+    /// encoder + packed `Q8_0` weights for the memory-bandwidth-bound decoder.
+    #[default]
+    HybridF16EncQ8Dec,
+    /// Native `FP16` (with automatic `BF16` fallback) for both encoder and decoder.
+    F16,
+    /// Keep `BF16` weights on GPU (widest dynamic range; skips `FP16` conversion).
+    Bf16,
+    /// Quantize both encoder and decoder `BF16` weights to packed `Q8_0` for minimum
+    /// VRAM footprint (recommended for memory-constrained 2B deployments).
+    AllQ8_0,
+}
+
+impl GpuQuantPolicy {
+    /// Parses a user config / CLI / env value such as `"hybrid"`, `"f16"`, `"bf16"`, or `"q8_0"`.
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" | "hybrid" | "f16-q8" => Ok(Self::HybridF16EncQ8Dec),
+            "f16" | "fp16" => Ok(Self::F16),
+            "bf16" | "no-f16" => Ok(Self::Bf16),
+            "q8" | "q8_0" | "all-q8" | "int8" => Ok(Self::AllQ8_0),
+            other => Err(EngineError::InvalidInput(format!(
+                "unknown GPU quantization policy {other:?} (expected hybrid|f16|bf16|q8_0)"
+            ))),
+        }
+    }
+
+    /// Reads `STARLING_GPU_QUANT` (falling back to legacy `STARLING_GPU_ALL_Q8`,
+    /// `STARLING_GPU_Q8`, or `STARLING_GPU_NO_F16`) if set, else [`Self::default`].
+    pub fn from_env() -> Result<Self> {
+        if let Ok(v) = std::env::var("STARLING_GPU_QUANT") {
+            return Self::parse(&v);
+        }
+        if std::env::var_os("STARLING_GPU_ALL_Q8").is_some() {
+            return Ok(Self::AllQ8_0);
+        }
+        if std::env::var_os("STARLING_GPU_Q8").is_some() {
+            return Ok(Self::HybridF16EncQ8Dec);
+        }
+        if std::env::var_os("STARLING_GPU_NO_F16").is_some() {
+            return Ok(Self::Bf16);
+        }
+        Ok(Self::default())
+    }
 }
 
 impl BackendPreference {
@@ -268,14 +318,10 @@ pub fn try_default_gpu() -> Option<Arc<dyn ComputeBackend>> {
     }
 }
 
-/// Returns the default backend for host-resident models.
-///
-/// Until persistent device-resident weight handles and KV caches are wired into
-/// model sessions, [`CpuSimdBackend`] outperforms per-call GPU H2D/D2H transfers
-/// by >10× on typical desktop hardware. Call [`create_backend`] or [`try_default_gpu`]
-/// explicitly to target CubeCL GPU runtimes.
+/// Returns the default backend, preferring a device-resident CubeCL GPU runtime
+/// when compiled in and available on this host, else falling back to [`CpuSimdBackend`].
 pub fn default_backend() -> Arc<dyn ComputeBackend> {
-    Arc::new(CpuSimdBackend::new())
+    try_default_gpu().unwrap_or_else(|| Arc::new(CpuSimdBackend::new()))
 }
 
 /// Constructs a specific backend if compiled and available on this host.

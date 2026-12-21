@@ -19,7 +19,8 @@ use crate::audio::{FrontendConfig, MelFeatures, MelFrontend, split_audio_chunks_
 ))]
 use crate::backend::gpu_session::GpuCohere2Session;
 use crate::backend::{
-    BackendKind, BackendPreference, ComputeBackend, default_backend, resolve_backend,
+    BackendKind, BackendPreference, ComputeBackend, GpuQuantPolicy, default_backend,
+    resolve_backend,
 };
 use crate::cohere2::alignment::{AlignmentConfig, align_chunk_words};
 use crate::cohere2::decoder::{Cohere2Decoder, DecoderConfig, DecoderLayer};
@@ -581,6 +582,7 @@ fn assemble_model<'a>(
     has: &dyn Fn(&str) -> bool,
     get_view: &dyn Fn(&str) -> Result<(TensorView<'a>, bool)>,
     backend: Arc<dyn ComputeBackend>,
+    quant_policy: GpuQuantPolicy,
 ) -> Result<Cohere2Model> {
     validate_config(&config)?;
     let ec = &config.encoder;
@@ -774,6 +776,7 @@ fn assemble_model<'a>(
             &encoder,
             &projector,
             &decoder,
+            quant_policy,
         )?)
     } else {
         None
@@ -805,6 +808,14 @@ impl Cohere2Model {
     pub fn load_gguf(
         path: impl AsRef<Path>,
         backend: Option<Arc<dyn ComputeBackend>>,
+    ) -> Result<Self> {
+        Self::load_gguf_inner(path, backend, GpuQuantPolicy::from_env()?)
+    }
+
+    fn load_gguf_inner(
+        path: impl AsRef<Path>,
+        backend: Option<Arc<dyn ComputeBackend>>,
+        quant_policy: GpuQuantPolicy,
     ) -> Result<Self> {
         let g = GgufFile::open(path)?;
         let arch = g
@@ -946,6 +957,7 @@ impl Cohere2Model {
             &|name| g.contains(name),
             &|name| Ok((g.get_tensor_view(name)?, false)),
             backend,
+            quant_policy,
         )
     }
 
@@ -953,6 +965,14 @@ impl Cohere2Model {
     pub fn load_hf_snapshot(
         dir: impl AsRef<Path>,
         backend: Option<Arc<dyn ComputeBackend>>,
+    ) -> Result<Self> {
+        Self::load_hf_snapshot_inner(dir, backend, GpuQuantPolicy::from_env()?)
+    }
+
+    fn load_hf_snapshot_inner(
+        dir: impl AsRef<Path>,
+        backend: Option<Arc<dyn ComputeBackend>>,
+        quant_policy: GpuQuantPolicy,
     ) -> Result<Self> {
         let dir = dir.as_ref();
         let cfg_j: serde_json::Value =
@@ -1130,6 +1150,7 @@ impl Cohere2Model {
             &|name| adapter.contains(name),
             &|name| adapter.get_view(name),
             backend,
+            quant_policy,
         )
     }
 
@@ -1153,7 +1174,16 @@ impl Cohere2Model {
         path: impl AsRef<Path>,
         pref: BackendPreference,
     ) -> Result<Self> {
-        Self::load_gguf(path, Some(resolve_backend(pref)?))
+        Self::load_gguf_with_options(path, pref, GpuQuantPolicy::from_env()?)
+    }
+
+    /// Loads a Starling `cohere2` GGUF checkpoint using explicit backend and GPU quantization policies.
+    pub fn load_gguf_with_options(
+        path: impl AsRef<Path>,
+        pref: BackendPreference,
+        quant_policy: GpuQuantPolicy,
+    ) -> Result<Self> {
+        Self::load_gguf_inner(path, Some(resolve_backend(pref)?), quant_policy)
     }
 
     /// Loads a HuggingFace `CohereLabs/cohere-transcribe-2.0*` snapshot using a
@@ -1162,7 +1192,43 @@ impl Cohere2Model {
         dir: impl AsRef<Path>,
         pref: BackendPreference,
     ) -> Result<Self> {
-        Self::load_hf_snapshot(dir, Some(resolve_backend(pref)?))
+        Self::load_hf_snapshot_with_options(dir, pref, GpuQuantPolicy::from_env()?)
+    }
+
+    /// Loads a HuggingFace `CohereLabs/cohere-transcribe-2.0*` snapshot using explicit
+    /// backend and GPU quantization policies.
+    pub fn load_hf_snapshot_with_options(
+        dir: impl AsRef<Path>,
+        pref: BackendPreference,
+        quant_policy: GpuQuantPolicy,
+    ) -> Result<Self> {
+        Self::load_hf_snapshot_inner(dir, Some(resolve_backend(pref)?), quant_policy)
+    }
+
+    /// Returns the active [`GpuQuantPolicy`] when running on a device-resident GPU session.
+    pub fn active_gpu_quant_policy(&self) -> Option<GpuQuantPolicy> {
+        #[cfg(any(
+            feature = "wgpu",
+            feature = "vulkan",
+            feature = "metal",
+            feature = "cuda",
+            feature = "rocm",
+            feature = "cubecl-cpu"
+        ))]
+        {
+            self.gpu_session.as_ref().map(|g| g.quant_policy())
+        }
+        #[cfg(not(any(
+            feature = "wgpu",
+            feature = "vulkan",
+            feature = "metal",
+            feature = "cuda",
+            feature = "rocm",
+            feature = "cubecl-cpu"
+        )))]
+        {
+            None
+        }
     }
 
     #[allow(clippy::type_complexity)]
