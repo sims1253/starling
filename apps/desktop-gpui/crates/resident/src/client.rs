@@ -25,6 +25,13 @@ impl ResidentClient {
     }
 
     pub fn send(&mut self, command: ResidentCommand) -> Result<ResidentReply, String> {
+        let long_running = matches!(
+            command,
+            ResidentCommand::ReprocessTake { .. } | ResidentCommand::LoadModel
+        );
+        if long_running {
+            let _ = self.conn.set_read_timeout(Some(Duration::from_secs(600)));
+        }
         let id = format!("cli-{}", self.next_id);
         self.next_id += 1;
         let req = ResidentRequest {
@@ -32,22 +39,28 @@ impl ResidentClient {
             id: id.clone(),
             command,
         };
-        write_frame(&mut self.conn, &req).map_err(|e| format!("IPC write failed: {e}"))?;
-        loop {
-            let msg: ResidentResponse =
-                read_frame(&mut self.conn).map_err(|e| format!("IPC read failed: {e}"))?;
-            match msg {
-                ResidentResponse::Reply {
-                    id: reply_id,
-                    reply,
-                    ..
-                } if reply_id == id => return Ok(reply),
-                ResidentResponse::Event { .. } => continue,
-                ResidentResponse::Reply { id: reply_id, .. } => {
-                    return Err(format!("unexpected reply id {reply_id} (expected {id})"));
+        let result = (|| {
+            write_frame(&mut self.conn, &req).map_err(|e| format!("IPC write failed: {e}"))?;
+            loop {
+                let msg: ResidentResponse =
+                    read_frame(&mut self.conn).map_err(|e| format!("IPC read failed: {e}"))?;
+                match msg {
+                    ResidentResponse::Reply {
+                        id: reply_id,
+                        reply,
+                        ..
+                    } if reply_id == id => return Ok(reply),
+                    ResidentResponse::Event { .. } => continue,
+                    ResidentResponse::Reply { id: reply_id, .. } => {
+                        return Err(format!("unexpected reply id {reply_id} (expected {id})"));
+                    }
                 }
             }
+        })();
+        if long_running {
+            let _ = self.conn.set_read_timeout(Some(Duration::from_secs(10)));
         }
+        result
     }
 
     pub fn read_event(&mut self) -> Result<ResidentResponse, String> {

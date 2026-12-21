@@ -49,6 +49,120 @@ impl DaemonPhase {
     }
 }
 
+/// Non-destructive cleanup tier applied after raw ASR transcription.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CleanupTier {
+    /// Immutable engine output (zero post-processing).
+    Raw,
+    /// Deterministic local polish (spoken commands, dictionary replacements, whitespace).
+    #[default]
+    Polish,
+    /// Optional provider enhancement via `starling-processing` with timeout fallback to Polish/Raw.
+    Enhanced,
+}
+
+impl CleanupTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CleanupTier::Raw => "raw",
+            CleanupTier::Polish => "polish",
+            CleanupTier::Enhanced => "enhanced",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "raw" => Some(CleanupTier::Raw),
+            "polish" => Some(CleanupTier::Polish),
+            "enhanced" => Some(CleanupTier::Enhanced),
+            _ => None,
+        }
+    }
+}
+
+/// Target for staged (non-delivering) recordings triggered from the desktop UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StagedTarget {
+    Scratch,
+    Test,
+}
+
+impl StagedTarget {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StagedTarget::Scratch => "scratch",
+            StagedTarget::Test => "test",
+        }
+    }
+}
+
+/// User dictionary entry applied during local Polish cleanup.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DictionaryEntryDto {
+    pub word: String,
+    pub replacement: String,
+}
+
+/// Installation state for a pure-Rust engine model entry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case", rename_all_fields = "camelCase")]
+pub enum ModelInstallDto {
+    NotInstalled,
+    Downloading { done: u64, total: u64 },
+    Verifying,
+    Installed,
+    Failed { message: String },
+}
+
+/// Model catalog entry exposed over IPC v1 (`cohere2-nano`, `cohere2-2b`, `silero-vad`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelInfoDto {
+    pub id: String,
+    pub label: String,
+    pub family: String,
+    pub note: String,
+    pub size_bytes: Option<u64>,
+    pub recommended: bool,
+    pub download_available: bool,
+    pub installed_path: Option<String>,
+    pub install: ModelInstallDto,
+    pub active: bool,
+    pub loaded: bool,
+}
+
+/// One persisted version (Raw / Polish / Enhanced / re-process) of a take.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TakeVersionDto {
+    pub rev_id: String,
+    pub text: String,
+    pub model_id: Option<String>,
+    pub mode: Option<String>,
+    pub tier: CleanupTier,
+    pub fallback_reason: Option<String>,
+    pub created_utc: Option<String>,
+}
+
+/// History record returned by `list_history`, `get_take`, and `reprocess_take`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryTakeDto {
+    pub id: String,
+    pub created_utc: String,
+    pub duration_ms: u64,
+    pub sample_rate: u32,
+    pub status: String,
+    pub audio_format: String,
+    pub raw_text: String,
+    pub versions: Vec<TakeVersionDto>,
+    pub peaks: Vec<f32>,
+    pub problems: Vec<String>,
+}
+
 /// Complete status snapshot returned by `status --json` and pushed on state changes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -66,14 +180,65 @@ pub struct DaemonStatus {
     pub active_window_title: Option<String>,
     pub pill_placement: String,
     pub pill_placement_reason: Option<String>,
+    #[serde(default = "default_true")]
+    pub pill_enabled: bool,
+    #[serde(default = "default_pill_theme")]
+    pub pill_theme: String,
     pub shortcut_backend: String,
     pub a11y_backend: String,
     pub a11y_available: bool,
     pub allow_unverified: bool,
     /// Whether real audio capture + inference engine are attached to this daemon.
-    /// `false` in the foundation build unless a capture/engine host is wired.
+    /// `false` only in `--preview-lifecycle` mode without an attached capture host.
     pub audio_attached: bool,
+    /// Active selected model ID (e.g. `"cohere2-nano"`, `"cohere2-2b"`).
+    #[serde(default)]
+    pub active_model_id: Option<String>,
+    /// Whether the active ASR model is currently resident in memory.
+    #[serde(default)]
+    pub model_loaded: bool,
+    /// Active compute backend (`"cubecl-wgpu"`, `"cubecl-vulkan"`, `"cubecl-metal"`,
+    /// `"cubecl-cuda"`, `"cubecl-rocm"`, `"cpu-simd"`, or `"unloaded"`).
+    #[serde(default = "default_unloaded")]
+    pub engine_backend: String,
+    /// Human-readable device description reported by `starling-engine`.
+    #[serde(default)]
+    pub engine_device: Option<String>,
+    /// Active VAD backend (`"silero-vad-v5"`, `"energy-fallback"`, or `"disabled"`).
+    #[serde(default = "default_vad_backend")]
+    pub vad_backend: String,
+    /// Whether VAD detected speech during the active/most recent take.
+    #[serde(default)]
+    pub vad_speech_detected: bool,
+    /// Default non-destructive cleanup tier applied after transcription.
+    #[serde(default)]
+    pub cleanup_tier: CleanupTier,
+    /// Set when the active take is a staged recording (no system delivery).
+    #[serde(default)]
+    pub staged_target: Option<StagedTarget>,
+    /// Final transcript text from the most recent completed take (normal or staged).
+    #[serde(default)]
+    pub last_transcript: Option<String>,
+    /// Count of installed pure-Rust ASR models available for immediate loading.
+    #[serde(default)]
+    pub models_available: usize,
     pub resident_rss_bytes: Option<u64>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_pill_theme() -> String {
+    "dark".to_string()
+}
+
+fn default_unloaded() -> String {
+    "unloaded".to_string()
+}
+
+fn default_vad_backend() -> String {
+    "disabled".to_string()
 }
 
 /// Commands sent from `starling` CLI, `starling-pill`, or the Electron UI to `starlingd`.
@@ -82,10 +247,32 @@ pub struct DaemonStatus {
 pub enum ResidentCommand {
     Toggle,
     Start,
+    /// Start a staged recording (`scratch` or `test`) that transcribes and emits
+    /// `final_transcript` without performing system text delivery.
+    StartStaged { target: StagedTarget },
     Stop,
     Cancel,
     PasteLast,
     SetMode { mode: String },
+    SetPill { enabled: bool, theme: String },
+    SetCleanupTier { tier: CleanupTier },
+    GetDictionary,
+    SetDictionary { entries: Vec<DictionaryEntryDto> },
+    ListModels,
+    SelectModel { model_id: String, backend: Option<String> },
+    InstallModel { model_id: String, source_path: Option<String> },
+    DeleteModel { model_id: String },
+    LoadModel,
+    UnloadModel,
+    ListHistory { offset: usize, limit: usize },
+    GetTake { capture_id: String },
+    ReprocessTake {
+        capture_id: String,
+        model_id: Option<String>,
+        mode: Option<String>,
+        tier: Option<CleanupTier>,
+    },
+    DeleteTake { capture_id: String },
     Status,
     SystemCheck,
     Subscribe,
@@ -215,6 +402,42 @@ pub enum ResidentEvent {
         click_through: bool,
         screen_share_excluded: bool,
     },
+    FinalTranscript {
+        capture_id: Option<String>,
+        staged_target: Option<StagedTarget>,
+        raw_text: String,
+        text: String,
+        tier_used: CleanupTier,
+        fallback_reason: Option<String>,
+        model_id: Option<String>,
+        mode: String,
+        backend: String,
+    },
+    DictionaryChanged {
+        entries: Vec<DictionaryEntryDto>,
+    },
+    ModelStatus {
+        model_id: String,
+        install: ModelInstallDto,
+        active: bool,
+        loaded: bool,
+        backend: String,
+        device: Option<String>,
+    },
+    HistoryUpdated {
+        capture_id: String,
+        action: String,
+    },
+    VadState {
+        speech_detected: bool,
+        probability: Option<f32>,
+    },
+    CleanupResult {
+        capture_id: String,
+        requested_tier: CleanupTier,
+        used_tier: CleanupTier,
+        fallback_reason: Option<String>,
+    },
     Error {
         code: String,
         message: String,
@@ -249,6 +472,30 @@ pub enum ResidentReply {
     },
     SystemCheck {
         report: SystemCheckDto,
+    },
+    Dictionary {
+        entries: Vec<DictionaryEntryDto>,
+    },
+    Models {
+        models: Vec<ModelInfoDto>,
+        active_model_id: Option<String>,
+        active_backend: String,
+        active_device: Option<String>,
+        model_loaded: bool,
+    },
+    History {
+        takes: Vec<HistoryTakeDto>,
+        total: usize,
+        offset: usize,
+    },
+    Take {
+        take: HistoryTakeDto,
+    },
+    Reprocessed {
+        take: HistoryTakeDto,
+        text: String,
+        tier_used: CleanupTier,
+        fallback_reason: Option<String>,
     },
     Subscribed {
         protocol: u32,

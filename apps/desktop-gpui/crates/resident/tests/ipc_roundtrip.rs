@@ -1,27 +1,181 @@
-use std::time::Duration;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use starling_engine::vad::{SileroVad, SileroWeights, VadConfig};
+use starling_engine::{AsrOptions, AsrProvider, BackendKind, CancelToken, EngineError, Transcript, TranscriptMode};
+use starling_insertion::paste::MemoryClipboard;
+use starling_insertion::testing::{FakeBackend, FakeTarget};
+use starling_insertion::Inserter;
 use starling_pill::PillThemeMode;
-use starling_resident::{
-    DaemonConfig, DaemonPhase, ResidentClient, ResidentCommand, ResidentDaemon, ResidentEvent,
-    ResidentReply, ResidentRequest, ResidentResponse, PROTOCOL_VERSION,
-};
+use starling_processing::contract::{Failure, FailureReason, Locality, ProviderDecl, ProviderKind, TransformKind, TransformRequest};
+use starling_processing::providers::Provider;
+use starling_processing::CancelToken as ProcessingCancelToken;
+use starling_resident::capture::ReplayCaptureFactory;
+use starling_resident::cleanup::CleanupConfig;
+use starling_resident::engine_worker::{AsrLoader, LoadedAsr};
+use starling_resident::models::{BackendPreference, MODEL_COHERE2_2B, MODEL_COHERE2_NANO};
 use starling_resident::protocol::{read_frame, write_frame};
+use starling_resident::{
+    CleanupTier, DaemonConfig, DaemonPhase, DictionaryEntryDto, ResidentClient, ResidentCommand,
+    ResidentDaemon, ResidentEvent, ResidentReply, ResidentRequest, ResidentResponse, StagedTarget,
+    PROTOCOL_VERSION,
+};
 use starling_runtime_host::platform;
+
+struct StubAsr {
+    calls: Arc<AtomicUsize>,
+    delay: Duration,
+    text: String,
+}
+
+impl AsrProvider for StubAsr {
+    fn model_name(&self) -> &str {
+        "stub-cohere2-nano"
+    }
+    fn sample_rate(&self) -> u32 {
+        16_000
+    }
+    fn supported_languages(&self) -> &[String] {
+        &[]
+    }
+    fn supports_word_timestamps(&self) -> bool {
+        false
+    }
+    fn transcribe(
+        &self,
+        pcm: &[f32],
+        opts: &AsrOptions,
+        cancel: &CancelToken,
+    ) -> Result<Transcript, EngineError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let started = Instant::now();
+        while started.elapsed() < self.delay {
+            cancel.check()?;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        cancel.check()?;
+        let mode_tag = match opts.mode {
+            TranscriptMode::Verbatim => "verbatim",
+            TranscriptMode::Clean => "clean",
+        };
+        let secs = pcm.len() as f32 / 16_000.0;
+        Ok(Transcript {
+            text: format!("{} ({mode_tag}, {secs:.1}s)", self.text),
+            words: None,
+        })
+    }
+}
+
+struct StubLoader {
+    calls: Arc<AtomicUsize>,
+    loads: Arc<AtomicUsize>,
+    delay: Duration,
+    text: String,
+}
+
+impl AsrLoader for StubLoader {
+    fn load(
+        &self,
+        model_id: &str,
+        _path: &Path,
+        _backend_pref: BackendPreference,
+    ) -> Result<LoadedAsr, String> {
+        self.loads.fetch_add(1, Ordering::SeqCst);
+        Ok(LoadedAsr {
+            model_id: model_id.to_string(),
+            provider: Arc::new(StubAsr {
+                calls: self.calls.clone(),
+                delay: self.delay,
+                text: self.text.clone(),
+            }),
+            backend_kind: BackendKind::CpuSimd,
+            device_name: "cpu-simd (stub)".to_string(),
+        })
+    }
+}
+
+struct TimeoutEnhancedProvider {
+    decl: ProviderDecl,
+}
+
+impl TimeoutEnhancedProvider {
+    fn new() -> Self {
+        Self {
+            decl: ProviderDecl {
+                schema_version: 1,
+                id: "timeout-enhancer".into(),
+                route: "local-test".into(),
+                kind: ProviderKind::OpenaiCompatible,
+                locality: Locality::Local,
+                transform_kinds: vec![TransformKind::Clean],
+                languages: vec!["en".into()],
+                instructions: false,
+                context_fields: Vec::new(),
+                model: "test".into(),
+                artifact: None,
+                max_input_chars: 16_000,
+            },
+        }
+    }
+}
+
+impl Provider for TimeoutEnhancedProvider {
+    fn declaration(&self) -> &ProviderDecl {
+        &self.decl
+    }
+    fn run(
+        &self,
+        _request: &TransformRequest,
+        _on_delta: &mut dyn FnMut(&str),
+        cancel: &ProcessingCancelToken,
+    ) -> Result<String, Failure> {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            if cancel.is_cancelled() {
+                return Err(Failure::new(FailureReason::Cancelled, false, "cancelled"));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok("SHOULD NOT APPEAR".into())
+    }
+}
+
+fn synthetic_silero_provider() -> Box<dyn starling_engine::VadProvider> {
+    let mut w = SileroWeights::synthetic_for_test();
+    w.out_conv.bias = vec![-2.0];
+    w.out_conv.weight = vec![1.0; 128];
+    Box::new(SileroVad::new(
+        w,
+        VadConfig {
+            threshold: 0.5,
+            neg_threshold: 0.35,
+            min_speech_samples: 512,
+            min_silence_samples: 512,
+            speech_pad_samples: 64,
+        },
+    ))
+}
 
 #[test]
 fn daemon_ipc_lifecycle_subscribe_and_version_check() {
     let tmp = tempfile::tempdir().unwrap();
     let socket = tmp.path().join("resident.sock");
+    let data_dir = tmp.path().join("data");
 
     let daemon = ResidentDaemon::start(DaemonConfig {
         socket_path: socket.clone(),
-        enable_pill: false,
-        theme: PillThemeMode::Dark,
+        data_dir,
+        enable_pill: Some(false),
+        enable_hotkeys: false,
+        theme: Some(PillThemeMode::Dark),
         click_through: true,
         screen_share_excluded: true,
-        mode: "Direct".to_string(),
+        mode: Some("Direct".to_string()),
         allow_unverified: false,
         preview_lifecycle: true,
+        ..Default::default()
     })
     .unwrap();
 
@@ -32,6 +186,7 @@ fn daemon_ipc_lifecycle_subscribe_and_version_check() {
             assert_eq!(protocol, PROTOCOL_VERSION);
             assert_eq!(status.phase, DaemonPhase::Idle);
             assert_eq!(status.mode, "Direct");
+            assert!(!status.audio_attached);
         }
         other => panic!("expected Subscribed, got {other:?}"),
     }
@@ -57,6 +212,40 @@ fn daemon_ipc_lifecycle_subscribe_and_version_check() {
         other => panic!("expected Ack, got {other:?}"),
     }
 
+    // SetPill toggles state and theme live.
+    match cli
+        .send(ResidentCommand::SetPill {
+            enabled: false,
+            theme: "high_contrast".to_string(),
+        })
+        .unwrap()
+    {
+        ResidentReply::Status { status } => {
+            assert!(!status.pill_enabled);
+            assert_eq!(status.pill_theme, "high_contrast");
+        }
+        other => panic!("expected Status, got {other:?}"),
+    }
+
+    // Dictionary roundtrip.
+    let entries = vec![DictionaryEntryDto {
+        word: "cube cl".into(),
+        replacement: "CubeCL".into(),
+    }];
+    match cli
+        .send(ResidentCommand::SetDictionary {
+            entries: entries.clone(),
+        })
+        .unwrap()
+    {
+        ResidentReply::Dictionary { entries: saved } => assert_eq!(saved, entries),
+        other => panic!("expected Dictionary, got {other:?}"),
+    }
+    match cli.send(ResidentCommand::GetDictionary).unwrap() {
+        ResidentReply::Dictionary { entries: got } => assert_eq!(got, entries),
+        other => panic!("expected Dictionary, got {other:?}"),
+    }
+
     // Cancel returns to idle.
     match cli.send(ResidentCommand::Cancel).unwrap() {
         ResidentReply::Status { status } => {
@@ -77,7 +266,7 @@ fn daemon_ipc_lifecycle_subscribe_and_version_check() {
     // Verify subscriber received lifecycle events.
     let mut saw_listening = false;
     let mut saw_mode_clean = false;
-    for _ in 0..8 {
+    for _ in 0..16 {
         if let Ok(ResidentResponse::Event { event, .. }) = sub.read_event() {
             match event {
                 ResidentEvent::StateChanged { status }
@@ -126,28 +315,478 @@ fn daemon_ipc_lifecycle_subscribe_and_version_check() {
 }
 
 #[test]
-fn daemon_without_preview_flag_refuses_simulated_start() {
+fn end_to_end_live_wav_silero_vad_engine_cleanup_flac_delivery_and_reprocess() {
     let tmp = tempfile::tempdir().unwrap();
-    let socket = tmp.path().join("honest.sock");
+    let socket = tmp.path().join("live.sock");
+    let data_dir = tmp.path().join("data");
+    let models_dir = data_dir.join("models");
+    std::fs::create_dir_all(&models_dir).unwrap();
+
+    // Stage placeholder checkpoints so catalog resolves cohere2-nano & cohere2-2b.
+    let nano_path = models_dir.join("cohere2-nano.gguf");
+    let big_path = models_dir.join("cohere2-2b.gguf");
+    std::fs::write(&nano_path, b"GGUF").unwrap();
+    std::fs::write(&big_path, b"GGUF").unwrap();
+
+    let wav_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../dictation/assets/librispeech-2086-149220-0033.wav");
+    let capture_factory = Arc::new(ReplayCaptureFactory::from_wav_file(&wav_path).unwrap());
+
+    let fake_backend = Arc::new(FakeBackend::new());
+    fake_backend.focus(FakeTarget::named("Notes", "doc"));
+    let inserter = Arc::new(Inserter::with_backends(vec![Box::new(fake_backend.clone())]));
+
+    let shared_clip = Arc::new(Mutex::new(MemoryClipboard::new(Some("original clipboard"))));
+    let clip_factory: starling_resident::daemon::ClipboardFactory = {
+        let clip = shared_clip.clone();
+        Arc::new(move || {
+            let guard = clip.lock().unwrap();
+            Box::new(MemoryClipboard::new(guard.current_text().as_deref()))
+        })
+    };
+
+    let asr_calls = Arc::new(AtomicUsize::new(0));
+    let asr_loads = Arc::new(AtomicUsize::new(0));
+    let loader = Arc::new(StubLoader {
+        calls: asr_calls.clone(),
+        loads: asr_loads.clone(),
+        delay: Duration::from_millis(10),
+        text: "hello cube cl world".to_string(),
+    });
 
     let daemon = ResidentDaemon::start(DaemonConfig {
         socket_path: socket.clone(),
-        enable_pill: false,
+        data_dir: data_dir.clone(),
+        enable_pill: Some(false),
+        enable_hotkeys: false,
+        mode: Some("Direct".to_string()),
+        idle_evict_after: Duration::from_secs(60),
+        cleanup: CleanupConfig {
+            enhanced_provider: Some(Arc::new(TimeoutEnhancedProvider::new())),
+            enhanced_timeout: Duration::from_millis(60),
+            ..Default::default()
+        },
+        capture_factory: Some(capture_factory),
+        asr_loader: Some(loader),
+        inserter: Some(inserter),
+        clipboard_factory: Some(clip_factory),
+        vad_override: Some(Arc::new(Mutex::new(Some(synthetic_silero_provider())))),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let mut sub = ResidentClient::connect(&socket).unwrap();
+    match sub.send(ResidentCommand::Subscribe).unwrap() {
+        ResidentReply::Subscribed { status, .. } => {
+            assert!(status.audio_attached);
+            assert!(!status.model_loaded, "model must be demand-loaded, not eager");
+            assert_eq!(status.vad_backend, "silero-vad-v5");
+            assert_eq!(status.models_available, 2);
+        }
+        other => panic!("expected Subscribed, got {other:?}"),
+    }
+
+    let mut cli = ResidentClient::connect(&socket).unwrap();
+
+    // Configure dictionary + Enhanced tier (which will time out and fall back to Polish!).
+    cli.send(ResidentCommand::SetDictionary {
+        entries: vec![DictionaryEntryDto {
+            word: "cube cl".into(),
+            replacement: "CubeCL".into(),
+        }],
+    })
+    .unwrap();
+    cli.send(ResidentCommand::SetCleanupTier {
+        tier: CleanupTier::Enhanced,
+    })
+    .unwrap();
+
+    // Verify diagnostics report pure-Rust engine + store_v2.
+    match cli.send(ResidentCommand::SystemCheck).unwrap() {
+        ResidentReply::SystemCheck { report } => {
+            assert!(report.lines.iter().any(|l| l.topic == "Inference engine" && l.summary.contains("zero GGML")));
+            assert!(report.lines.iter().any(|l| l.topic == "History store" && l.verdict == "ok"));
+        }
+        other => panic!("expected SystemCheck, got {other:?}"),
+    }
+
+    // Start live dictation (honest `Starting` until first audio chunk arrives -> `Listening`), then stop.
+    match cli.send(ResidentCommand::Start).unwrap() {
+        ResidentReply::Status { status } => {
+            assert!(matches!(status.phase, DaemonPhase::Starting | DaemonPhase::Listening));
+        }
+        other => panic!("expected Starting/Listening, got {other:?}"),
+    }
+    std::thread::sleep(Duration::from_millis(350));
+    match cli.send(ResidentCommand::Stop).unwrap() {
+        ResidentReply::Status { status } => assert_eq!(status.phase, DaemonPhase::Processing),
+        other => panic!("expected Processing, got {other:?}"),
+    }
+
+    // Wait for FinalTranscript + DeliveryResult + Idle.
+    let mut saw_final = None;
+    let mut saw_delivery_ok = false;
+    let mut saw_audio_level = false;
+    let mut capture_id = None;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Ok(ResidentResponse::Event { event, .. }) = sub.read_event() {
+            match event {
+                ResidentEvent::AudioLevel { .. } => saw_audio_level = true,
+                ResidentEvent::FinalTranscript {
+                    capture_id: cid,
+                    raw_text,
+                    text,
+                    tier_used,
+                    fallback_reason,
+                    staged_target,
+                    ..
+                } => {
+                    assert!(staged_target.is_none());
+                    assert_eq!(tier_used, CleanupTier::Polish, "timed-out Enhanced must fall back to Polish");
+                    assert!(fallback_reason.as_deref().unwrap_or("").contains("timed out"));
+                    assert!(raw_text.contains("cube cl"));
+                    assert!(text.contains("CubeCL"), "dictionary replacement must apply: {text}");
+                    capture_id = cid;
+                    saw_final = Some(text);
+                }
+                ResidentEvent::DeliveryResult { ok, .. } => {
+                    saw_delivery_ok = ok;
+                    if saw_final.is_some() {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let delivered_text = saw_final.expect("must receive FinalTranscript");
+    assert!(saw_audio_level, "must receive AudioLevel events");
+    assert!(saw_delivery_ok, "must receive DeliveryResult(ok=true)");
+    assert!(fake_backend.field().contains(&delivered_text));
+    assert_eq!(asr_loads.load(Ordering::SeqCst), 1, "model should load once on demand");
+
+    // Verify FLAC persistence in store_v2 history (compression runs async off delivery path)!
+    let cid = capture_id.expect("normal dictation must persist to store_v2");
+    let flac_deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_flac = false;
+    while Instant::now() < flac_deadline {
+        if let ResidentReply::History { takes, total, .. } = cli
+            .send(ResidentCommand::ListHistory {
+                offset: 0,
+                limit: 10,
+            })
+            .unwrap()
+        {
+            assert_eq!(total, 1);
+            assert_eq!(takes[0].id, cid);
+            assert!(!takes[0].peaks.is_empty(), "history take must include cached waveform peaks");
+            assert!(takes[0].versions.len() >= 2, "must retain Raw and Polish revisions");
+            // Committed head (Polish) must appear last for Electron default selection.
+            assert_eq!(takes[0].versions.last().unwrap().tier, CleanupTier::Polish);
+            if takes[0].audio_format == "flac" {
+                saw_flac = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(saw_flac, "history audio must compress to FLAC asynchronously off delivery path");
+
+    // limit: 0 must return 0 takes with accurate total.
+    match cli
+        .send(ResidentCommand::ListHistory {
+            offset: 0,
+            limit: 0,
+        })
+        .unwrap()
+    {
+        ResidentReply::History { takes, total, .. } => {
+            assert!(takes.is_empty());
+            assert_eq!(total, 1);
+        }
+        other => panic!("expected History, got {other:?}"),
+    }
+
+    // Re-process ("Process Again") with Cohere 2.0 2B, Clean mode, Raw tier.
+    match cli
+        .send(ResidentCommand::ReprocessTake {
+            capture_id: cid.clone(),
+            model_id: Some(MODEL_COHERE2_2B.to_string()),
+            mode: Some("Clean".to_string()),
+            tier: Some(CleanupTier::Raw),
+        })
+        .unwrap()
+    {
+        ResidentReply::Reprocessed {
+            take,
+            text,
+            tier_used,
+            ..
+        } => {
+            assert_eq!(tier_used, CleanupTier::Raw);
+            assert!(text.contains("(clean,"), "Clean mode must route to TranscriptMode::Clean: {text}");
+            assert!(take.versions.len() >= 3, "reprocess must append non-destructively");
+        }
+        other => panic!("expected Reprocessed, got {other:?}"),
+    }
+
+    // Check LastDictation is available for paste_last.
+    match cli.send(ResidentCommand::Status).unwrap() {
+        ResidentReply::Status { status } => {
+            assert!(status.last_dictation_available);
+            assert_eq!(status.last_transcript.as_deref(), Some(delivered_text.as_str()));
+        }
+        other => panic!("expected Status, got {other:?}"),
+    }
+
+    // StartStaged(Test) must NOT deliver and must NOT persist to store_v2.
+    let typed_before = fake_backend.insertions().len();
+    cli.send(ResidentCommand::StartStaged {
+        target: StagedTarget::Test,
+    })
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+    cli.send(ResidentCommand::Stop).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_staged = false;
+    while Instant::now() < deadline {
+        if let Ok(ResidentResponse::Event {
+            event:
+                ResidentEvent::FinalTranscript {
+                    capture_id: None,
+                    staged_target: Some(StagedTarget::Test),
+                    ..
+                },
+            ..
+        }) = sub.read_event()
+        {
+            saw_staged = true;
+            break;
+        }
+    }
+    assert!(saw_staged, "must emit FinalTranscript for staged test take");
+    assert_eq!(fake_backend.insertions().len(), typed_before, "staged take must NOT deliver text");
+    match cli
+        .send(ResidentCommand::ListHistory {
+            offset: 0,
+            limit: 10,
+        })
+        .unwrap()
+    {
+        ResidentReply::History { total, .. } => {
+            assert_eq!(total, 1, "test staged take must NOT persist to history");
+        }
+        other => panic!("expected History, got {other:?}"),
+    }
+
+    // Model list / select / unload.
+    match cli.send(ResidentCommand::ListModels).unwrap() {
+        ResidentReply::Models { models, model_loaded, .. } => {
+            assert!(model_loaded);
+            assert!(models.iter().any(|m| m.id == MODEL_COHERE2_NANO));
+            assert!(models.iter().any(|m| m.id == MODEL_COHERE2_2B));
+        }
+        other => panic!("expected Models, got {other:?}"),
+    }
+    match cli.send(ResidentCommand::UnloadModel).unwrap() {
+        ResidentReply::Models { model_loaded, .. } => assert!(!model_loaded),
+        other => panic!("expected Models, got {other:?}"),
+    }
+
+    let _ = cli.send(ResidentCommand::Shutdown);
+    daemon.wait_and_cleanup();
+}
+
+#[test]
+fn quiet_audio_still_transcribes_and_cancel_aborts_delivery() {
+    let tmp = tempfile::tempdir().unwrap();
+    let socket = tmp.path().join("quiet.sock");
+    let data_dir = tmp.path().join("data");
+    let models_dir = data_dir.join("models");
+    std::fs::create_dir_all(&models_dir).unwrap();
+    std::fs::write(models_dir.join("cohere2-nano.gguf"), b"GGUF").unwrap();
+
+    // Very quiet PCM below energy threshold (simulates quiet speech VAD misses).
+    let quiet_pcm = vec![0.0005f32; 8_000];
+    let capture_factory = Arc::new(ReplayCaptureFactory::new(quiet_pcm, 16_000));
+    let fake_backend = Arc::new(FakeBackend::new());
+    fake_backend.focus(FakeTarget::named("Editor", "draft"));
+    let inserter = Arc::new(Inserter::with_backends(vec![Box::new(fake_backend.clone())]));
+
+    let daemon = ResidentDaemon::start(DaemonConfig {
+        socket_path: socket.clone(),
+        data_dir: data_dir.clone(),
+        enable_pill: Some(false),
+        enable_hotkeys: false,
+        capture_factory: Some(capture_factory),
+        asr_loader: Some(Arc::new(StubLoader {
+            calls: Arc::new(AtomicUsize::new(0)),
+            loads: Arc::new(AtomicUsize::new(0)),
+            delay: Duration::from_millis(5),
+            text: "whispered note".to_string(),
+        })),
+        inserter: Some(inserter),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let mut sub = ResidentClient::connect(&socket).unwrap();
+    sub.send(ResidentCommand::Subscribe).unwrap();
+    let mut cli = ResidentClient::connect(&socket).unwrap();
+    cli.send(ResidentCommand::Start).unwrap();
+    std::thread::sleep(Duration::from_millis(120));
+    cli.send(ResidentCommand::Stop).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut got_whisper = false;
+    let mut got_delivered = false;
+    while Instant::now() < deadline {
+        if let Ok(ResidentResponse::Event { event, .. }) = sub.read_event() {
+            match event {
+                ResidentEvent::FinalTranscript { text, .. } if text.contains("whispered note") => {
+                    got_whisper = true;
+                }
+                ResidentEvent::DeliveryResult { ok: true, .. } => {
+                    got_delivered = true;
+                }
+                _ => {}
+            }
+            if got_whisper && got_delivered {
+                break;
+            }
+        }
+    }
+    assert!(got_whisper, "manual Stop must transcribe quiet audio even when VAD misses it");
+    assert!(got_delivered, "first take must finish delivering before cancel test");
+
+    // Cancel aborts without delivering a second take.
+    let typed_before = fake_backend.insertions().len();
+    cli.send(ResidentCommand::Start).unwrap();
+    cli.send(ResidentCommand::Cancel).unwrap();
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(fake_backend.insertions().len(), typed_before);
+
+    // StartStaged(Scratch) must persist to store_v2 with ZERO delivery.
+    cli.send(ResidentCommand::StartStaged {
+        target: StagedTarget::Scratch,
+    })
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(120));
+    cli.send(ResidentCommand::Stop).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut scratch_cid = None;
+    while Instant::now() < deadline {
+        if let Ok(ResidentResponse::Event {
+            event:
+                ResidentEvent::FinalTranscript {
+                    capture_id,
+                    staged_target: Some(StagedTarget::Scratch),
+                    ..
+                },
+            ..
+        }) = sub.read_event()
+        {
+            scratch_cid = capture_id;
+            break;
+        }
+    }
+    assert!(scratch_cid.is_some(), "scratch staged take must persist to store_v2");
+    assert_eq!(fake_backend.insertions().len(), typed_before, "scratch staged take must NOT deliver");
+
+    // DeleteTake must remove both capture AND its document/revisions from SQLite.
+    let scid = scratch_cid.unwrap();
+    cli.send(ResidentCommand::DeleteTake {
+        capture_id: scid.clone(),
+    })
+    .unwrap();
+    let store_v2 = starling_dictation::store_v2::StoreV2::open(data_dir.join("store_v2")).unwrap();
+    assert!(store_v2.get_document(&scid).unwrap().is_none(), "deleted take must not leave orphan revisions");
+    drop(store_v2);
+
+    // Cancelled take must NOT leave a journal behind in journals/ for recovery.
+    let _ = cli.send(ResidentCommand::Shutdown);
+    daemon.wait_and_cleanup();
+    let journals_dir = data_dir.join("journals");
+    let leftover: Vec<_> = std::fs::read_dir(&journals_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("sj"))
+        .collect();
+    assert!(leftover.is_empty(), "cancelled journals must be discarded, found {leftover:?}");
+}
+
+#[test]
+fn busy_rejects_overlapping_take_during_processing_and_config_persists_across_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let socket = tmp.path().join("busy.sock");
+    let data_dir = tmp.path().join("data");
+    let models_dir = data_dir.join("models");
+    std::fs::create_dir_all(&models_dir).unwrap();
+    std::fs::write(models_dir.join("cohere2-nano.gguf"), b"GGUF").unwrap();
+
+    let daemon = ResidentDaemon::start(DaemonConfig {
+        socket_path: socket.clone(),
+        data_dir: data_dir.clone(),
+        enable_pill: Some(false),
+        enable_hotkeys: false,
+        capture_factory: Some(Arc::new(ReplayCaptureFactory::new(vec![0.1f32; 8_000], 16_000))),
+        asr_loader: Some(Arc::new(StubLoader {
+            calls: Arc::new(AtomicUsize::new(0)),
+            loads: Arc::new(AtomicUsize::new(0)),
+            delay: Duration::from_millis(500),
+            text: "slow take".to_string(),
+        })),
         ..Default::default()
     })
     .unwrap();
 
     let mut cli = ResidentClient::connect(&socket).unwrap();
-    match cli.send(ResidentCommand::Status).unwrap() {
-        ResidentReply::Status { status } => assert!(!status.audio_attached),
-        other => panic!("expected Status, got {other:?}"),
+    cli.send(ResidentCommand::SetMode {
+        mode: "Notes".to_string(),
+    })
+    .unwrap();
+    cli.send(ResidentCommand::SetPill {
+        enabled: false,
+        theme: "light".to_string(),
+    })
+    .unwrap();
+
+    cli.send(ResidentCommand::StartStaged {
+        target: StagedTarget::Test,
+    })
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(120));
+    cli.send(ResidentCommand::Stop).unwrap();
+
+    // While slow take is in Processing, a second Start MUST return `busy`.
+    match cli.send(ResidentCommand::Start).unwrap() {
+        ResidentReply::Error { code, .. } => assert_eq!(code, "busy"),
+        other => panic!("expected busy error during Processing, got {other:?}"),
     }
-    for cmd in [ResidentCommand::Start, ResidentCommand::Toggle] {
-        match cli.send(cmd).unwrap() {
-            ResidentReply::Error { code, .. } => assert_eq!(code, "audio_capture_unavailable"),
-            other => panic!("expected audio_capture_unavailable, got {other:?}"),
-        }
-    }
+
+    // Cancel during Processing must succeed cleanly and allow clean shutdown.
+    let _ = cli.send(ResidentCommand::Cancel);
     let _ = cli.send(ResidentCommand::Shutdown);
     daemon.wait_and_cleanup();
+
+    // Restart with default (None) overrides: persisted mode & theme MUST survive!
+    let daemon2 = ResidentDaemon::start(DaemonConfig {
+        socket_path: socket.clone(),
+        data_dir,
+        enable_hotkeys: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut cli2 = ResidentClient::connect(&socket).unwrap();
+    match cli2.send(ResidentCommand::Status).unwrap() {
+        ResidentReply::Status { status } => {
+            assert_eq!(status.mode, "Notes");
+            assert!(!status.pill_enabled);
+            assert_eq!(status.pill_theme, "light");
+        }
+        other => panic!("expected Status, got {other:?}"),
+    }
+    let _ = cli2.send(ResidentCommand::Shutdown);
+    daemon2.wait_and_cleanup();
 }

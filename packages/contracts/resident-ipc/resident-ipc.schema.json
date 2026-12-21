@@ -62,6 +62,26 @@
       ],
       "type": "object"
     },
+    "CleanupTier": {
+      "description": "Non-destructive cleanup tier applied after raw ASR transcription.",
+      "oneOf": [
+        {
+          "const": "raw",
+          "description": "Immutable engine output (zero post-processing).",
+          "type": "string"
+        },
+        {
+          "const": "polish",
+          "description": "Deterministic local polish (spoken commands, dictionary replacements, whitespace).",
+          "type": "string"
+        },
+        {
+          "const": "enhanced",
+          "description": "Optional provider enhancement via `starling-processing` with timeout fallback to Polish/Raw.",
+          "type": "string"
+        }
+      ]
+    },
     "DaemonPhase": {
       "description": "High-level resident daemon state.",
       "enum": [
@@ -92,6 +112,14 @@
             "null"
           ]
         },
+        "activeModelId": {
+          "default": null,
+          "description": "Active selected model ID (e.g. `\"cohere2-nano\"`, `\"cohere2-2b\"`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "activeTake": {
           "format": "uint64",
           "minimum": 0,
@@ -110,22 +138,60 @@
           "type": "boolean"
         },
         "audioAttached": {
-          "description": "Whether real audio capture + inference engine are attached to this daemon.\n`false` in the foundation build unless a capture/engine host is wired.",
+          "description": "Whether real audio capture + inference engine are attached to this daemon.\n`false` only in `--preview-lifecycle` mode without an attached capture host.",
           "type": "boolean"
+        },
+        "cleanupTier": {
+          "$ref": "#/$defs/CleanupTier",
+          "default": "polish",
+          "description": "Default non-destructive cleanup tier applied after transcription."
         },
         "elapsedMs": {
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
+        "engineBackend": {
+          "default": "unloaded",
+          "description": "Active compute backend (`\"cubecl-wgpu\"`, `\"cubecl-vulkan\"`, `\"cubecl-metal\"`,\n`\"cubecl-cuda\"`, `\"cubecl-rocm\"`, `\"cpu-simd\"`, or `\"unloaded\"`).",
+          "type": "string"
+        },
+        "engineDevice": {
+          "default": null,
+          "description": "Human-readable device description reported by `starling-engine`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "lastDictationAvailable": {
           "type": "boolean"
+        },
+        "lastTranscript": {
+          "default": null,
+          "description": "Final transcript text from the most recent completed take (normal or staged).",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "livePreview": {
           "type": "string"
         },
         "mode": {
           "type": "string"
+        },
+        "modelLoaded": {
+          "default": false,
+          "description": "Whether the active ASR model is currently resident in memory.",
+          "type": "boolean"
+        },
+        "modelsAvailable": {
+          "default": 0,
+          "description": "Count of installed pure-Rust ASR models available for immediate loading.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
         },
         "phase": {
           "$ref": "#/$defs/DaemonPhase"
@@ -135,6 +201,10 @@
           "minimum": 0,
           "type": "integer"
         },
+        "pillEnabled": {
+          "default": true,
+          "type": "boolean"
+        },
         "pillPlacement": {
           "type": "string"
         },
@@ -143,6 +213,10 @@
             "string",
             "null"
           ]
+        },
+        "pillTheme": {
+          "default": "dark",
+          "type": "string"
         },
         "protocolVersion": {
           "format": "uint32",
@@ -164,6 +238,28 @@
           "format": "uint",
           "minimum": 0,
           "type": "integer"
+        },
+        "stagedTarget": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StagedTarget"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Set when the active take is a staged recording (no system delivery)."
+        },
+        "vadBackend": {
+          "default": "disabled",
+          "description": "Active VAD backend (`\"silero-vad-v5\"`, `\"energy-fallback\"`, or `\"disabled\"`).",
+          "type": "string"
+        },
+        "vadSpeechDetected": {
+          "default": false,
+          "description": "Whether VAD detected speech during the active/most recent take.",
+          "type": "boolean"
         }
       },
       "required": [
@@ -183,6 +279,223 @@
         "audioAttached"
       ],
       "type": "object"
+    },
+    "DictionaryEntryDto": {
+      "description": "User dictionary entry applied during local Polish cleanup.",
+      "properties": {
+        "replacement": {
+          "type": "string"
+        },
+        "word": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "word",
+        "replacement"
+      ],
+      "type": "object"
+    },
+    "HistoryTakeDto": {
+      "description": "History record returned by `list_history`, `get_take`, and `reprocess_take`.",
+      "properties": {
+        "audioFormat": {
+          "type": "string"
+        },
+        "createdUtc": {
+          "type": "string"
+        },
+        "durationMs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "id": {
+          "type": "string"
+        },
+        "peaks": {
+          "items": {
+            "format": "float",
+            "type": "number"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "rawText": {
+          "type": "string"
+        },
+        "sampleRate": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "status": {
+          "type": "string"
+        },
+        "versions": {
+          "items": {
+            "$ref": "#/$defs/TakeVersionDto"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "createdUtc",
+        "durationMs",
+        "sampleRate",
+        "status",
+        "audioFormat",
+        "rawText",
+        "versions",
+        "peaks",
+        "problems"
+      ],
+      "type": "object"
+    },
+    "ModelInfoDto": {
+      "description": "Model catalog entry exposed over IPC v1 (`cohere2-nano`, `cohere2-2b`, `silero-vad`).",
+      "properties": {
+        "active": {
+          "type": "boolean"
+        },
+        "downloadAvailable": {
+          "type": "boolean"
+        },
+        "family": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "install": {
+          "$ref": "#/$defs/ModelInstallDto"
+        },
+        "installedPath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "label": {
+          "type": "string"
+        },
+        "loaded": {
+          "type": "boolean"
+        },
+        "note": {
+          "type": "string"
+        },
+        "recommended": {
+          "type": "boolean"
+        },
+        "sizeBytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "family",
+        "note",
+        "recommended",
+        "downloadAvailable",
+        "install",
+        "active",
+        "loaded"
+      ],
+      "type": "object"
+    },
+    "ModelInstallDto": {
+      "description": "Installation state for a pure-Rust engine model entry.",
+      "oneOf": [
+        {
+          "properties": {
+            "state": {
+              "const": "not_installed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "done": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "state": {
+              "const": "downloading",
+              "type": "string"
+            },
+            "total": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "state",
+            "done",
+            "total"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "state": {
+              "const": "verifying",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "state": {
+              "const": "installed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "message": {
+              "type": "string"
+            },
+            "state": {
+              "const": "failed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state",
+            "message"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "ResidentCommand": {
       "description": "Commands sent from `starling` CLI, `starling-pill`, or the Electron UI to `starlingd`.",
@@ -208,6 +521,23 @@
           },
           "required": [
             "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Start a staged recording (`scratch` or `test`) that transcribes and emits\n`final_transcript` without performing system text delivery.",
+          "properties": {
+            "target": {
+              "$ref": "#/$defs/StagedTarget"
+            },
+            "type": {
+              "const": "start_staged",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "target"
           ],
           "type": "object"
         },
@@ -260,6 +590,263 @@
           "required": [
             "type",
             "mode"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "theme": {
+              "type": "string"
+            },
+            "type": {
+              "const": "set_pill",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "enabled",
+            "theme"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "tier": {
+              "$ref": "#/$defs/CleanupTier"
+            },
+            "type": {
+              "const": "set_cleanup_tier",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "tier"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "const": "get_dictionary",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "entries": {
+              "items": {
+                "$ref": "#/$defs/DictionaryEntryDto"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "set_dictionary",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "entries"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "const": "list_models",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "backend": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "modelId": {
+              "type": "string"
+            },
+            "type": {
+              "const": "select_model",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "modelId"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "modelId": {
+              "type": "string"
+            },
+            "sourcePath": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "install_model",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "modelId"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "modelId": {
+              "type": "string"
+            },
+            "type": {
+              "const": "delete_model",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "modelId"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "const": "load_model",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "const": "unload_model",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "limit": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "offset": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "list_history",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "offset",
+            "limit"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "captureId": {
+              "type": "string"
+            },
+            "type": {
+              "const": "get_take",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "captureId"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "captureId": {
+              "type": "string"
+            },
+            "mode": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "modelId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "tier": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CleanupTier"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "const": "reprocess_take",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "captureId"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "captureId": {
+              "type": "string"
+            },
+            "type": {
+              "const": "delete_take",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "captureId"
           ],
           "type": "object"
         },
@@ -513,6 +1100,196 @@
         },
         {
           "properties": {
+            "backend": {
+              "type": "string"
+            },
+            "captureId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "fallbackReason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "mode": {
+              "type": "string"
+            },
+            "modelId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "rawText": {
+              "type": "string"
+            },
+            "stagedTarget": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/StagedTarget"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "text": {
+              "type": "string"
+            },
+            "tierUsed": {
+              "$ref": "#/$defs/CleanupTier"
+            },
+            "type": {
+              "const": "final_transcript",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "rawText",
+            "text",
+            "tierUsed",
+            "mode",
+            "backend"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "entries": {
+              "items": {
+                "$ref": "#/$defs/DictionaryEntryDto"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "dictionary_changed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "entries"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "active": {
+              "type": "boolean"
+            },
+            "backend": {
+              "type": "string"
+            },
+            "device": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "install": {
+              "$ref": "#/$defs/ModelInstallDto"
+            },
+            "loaded": {
+              "type": "boolean"
+            },
+            "modelId": {
+              "type": "string"
+            },
+            "type": {
+              "const": "model_status",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "modelId",
+            "install",
+            "active",
+            "loaded",
+            "backend"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "action": {
+              "type": "string"
+            },
+            "captureId": {
+              "type": "string"
+            },
+            "type": {
+              "const": "history_updated",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "captureId",
+            "action"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "probability": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "speechDetected": {
+              "type": "boolean"
+            },
+            "type": {
+              "const": "vad_state",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "speechDetected"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "captureId": {
+              "type": "string"
+            },
+            "fallbackReason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "requestedTier": {
+              "$ref": "#/$defs/CleanupTier"
+            },
+            "type": {
+              "const": "cleanup_result",
+              "type": "string"
+            },
+            "usedTier": {
+              "$ref": "#/$defs/CleanupTier"
+            }
+          },
+          "required": [
+            "type",
+            "captureId",
+            "requestedTier",
+            "usedTier"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
             "code": {
               "type": "string"
             },
@@ -587,6 +1364,141 @@
           "required": [
             "type",
             "report"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "entries": {
+              "items": {
+                "$ref": "#/$defs/DictionaryEntryDto"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "dictionary",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "entries"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "activeBackend": {
+              "type": "string"
+            },
+            "activeDevice": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "activeModelId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "modelLoaded": {
+              "type": "boolean"
+            },
+            "models": {
+              "items": {
+                "$ref": "#/$defs/ModelInfoDto"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "models",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "models",
+            "activeBackend",
+            "modelLoaded"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "offset": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "takes": {
+              "items": {
+                "$ref": "#/$defs/HistoryTakeDto"
+              },
+              "type": "array"
+            },
+            "total": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "history",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "takes",
+            "total",
+            "offset"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "take": {
+              "$ref": "#/$defs/HistoryTakeDto"
+            },
+            "type": {
+              "const": "take",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "take"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "fallbackReason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "take": {
+              "$ref": "#/$defs/HistoryTakeDto"
+            },
+            "text": {
+              "type": "string"
+            },
+            "tierUsed": {
+              "$ref": "#/$defs/CleanupTier"
+            },
+            "type": {
+              "const": "reprocessed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "take",
+            "text",
+            "tierUsed"
           ],
           "type": "object"
         },
@@ -723,6 +1635,14 @@
         }
       ]
     },
+    "StagedTarget": {
+      "description": "Target for staged (non-delivering) recordings triggered from the desktop UI.",
+      "enum": [
+        "scratch",
+        "test"
+      ],
+      "type": "string"
+    },
     "SystemCheckDto": {
       "properties": {
         "lines": {
@@ -738,6 +1658,50 @@
       "required": [
         "ok",
         "lines"
+      ],
+      "type": "object"
+    },
+    "TakeVersionDto": {
+      "description": "One persisted version (Raw / Polish / Enhanced / re-process) of a take.",
+      "properties": {
+        "createdUtc": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fallbackReason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mode": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "modelId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "revId": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "tier": {
+          "$ref": "#/$defs/CleanupTier"
+        }
+      },
+      "required": [
+        "revId",
+        "text",
+        "tier"
       ],
       "type": "object"
     }
