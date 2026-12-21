@@ -985,11 +985,12 @@ pub fn gemm_f16_tileacc_32x64_kernel(
     }
 }
 
-/// 128-bit vectorized BF16 GEMV using `Vector<u32, Const<4>>` (8 BF16 weights / load!)
+/// 128-bit vectorized BF16 GEMV using `Vector<u32, Const<4>>` (8 BF16 weights / load)
+/// + `Vector<f32, Const<4>>` activation loads + 4 independent accumulators + 2× loop unroll
 /// + zero-barrier `plane_sum` (outside column guard for strict WGSL uniformity).
 #[cube(launch_unchecked)]
 pub fn gemv_bf16_vec4_plane_kernel(
-    x: &[f32],
+    x: &[Vector<f32, Const<4>>],
     w_bf16: &[Vector<u32, Const<4>>],
     bias: &[f32],
     out: &mut [f32],
@@ -1002,25 +1003,74 @@ pub fn gemv_bf16_vec4_plane_kernel(
     let local_row = UNIT_POS_Y as usize;
     let lane = UNIT_POS_X;
     let col = CUBE_POS_X as usize * 4usize + local_row;
-    let mut acc = 0.0f32;
+    let mut acc0 = 0.0f32;
+    let mut acc1 = 0.0f32;
+    let mut acc2 = 0.0f32;
+    let mut acc3 = 0.0f32;
     if col < n_dim as usize {
         let k_octs = k_dim / 8u32;
         let wb = col * (k_octs as usize);
+        let ps_us = plane_size as usize;
         let mut ko = lane;
+        while ko + plane_size < k_octs {
+            let ko0 = ko as usize;
+            let ko1 = ko0 + ps_us;
+            let v0 = w_bf16[wb + ko0];
+            let v1 = w_bf16[wb + ko1];
+            let x0a = x[ko0 * 2usize];
+            let x0b = x[ko0 * 2usize + 1usize];
+            let x1a = x[ko1 * 2usize];
+            let x1b = x[ko1 * 2usize + 1usize];
+
+            let p00 = v0.extract(0usize);
+            let p01 = v0.extract(1usize);
+            let p02 = v0.extract(2usize);
+            let p03 = v0.extract(3usize);
+            acc0 += x0a.extract(0usize) * f32::from_bits(p00 << 16u32)
+                + x0a.extract(1usize) * f32::from_bits(p00 & 0xFFFF_0000u32);
+            acc1 += x0a.extract(2usize) * f32::from_bits(p01 << 16u32)
+                + x0a.extract(3usize) * f32::from_bits(p01 & 0xFFFF_0000u32);
+            acc2 += x0b.extract(0usize) * f32::from_bits(p02 << 16u32)
+                + x0b.extract(1usize) * f32::from_bits(p02 & 0xFFFF_0000u32);
+            acc3 += x0b.extract(2usize) * f32::from_bits(p03 << 16u32)
+                + x0b.extract(3usize) * f32::from_bits(p03 & 0xFFFF_0000u32);
+
+            let p10 = v1.extract(0usize);
+            let p11 = v1.extract(1usize);
+            let p12 = v1.extract(2usize);
+            let p13 = v1.extract(3usize);
+            acc0 += x1a.extract(0usize) * f32::from_bits(p10 << 16u32)
+                + x1a.extract(1usize) * f32::from_bits(p10 & 0xFFFF_0000u32);
+            acc1 += x1a.extract(2usize) * f32::from_bits(p11 << 16u32)
+                + x1a.extract(3usize) * f32::from_bits(p11 & 0xFFFF_0000u32);
+            acc2 += x1b.extract(0usize) * f32::from_bits(p12 << 16u32)
+                + x1b.extract(1usize) * f32::from_bits(p12 & 0xFFFF_0000u32);
+            acc3 += x1b.extract(2usize) * f32::from_bits(p13 << 16u32)
+                + x1b.extract(3usize) * f32::from_bits(p13 & 0xFFFF_0000u32);
+
+            ko += plane_size * 2u32;
+        }
         while ko < k_octs {
-            let v = w_bf16[wb + ko as usize];
-            let k0 = (ko * 8u32) as usize;
-            #[unroll]
-            for j in 0..4usize {
-                let pair = v.extract(j);
-                let w0 = f32::from_bits(pair << 16u32);
-                let w1 = f32::from_bits(pair & 0xFFFF_0000u32);
-                acc += x[k0 + j * 2usize] * w0 + x[k0 + j * 2usize + 1usize] * w1;
-            }
+            let ko0 = ko as usize;
+            let v = w_bf16[wb + ko0];
+            let xa = x[ko0 * 2usize];
+            let xb = x[ko0 * 2usize + 1usize];
+            let p0 = v.extract(0usize);
+            let p1 = v.extract(1usize);
+            let p2 = v.extract(2usize);
+            let p3 = v.extract(3usize);
+            acc0 += xa.extract(0usize) * f32::from_bits(p0 << 16u32)
+                + xa.extract(1usize) * f32::from_bits(p0 & 0xFFFF_0000u32);
+            acc1 += xa.extract(2usize) * f32::from_bits(p1 << 16u32)
+                + xa.extract(3usize) * f32::from_bits(p1 & 0xFFFF_0000u32);
+            acc2 += xb.extract(0usize) * f32::from_bits(p2 << 16u32)
+                + xb.extract(1usize) * f32::from_bits(p2 & 0xFFFF_0000u32);
+            acc3 += xb.extract(2usize) * f32::from_bits(p3 << 16u32)
+                + xb.extract(3usize) * f32::from_bits(p3 & 0xFFFF_0000u32);
             ko += plane_size;
         }
     }
-    let sum = plane_sum(acc);
+    let sum = plane_sum((acc0 + acc1) + (acc2 + acc3));
     if lane == 0u32 && col < n_dim as usize {
         let mut val = sum;
         if has_bias != 0u32 {
@@ -1034,11 +1084,12 @@ pub fn gemv_bf16_vec4_plane_kernel(
     }
 }
 
-/// 128-bit vectorized Q8_0 GEMV using `Vector<u32, Const<4>>` (16 i8 weights / load!)
-/// + zero-barrier `plane_sum` (outside column guard for strict WGSL uniformity).
+/// 128-bit vectorized Q8_0 GEMV using `Vector<u32, Const<4>>` (16 i8 weights / load)
+/// + `Vector<f32, Const<4>>` activation loads + 4-way balanced inner accumulation
+/// + 2× loop unroll + zero-barrier `plane_sum` (outside column guard for strict WGSL uniformity).
 #[cube(launch_unchecked)]
 pub fn gemv_q8_0_vec4_plane_kernel(
-    x: &[f32],
+    x: &[Vector<f32, Const<4>>],
     w_scales: &[f32],
     w_qs: &[Vector<u32, Const<4>>],
     bias: &[f32],
@@ -1052,35 +1103,112 @@ pub fn gemv_q8_0_vec4_plane_kernel(
     let local_row = UNIT_POS_Y as usize;
     let lane = UNIT_POS_X;
     let col = CUBE_POS_X as usize * 4usize + local_row;
-    let mut acc = 0.0f32;
+    let mut acc0 = 0.0f32;
+    let mut acc1 = 0.0f32;
     if col < n_dim as usize {
         let k_s16 = k_dim / 16u32;
         let bpr = (k_dim / 32u32) as usize;
         let qb = col * (k_s16 as usize);
         let sb = col * bpr;
+        let ps_us = plane_size as usize;
         let mut ks = lane;
-        while ks < k_s16 {
-            let ks_us = ks as usize;
-            let v = w_qs[qb + ks_us];
-            let scale = w_scales[sb + ks_us / 2usize];
-            let k0 = ks_us * 16usize;
-            let mut block_acc = 0.0f32;
+        while ks + plane_size < k_s16 {
+            let ks0 = ks as usize;
+            let ks1 = ks0 + ps_us;
+            let v0 = w_qs[qb + ks0];
+            let v1 = w_qs[qb + ks1];
+            let s0 = w_scales[sb + ks0 / 2usize];
+            let s1 = w_scales[sb + ks1 / 2usize];
+            let k4_0 = ks0 * 4usize;
+            let k4_1 = ks1 * 4usize;
+
+            let mut b00 = 0.0f32;
+            let mut b01 = 0.0f32;
+            let mut b02 = 0.0f32;
+            let mut b03 = 0.0f32;
             #[unroll]
             for j in 0..4usize {
-                let word = v.extract(j);
-                let kb = k0 + j * 4usize;
+                let word = v0.extract(j);
+                let xv = x[k4_0 + j];
                 let w0 = (((word << 24u32) as i32) >> 24i32) as f32;
                 let w1 = (((word << 16u32) as i32) >> 24i32) as f32;
                 let w2 = (((word << 8u32) as i32) >> 24i32) as f32;
                 let w3 = ((word as i32) >> 24i32) as f32;
-                block_acc +=
-                    x[kb] * w0 + x[kb + 1usize] * w1 + x[kb + 2usize] * w2 + x[kb + 3usize] * w3;
+                let d = (xv.extract(0usize) * w0 + xv.extract(1usize) * w1)
+                    + (xv.extract(2usize) * w2 + xv.extract(3usize) * w3);
+                if j == 0usize {
+                    b00 = d;
+                } else if j == 1usize {
+                    b01 = d;
+                } else if j == 2usize {
+                    b02 = d;
+                } else {
+                    b03 = d;
+                }
             }
-            acc += scale * block_acc;
+            acc0 += s0 * ((b00 + b01) + (b02 + b03));
+
+            let mut b10 = 0.0f32;
+            let mut b11 = 0.0f32;
+            let mut b12 = 0.0f32;
+            let mut b13 = 0.0f32;
+            #[unroll]
+            for j in 0..4usize {
+                let word = v1.extract(j);
+                let xv = x[k4_1 + j];
+                let w0 = (((word << 24u32) as i32) >> 24i32) as f32;
+                let w1 = (((word << 16u32) as i32) >> 24i32) as f32;
+                let w2 = (((word << 8u32) as i32) >> 24i32) as f32;
+                let w3 = ((word as i32) >> 24i32) as f32;
+                let d = (xv.extract(0usize) * w0 + xv.extract(1usize) * w1)
+                    + (xv.extract(2usize) * w2 + xv.extract(3usize) * w3);
+                if j == 0usize {
+                    b10 = d;
+                } else if j == 1usize {
+                    b11 = d;
+                } else if j == 2usize {
+                    b12 = d;
+                } else {
+                    b13 = d;
+                }
+            }
+            acc1 += s1 * ((b10 + b11) + (b12 + b13));
+            ks += plane_size * 2u32;
+        }
+        while ks < k_s16 {
+            let ks_us = ks as usize;
+            let v = w_qs[qb + ks_us];
+            let scale = w_scales[sb + ks_us / 2usize];
+            let k4 = ks_us * 4usize;
+            let mut b0 = 0.0f32;
+            let mut b1 = 0.0f32;
+            let mut b2 = 0.0f32;
+            let mut b3 = 0.0f32;
+            #[unroll]
+            for j in 0..4usize {
+                let word = v.extract(j);
+                let xv = x[k4 + j];
+                let w0 = (((word << 24u32) as i32) >> 24i32) as f32;
+                let w1 = (((word << 16u32) as i32) >> 24i32) as f32;
+                let w2 = (((word << 8u32) as i32) >> 24i32) as f32;
+                let w3 = ((word as i32) >> 24i32) as f32;
+                let d = (xv.extract(0usize) * w0 + xv.extract(1usize) * w1)
+                    + (xv.extract(2usize) * w2 + xv.extract(3usize) * w3);
+                if j == 0usize {
+                    b0 = d;
+                } else if j == 1usize {
+                    b1 = d;
+                } else if j == 2usize {
+                    b2 = d;
+                } else {
+                    b3 = d;
+                }
+            }
+            acc0 += scale * ((b0 + b1) + (b2 + b3));
             ks += plane_size;
         }
     }
-    let sum = plane_sum(acc);
+    let sum = plane_sum(acc0 + acc1);
     if lane == 0u32 && col < n_dim as usize {
         let mut val = sum;
         if has_bias != 0u32 {
@@ -1091,6 +1219,102 @@ pub fn gemv_q8_0_vec4_plane_kernel(
         } else {
             out[col] = val;
         }
+    }
+}
+
+/// Fused single-token decoder `gate + up + SwiGLU` Q8_0 GEMV!
+/// Shares `Vector<f32, Const<4>>` activation loads across `w_gate` and `w_up`,
+/// cuts 2 kernel launches + 2 full intermediate buffers per decoder layer.
+#[cube(launch_unchecked)]
+pub fn gemv_q8_0_vec4_swiglu_plane_kernel(
+    x: &[Vector<f32, Const<4>>],
+    g_scales: &[f32],
+    g_qs: &[Vector<u32, Const<4>>],
+    g_bias: &[f32],
+    u_scales: &[f32],
+    u_qs: &[Vector<u32, Const<4>>],
+    u_bias: &[f32],
+    out: &mut [f32],
+    k_dim: u32,
+    n_dim: u32,
+    has_bias: u32,
+    #[comptime] plane_size: u32,
+) {
+    let local_row = UNIT_POS_Y as usize;
+    let lane = UNIT_POS_X;
+    let col = CUBE_POS_X as usize * 4usize + local_row;
+    let mut g_acc0 = 0.0f32;
+    let mut g_acc1 = 0.0f32;
+    let mut u_acc0 = 0.0f32;
+    let mut u_acc1 = 0.0f32;
+    if col < n_dim as usize {
+        let k_s16 = k_dim / 16u32;
+        let bpr = (k_dim / 32u32) as usize;
+        let qb = col * (k_s16 as usize);
+        let sb = col * bpr;
+        let mut ks = lane;
+        while ks < k_s16 {
+            let ks_us = ks as usize;
+            let gv = g_qs[qb + ks_us];
+            let uv = u_qs[qb + ks_us];
+            let gs = g_scales[sb + ks_us / 2usize];
+            let us = u_scales[sb + ks_us / 2usize];
+            let k4 = ks_us * 4usize;
+
+            let mut gb0 = 0.0f32;
+            let mut gb1 = 0.0f32;
+            let mut ub0 = 0.0f32;
+            let mut ub1 = 0.0f32;
+            #[unroll]
+            for j in 0..4usize {
+                let xv = x[k4 + j];
+                let x0 = xv.extract(0usize);
+                let x1 = xv.extract(1usize);
+                let x2 = xv.extract(2usize);
+                let x3 = xv.extract(3usize);
+
+                let gw = gv.extract(j);
+                let gd = (x0 * ((((gw << 24u32) as i32) >> 24i32) as f32)
+                    + x1 * ((((gw << 16u32) as i32) >> 24i32) as f32))
+                    + (x2 * ((((gw << 8u32) as i32) >> 24i32) as f32)
+                        + x3 * (((gw as i32) >> 24i32) as f32));
+
+                let uw = uv.extract(j);
+                let ud = (x0 * ((((uw << 24u32) as i32) >> 24i32) as f32)
+                    + x1 * ((((uw << 16u32) as i32) >> 24i32) as f32))
+                    + (x2 * ((((uw << 8u32) as i32) >> 24i32) as f32)
+                        + x3 * (((uw as i32) >> 24i32) as f32));
+
+                if j < 2usize {
+                    gb0 += gd;
+                    ub0 += ud;
+                } else {
+                    gb1 += gd;
+                    ub1 += ud;
+                }
+            }
+            g_acc0 += gs * gb0;
+            g_acc1 += gs * gb1;
+            u_acc0 += us * ub0;
+            u_acc1 += us * ub1;
+            ks += plane_size;
+        }
+    }
+    let g_sum = plane_sum(g_acc0 + g_acc1);
+    let u_sum = plane_sum(u_acc0 + u_acc1);
+    if lane == 0u32 && col < n_dim as usize {
+        let mut gv = g_sum;
+        let mut uv = u_sum;
+        if has_bias != 0u32 {
+            gv += g_bias[col];
+            uv += u_bias[col];
+        }
+        let sig = if gv < -88.0f32 {
+            0.0f32
+        } else {
+            1.0f32 / (1.0f32 + (-gv).exp())
+        };
+        out[col] = gv * sig * uv;
     }
 }
 
@@ -1635,10 +1859,11 @@ pub fn gemm_f16_pre_32x64_swiglu_kernel(
 }
 
 /// 64-bit vectorized pre-packed `f16` GEMV (`Vector<f16, Const<4>>` = 4 `f16` weights/load)
+/// + `Vector<f32, Const<4>>` activation loads + 4 independent accumulators + 2× loop unroll
 /// + zero-barrier `plane_sum` (outside column guard for strict WGSL uniformity).
 #[cube(launch_unchecked)]
 pub fn gemv_f16_vec4_plane_kernel(
-    x: &[f32],
+    x: &[Vector<f32, Const<4>>],
     w_f16: &[Vector<f16, Const<4>>],
     bias: &[f32],
     out: &mut [f32],
@@ -1651,22 +1876,44 @@ pub fn gemv_f16_vec4_plane_kernel(
     let local_row = UNIT_POS_Y as usize;
     let lane = UNIT_POS_X;
     let col = CUBE_POS_X as usize * 4usize + local_row;
-    let mut acc = 0.0f32;
+    let mut acc0 = 0.0f32;
+    let mut acc1 = 0.0f32;
+    let mut acc2 = 0.0f32;
+    let mut acc3 = 0.0f32;
     if col < n_dim as usize {
         let k_v4 = k_dim / 4u32;
         let wb = col * (k_v4 as usize);
+        let ps_us = plane_size as usize;
         let mut kv = lane;
+        while kv + plane_size < k_v4 {
+            let kv0 = kv as usize;
+            let kv1 = kv0 + ps_us;
+            let v0 = Vector::<f32, Const<4>>::cast_from(w_f16[wb + kv0]);
+            let v1 = Vector::<f32, Const<4>>::cast_from(w_f16[wb + kv1]);
+            let x0 = x[kv0];
+            let x1 = x[kv1];
+            acc0 +=
+                x0.extract(0usize) * v0.extract(0usize) + x1.extract(0usize) * v1.extract(0usize);
+            acc1 +=
+                x0.extract(1usize) * v0.extract(1usize) + x1.extract(1usize) * v1.extract(1usize);
+            acc2 +=
+                x0.extract(2usize) * v0.extract(2usize) + x1.extract(2usize) * v1.extract(2usize);
+            acc3 +=
+                x0.extract(3usize) * v0.extract(3usize) + x1.extract(3usize) * v1.extract(3usize);
+            kv += plane_size * 2u32;
+        }
         while kv < k_v4 {
-            let v = Vector::<f32, Const<4>>::cast_from(w_f16[wb + kv as usize]);
-            let k0 = (kv * 4u32) as usize;
-            #[unroll]
-            for j in 0..4usize {
-                acc += x[k0 + j] * v.extract(j);
-            }
+            let kv0 = kv as usize;
+            let v = Vector::<f32, Const<4>>::cast_from(w_f16[wb + kv0]);
+            let xv = x[kv0];
+            acc0 += xv.extract(0usize) * v.extract(0usize);
+            acc1 += xv.extract(1usize) * v.extract(1usize);
+            acc2 += xv.extract(2usize) * v.extract(2usize);
+            acc3 += xv.extract(3usize) * v.extract(3usize);
             kv += plane_size;
         }
     }
-    let sum = plane_sum(acc);
+    let sum = plane_sum((acc0 + acc1) + (acc2 + acc3));
     if lane == 0u32 && col < n_dim as usize {
         let mut val = sum;
         if has_bias != 0u32 {

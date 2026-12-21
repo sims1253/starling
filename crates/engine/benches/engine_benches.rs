@@ -11,7 +11,8 @@ use starling_engine::audio::{FrontendConfig, MelFrontend};
 use starling_engine::backend::gpu_fast_gemm::{
     gemm_bf16_vec4_32x64_kernel, gemm_bf16_vec4_64x64_kernel, gemm_bf16_vec4_64x128_kernel,
     gemm_f16_f32acc_64x128_kernel, gemm_f16_tileacc_32x64_kernel, gemm_f16_tileacc_64x128_kernel,
-    gemv_bf16_vec4_plane_kernel, gemv_q8_0_vec4_plane_kernel, supports_f16, supports_vec4_u32,
+    gemv_bf16_vec4_plane_kernel, gemv_q8_0_vec4_plane_kernel, gemv_q8_0_vec4_swiglu_plane_kernel,
+    supports_f16, supports_vec4_u32,
 };
 #[cfg(any(
     feature = "wgpu",
@@ -683,7 +684,7 @@ fn main() {
                             client,
                             vcnt.clone(),
                             vdim,
-                            cubecl::prelude::BufferArg::from_raw_parts(xd_h.clone(), 1024),
+                            cubecl::prelude::BufferArg::from_raw_parts(xd_h.clone(), 1024 / 4),
                             cubecl::prelude::BufferArg::from_raw_parts(
                                 lm_bf16_h.clone(),
                                 16384 * 1024 / 8,
@@ -708,7 +709,7 @@ fn main() {
                             client,
                             vcnt.clone(),
                             vdim,
-                            cubecl::prelude::BufferArg::from_raw_parts(xd_h.clone(), 1024),
+                            cubecl::prelude::BufferArg::from_raw_parts(xd_h.clone(), 1024 / 4),
                             cubecl::prelude::BufferArg::from_raw_parts(lm_sc.clone(), 16384 * 32),
                             cubecl::prelude::BufferArg::from_raw_parts(
                                 lm_qs.clone(),
@@ -721,6 +722,245 @@ fn main() {
                             0u32,
                             0u32,
                             p,
+                        );
+                    },
+                );
+                // Batched 16x lm_head throughput (single sync) to separate kernel speed from sync overhead.
+                bench_gpu_resident(
+                    "gemv q8_0 16x lm_head stream (avg/op)",
+                    client,
+                    10,
+                    16.0,
+                    || unsafe {
+                        for _ in 0..16 {
+                            gemv_q8_0_vec4_plane_kernel::launch_unchecked(
+                                client,
+                                vcnt.clone(),
+                                vdim,
+                                cubecl::prelude::BufferArg::from_raw_parts(xd_h.clone(), 1024 / 4),
+                                cubecl::prelude::BufferArg::from_raw_parts(
+                                    lm_sc.clone(),
+                                    16384 * 32,
+                                ),
+                                cubecl::prelude::BufferArg::from_raw_parts(
+                                    lm_qs.clone(),
+                                    16384 * 1024 / 16,
+                                ),
+                                cubecl::prelude::BufferArg::from_raw_parts(zero_bias.clone(), 1),
+                                cubecl::prelude::BufferArg::from_raw_parts(yd_h.clone(), 16384),
+                                1024u32,
+                                16384u32,
+                                0u32,
+                                0u32,
+                                p,
+                            );
+                        }
+                    },
+                );
+                // Distinct gate/up Q8_0 matrices for honest FFN SwiGLU bandwidth comparison.
+                let ffn_gate_f32: Vec<f32> = (0..3072 * 1024)
+                    .map(|i| ((i as f32) * 0.0011).sin() * 0.05)
+                    .collect();
+                let ffn_up_f32: Vec<f32> = (0..3072 * 1024)
+                    .map(|i| ((i as f32) * 0.0017 + 0.3).cos() * 0.05)
+                    .collect();
+                let w_fg = LinearWeight::from_f32(3072, 1024, ffn_gate_f32, None)
+                    .unwrap()
+                    .quantize_q8_0()
+                    .unwrap();
+                let w_fu = LinearWeight::from_f32(3072, 1024, ffn_up_f32, None)
+                    .unwrap()
+                    .quantize_q8_0()
+                    .unwrap();
+                let g_fg = GpuWeight::upload_with_policy(
+                    client,
+                    &w_fg,
+                    starling_engine::GpuQuantPolicy::AllQ8_0,
+                    true,
+                )
+                .unwrap();
+                let g_fu = GpuWeight::upload_with_policy(
+                    client,
+                    &w_fu,
+                    starling_engine::GpuQuantPolicy::AllQ8_0,
+                    true,
+                )
+                .unwrap();
+                let fg_out_h = client.empty(3072 * 4);
+                let fu_out_h = client.empty(3072 * 4);
+                let ffn_out_h = client.empty(3072 * 4);
+                bench_gpu_resident(
+                    "gemv q8_0 unfused gate+up+swiglu (1x1024->3072)",
+                    client,
+                    25,
+                    1.0,
+                    || {
+                        launch_linear_dev(
+                            client, &xd_h, 1, &g_fg, &fg_out_h, &zero_bias, false, 1.0,
+                        );
+                        launch_linear_dev(
+                            client, &xd_h, 1, &g_fu, &fu_out_h, &zero_bias, false, 1.0,
+                        );
+                        unsafe {
+                            starling_engine::backend::cubecl_kernels::swiglu_kernel::launch_unchecked(
+                                client,
+                                cubecl::calculate_cube_count_elemwise(
+                                    client,
+                                    3072,
+                                    cubecl::prelude::CubeDim::new_1d(256),
+                                ),
+                                cubecl::prelude::CubeDim::new_1d(256),
+                                cubecl::prelude::BufferArg::from_raw_parts(fg_out_h.clone(), 3072),
+                                cubecl::prelude::BufferArg::from_raw_parts(fu_out_h.clone(), 3072),
+                                cubecl::prelude::BufferArg::from_raw_parts(ffn_out_h.clone(), 3072),
+                                3072u32,
+                            );
+                        }
+                    },
+                );
+                if client.properties().hardware.max_bindings >= 8 {
+                    let (
+                        GpuWeightKind::PackedQ8_0 {
+                            scales: fg_sc,
+                            qs_u32: fg_qs,
+                        },
+                        GpuWeightKind::PackedQ8_0 {
+                            scales: fu_sc,
+                            qs_u32: fu_qs,
+                        },
+                    ) = (&g_fg.kind, &g_fu.kind)
+                    else {
+                        panic!("expected packed q8_0");
+                    };
+                    let ffn_cnt = cubecl::prelude::CubeCount::Static(3072u32.div_ceil(4), 1, 1);
+                    bench_gpu_resident(
+                        "gemv q8_0 fused swiglu ffn (1x1024->3072)",
+                        client,
+                        25,
+                        1.0,
+                        || unsafe {
+                            gemv_q8_0_vec4_swiglu_plane_kernel::launch_unchecked(
+                                client,
+                                ffn_cnt.clone(),
+                                vdim,
+                                cubecl::prelude::BufferArg::from_raw_parts(xd_h.clone(), 1024 / 4),
+                                cubecl::prelude::BufferArg::from_raw_parts(
+                                    fg_sc.clone(),
+                                    3072 * 32,
+                                ),
+                                cubecl::prelude::BufferArg::from_raw_parts(
+                                    fg_qs.clone(),
+                                    3072 * 1024 / 16,
+                                ),
+                                cubecl::prelude::BufferArg::from_raw_parts(zero_bias.clone(), 1),
+                                cubecl::prelude::BufferArg::from_raw_parts(
+                                    fu_sc.clone(),
+                                    3072 * 32,
+                                ),
+                                cubecl::prelude::BufferArg::from_raw_parts(
+                                    fu_qs.clone(),
+                                    3072 * 1024 / 16,
+                                ),
+                                cubecl::prelude::BufferArg::from_raw_parts(zero_bias.clone(), 1),
+                                cubecl::prelude::BufferArg::from_raw_parts(ffn_out_h.clone(), 3072),
+                                1024u32,
+                                3072u32,
+                                0u32,
+                                p,
+                            );
+                        },
+                    );
+                }
+                // Initialized non-constant decoder self-attention & cross-attention decode benches.
+                let qd_data: Vec<f32> = (0..8 * 128)
+                    .map(|i| ((i as f32) * 0.017).sin() * 0.5)
+                    .collect();
+                let kd_data: Vec<f32> = (0..128 * 8 * 128)
+                    .map(|i| ((i as f32) * 0.013).cos() * 0.5)
+                    .collect();
+                let vd_data: Vec<f32> = (0..128 * 8 * 128)
+                    .map(|i| ((i as f32) * 0.023).sin() * 0.5)
+                    .collect();
+                let qd_h =
+                    client.create_from_slice(cubecl::prelude::CubeElement::as_bytes(&qd_data));
+                let kd_h =
+                    client.create_from_slice(cubecl::prelude::CubeElement::as_bytes(&kd_data));
+                let vd_h =
+                    client.create_from_slice(cubecl::prelude::CubeElement::as_bytes(&vd_data));
+                let od_h = client.empty(8 * 128 * 4);
+                bench_gpu_resident(
+                    "gpu res attn_decode smem (q=1,kv=128,8/4x128)",
+                    client,
+                    25,
+                    1.0,
+                    || unsafe {
+                        flash_attention_gqa_dev_kernel::launch_unchecked(
+                            client,
+                            cubecl::prelude::CubeCount::Static(8, 1, 1),
+                            cubecl::prelude::CubeDim::new_1d(64),
+                            cubecl::prelude::BufferArg::from_raw_parts(qd_h.clone(), 8 * 128),
+                            cubecl::prelude::BufferArg::from_raw_parts(kd_h.clone(), 128 * 4 * 128),
+                            cubecl::prelude::BufferArg::from_raw_parts(vd_h.clone(), 128 * 4 * 128),
+                            cubecl::prelude::BufferArg::from_raw_parts(od_h.clone(), 8 * 128),
+                            1u32,
+                            128u32,
+                            8u32,
+                            4u32,
+                            128u32,
+                            1u32,
+                            127u32,
+                            128u32,
+                            1.0f32 / (128.0f32).sqrt(),
+                            32u32,
+                            64usize,
+                        );
+                    },
+                );
+                bench_gpu_resident(
+                    "gpu res attn_decode plane (q=1,kv=128,8/4x128)",
+                    client,
+                    25,
+                    1.0,
+                    || {
+                        launch_flash_attention_dev(
+                            client,
+                            &qd_h,
+                            &kd_h,
+                            &vd_h,
+                            &od_h,
+                            1,
+                            128,
+                            8,
+                            4,
+                            128,
+                            true,
+                            127,
+                            128,
+                            1.0f32 / (128.0f32).sqrt(),
+                        );
+                    },
+                );
+                bench_gpu_resident(
+                    "gpu res attn_xdec plane (q=1,kv=93,8/8x128)",
+                    client,
+                    25,
+                    1.0,
+                    || {
+                        launch_flash_attention_dev(
+                            client,
+                            &qd_h,
+                            &kd_h,
+                            &vd_h,
+                            &od_h,
+                            1,
+                            93,
+                            8,
+                            8,
+                            128,
+                            false,
+                            0,
+                            93,
+                            1.0f32 / (128.0f32).sqrt(),
                         );
                     },
                 );

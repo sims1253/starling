@@ -97,67 +97,90 @@ fn energy_chunker_checks_final_complete_window() {
 #[test]
 fn cpu_panel_gemm_parity_for_bf16_f16_q8_q4() {
     let cpu = CpuSimdBackend::new();
-    let (rows, k, n) = (24, 128, 320);
-    let x: Vec<f32> = (0..rows * k).map(|i| ((i as f32) * 0.017).sin()).collect();
-    let wf: Vec<f32> = (0..n * k)
-        .map(|i| ((i as f32) * 0.013).cos() * 0.2)
-        .collect();
-    let bias: Vec<f32> = (0..n).map(|i| (i as f32) * 0.001).collect();
+    // (24, 128, 320) hits single panel; (16, 128, 577) hits both the >=64K parallel
+    // panel-fill threshold AND a second panel (panel_n = 512) with an odd tail.
+    for (rows, k, n) in [(24usize, 128usize, 320usize), (16, 128, 577)] {
+        let x: Vec<f32> = (0..rows * k).map(|i| ((i as f32) * 0.017).sin()).collect();
+        let wf: Vec<f32> = (0..n * k)
+            .map(|i| ((i as f32) * 0.013).cos() * 0.2)
+            .collect();
+        let bias: Vec<f32> = (0..n).map(|i| (i as f32) * 0.001).collect();
 
-    let w_f32 = LinearWeight::from_f32(n, k, wf.clone(), Some(bias.clone())).unwrap();
-    let mut y_ref = vec![0.0f32; rows * n];
-    cpu.linear(&x, rows, &w_f32, &mut y_ref).unwrap();
+        let w_f32 = LinearWeight::from_f32(n, k, wf.clone(), Some(bias.clone())).unwrap();
+        let mut y_ref = vec![0.0f32; rows * n];
+        cpu.linear(&x, rows, &w_f32, &mut y_ref).unwrap();
 
-    let w_bf16 = LinearWeight::from_tensor(
-        &TensorData {
-            dtype: Dtype::Bf16,
-            shape: vec![n, k],
-            data: wf
-                .iter()
-                .flat_map(|v| half::bf16::from_f32(*v).to_bits().to_le_bytes())
-                .collect(),
-        },
-        Some(bias.clone()),
-    )
-    .unwrap();
-    let mut y_bf16 = vec![0.0f32; rows * n];
-    cpu.linear(&x, rows, &w_bf16, &mut y_bf16).unwrap();
-    assert_all_close("bf16 panel gemm", &y_ref, &y_bf16, 0.05);
+        let w_bf16 = LinearWeight::from_tensor(
+            &TensorData {
+                dtype: Dtype::Bf16,
+                shape: vec![n, k],
+                data: wf
+                    .iter()
+                    .flat_map(|v| half::bf16::from_f32(*v).to_bits().to_le_bytes())
+                    .collect(),
+            },
+            Some(bias.clone()),
+        )
+        .unwrap();
+        let mut y_bf16 = vec![0.0f32; rows * n];
+        cpu.linear(&x, rows, &w_bf16, &mut y_bf16).unwrap();
+        assert_all_close(
+            &format!("bf16 panel gemm ({rows}x{k}->{n})"),
+            &y_ref,
+            &y_bf16,
+            0.05,
+        );
 
-    let w_f16 = LinearWeight::from_tensor(
-        &TensorData {
-            dtype: Dtype::F16,
-            shape: vec![n, k],
-            data: wf
-                .iter()
-                .flat_map(|v| half::f16::from_f32(*v).to_bits().to_le_bytes())
-                .collect(),
-        },
-        Some(bias.clone()),
-    )
-    .unwrap();
-    let mut y_f16 = vec![0.0f32; rows * n];
-    cpu.linear(&x, rows, &w_f16, &mut y_f16).unwrap();
-    assert_all_close("f16 panel gemm", &y_ref, &y_f16, 0.01);
+        let w_f16 = LinearWeight::from_tensor(
+            &TensorData {
+                dtype: Dtype::F16,
+                shape: vec![n, k],
+                data: wf
+                    .iter()
+                    .flat_map(|v| half::f16::from_f32(*v).to_bits().to_le_bytes())
+                    .collect(),
+            },
+            Some(bias.clone()),
+        )
+        .unwrap();
+        let mut y_f16 = vec![0.0f32; rows * n];
+        cpu.linear(&x, rows, &w_f16, &mut y_f16).unwrap();
+        assert_all_close(
+            &format!("f16 panel gemm ({rows}x{k}->{n})"),
+            &y_ref,
+            &y_f16,
+            0.01,
+        );
 
-    let w_q8 = w_f32.quantize_q8_0().unwrap();
-    let mut y_q8 = vec![0.0f32; rows * n];
-    cpu.linear(&x, rows, &w_q8, &mut y_q8).unwrap();
-    assert_all_close("q8_0 panel gemm", &y_ref, &y_q8, 0.05);
+        let w_q8 = w_f32.quantize_q8_0().unwrap();
+        let mut y_q8 = vec![0.0f32; rows * n];
+        cpu.linear(&x, rows, &w_q8, &mut y_q8).unwrap();
+        assert_all_close(
+            &format!("q8_0 panel gemm ({rows}x{k}->{n})"),
+            &y_ref,
+            &y_q8,
+            0.05,
+        );
 
-    let q4_bytes = LinearWeight::pack_f32_to_q4_0_gguf_bytes(&wf).unwrap();
-    let w_q4 = LinearWeight::from_tensor(
-        &TensorData {
-            dtype: Dtype::Q4_0,
-            shape: vec![n, k],
-            data: q4_bytes,
-        },
-        Some(bias),
-    )
-    .unwrap();
-    let mut y_q4 = vec![0.0f32; rows * n];
-    cpu.linear(&x, rows, &w_q4, &mut y_q4).unwrap();
-    assert_all_close("q4_0 panel gemm", &y_ref, &y_q4, 0.75);
+        let q4_bytes = LinearWeight::pack_f32_to_q4_0_gguf_bytes(&wf).unwrap();
+        let w_q4 = LinearWeight::from_tensor(
+            &TensorData {
+                dtype: Dtype::Q4_0,
+                shape: vec![n, k],
+                data: q4_bytes,
+            },
+            Some(bias),
+        )
+        .unwrap();
+        let mut y_q4 = vec![0.0f32; rows * n];
+        cpu.linear(&x, rows, &w_q4, &mut y_q4).unwrap();
+        assert_all_close(
+            &format!("q4_0 panel gemm ({rows}x{k}->{n})"),
+            &y_ref,
+            &y_q4,
+            0.75,
+        );
+    }
 }
 
 #[test]
@@ -705,6 +728,131 @@ fn gpu_resident_kernels_match_cpu_simd() {
         launch_linear_dev(client, &gx_h, 1, &gw, &y_res_h, &zero_bias, true, 1.0);
         let y_res_gpu = read_f32(y_res_h, gn);
         assert_all_close(&format!("gemv_{label}_res"), &y_res_cpu, &y_res_gpu, tol);
+    }
+
+    // 2b. Unrolled GEMV path (k=2080 hits 2-way unroll + remainder on both wave32 and wave64)
+    //     and fused Q8_0 gate+up+SwiGLU GEMV parity with distinct weights & optional bias.
+    {
+        let (uk, un) = (2080usize, 67usize);
+        let ux: Vec<f32> = (0..uk).map(|i| ((i as f32) * 0.019).sin()).collect();
+        let uwg: Vec<f32> = (0..un * uk)
+            .map(|i| ((i as f32) * 0.007).cos() * 0.1)
+            .collect();
+        let uwu: Vec<f32> = (0..un * uk)
+            .map(|i| ((i as f32) * 0.011 + 0.7).sin() * 0.1)
+            .collect();
+        let ubg: Vec<f32> = (0..un).map(|i| (i as f32) * 0.002 - 0.05).collect();
+        let ubu: Vec<f32> = (0..un).map(|i| 0.04 - (i as f32) * 0.001).collect();
+
+        let wg_f32 = LinearWeight::from_f32(un, uk, uwg.clone(), Some(ubg.clone())).unwrap();
+        let wg_q8 = wg_f32.quantize_q8_0().unwrap();
+        let wg_bf16 = LinearWeight::from_tensor(
+            &TensorData {
+                dtype: Dtype::Bf16,
+                shape: vec![un, uk],
+                data: uwg
+                    .iter()
+                    .flat_map(|v| half::bf16::from_f32(*v).to_bits().to_le_bytes())
+                    .collect(),
+            },
+            Some(ubg.clone()),
+        )
+        .unwrap();
+        let ux_h = client.create_from_slice(f32::as_bytes(&ux));
+        for (label, w, policy, tol) in [
+            ("bf16_u", &wg_bf16, GpuQuantPolicy::Bf16, 2e-2f32),
+            ("f16_u", &wg_bf16, GpuQuantPolicy::F16, 3e-2f32),
+            ("q8_0_u", &wg_q8, GpuQuantPolicy::AllQ8_0, 2e-2f32),
+        ] {
+            let mut y_cpu = vec![0.0f32; un];
+            cpu.linear(&ux, 1, w, &mut y_cpu).unwrap();
+            let gw = GpuWeight::upload_with_policy(client, w, policy, false).unwrap();
+            let y_h = client.empty(un * 4);
+            launch_linear_dev(client, &ux_h, 1, &gw, &y_h, &zero_bias, false, 1.0);
+            assert_all_close(
+                &format!("gemv_{label}_k2080"),
+                &y_cpu,
+                &read_f32(y_h, un),
+                tol,
+            );
+        }
+
+        if let (Some(ps), true) = (
+            fixed_plane_size(client),
+            starling_engine::backend::gpu_fast_gemm::supports_vec4_u32(client)
+                && client.properties().hardware.max_bindings >= 8,
+        ) {
+            for with_bias in [false, true] {
+                let bg = with_bias.then(|| ubg.clone());
+                let bu = with_bias.then(|| ubu.clone());
+                let wg = LinearWeight::from_f32(un, uk, uwg.clone(), bg)
+                    .unwrap()
+                    .quantize_q8_0()
+                    .unwrap();
+                let wu = LinearWeight::from_f32(un, uk, uwu.clone(), bu)
+                    .unwrap()
+                    .quantize_q8_0()
+                    .unwrap();
+                let mut g_cpu = vec![0.0f32; un];
+                let mut u_cpu = vec![0.0f32; un];
+                let mut o_cpu = vec![0.0f32; un];
+                cpu.linear(&ux, 1, &wg, &mut g_cpu).unwrap();
+                cpu.linear(&ux, 1, &wu, &mut u_cpu).unwrap();
+                cpu.swiglu(&g_cpu, &u_cpu, &mut o_cpu).unwrap();
+
+                let gwg = GpuWeight::upload_with_policy(client, &wg, GpuQuantPolicy::AllQ8_0, true)
+                    .unwrap();
+                let gwu = GpuWeight::upload_with_policy(client, &wu, GpuQuantPolicy::AllQ8_0, true)
+                    .unwrap();
+                let (
+                    starling_engine::backend::gpu_session::GpuWeightKind::PackedQ8_0 {
+                        scales: gs,
+                        qs_u32: gq,
+                    },
+                    starling_engine::backend::gpu_session::GpuWeightKind::PackedQ8_0 {
+                        scales: us,
+                        qs_u32: uq,
+                    },
+                ) = (&gwg.kind, &gwu.kind)
+                else {
+                    panic!("expected PackedQ8_0");
+                };
+                let (bg_h, bg_len) = match &gwg.bias {
+                    Some(b) => (b.clone(), un),
+                    None => (zero_bias.clone(), 1),
+                };
+                let (bu_h, bu_len) = match &gwu.bias {
+                    Some(b) => (b.clone(), un),
+                    None => (zero_bias.clone(), 1),
+                };
+                let out_h = client.empty(un * 4);
+                unsafe {
+                    starling_engine::backend::gpu_fast_gemm::gemv_q8_0_vec4_swiglu_plane_kernel::launch_unchecked(
+                        client,
+                        CubeCount::Static(un.div_ceil(4) as u32, 1, 1),
+                        CubeDim::new_2d(ps, 4),
+                        BufferArg::from_raw_parts(ux_h.clone(), uk / 4),
+                        BufferArg::from_raw_parts(gs.clone(), un * (uk / 32)),
+                        BufferArg::from_raw_parts(gq.clone(), un * (uk / 16)),
+                        BufferArg::from_raw_parts(bg_h, bg_len),
+                        BufferArg::from_raw_parts(us.clone(), un * (uk / 32)),
+                        BufferArg::from_raw_parts(uq.clone(), un * (uk / 16)),
+                        BufferArg::from_raw_parts(bu_h, bu_len),
+                        BufferArg::from_raw_parts(out_h.clone(), un),
+                        uk as u32,
+                        un as u32,
+                        u32::from(with_bias),
+                        ps,
+                    );
+                }
+                assert_all_close(
+                    &format!("gemv_q8_0_swiglu_bias_{with_bias}"),
+                    &o_cpu,
+                    &read_f32(out_h, un),
+                    2e-2,
+                );
+            }
+        }
     }
 
     // 3. Fused RMSNorm + NeoX RoPE

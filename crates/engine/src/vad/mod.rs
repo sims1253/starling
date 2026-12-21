@@ -13,6 +13,7 @@
 //! If exporting from upstream `silero_vad.onnx`, permute gates from ONNX `(i, o, f, c)`
 //! to `(i, f, g, o)` and sum the two bias halves before saving.
 
+use crate::backend::CpuSimdBackend;
 use crate::loader::WeightSource;
 use crate::traits::{VadEvent, VadProvider};
 use crate::{EngineError, Result};
@@ -227,6 +228,7 @@ impl Default for VadConfig {
 pub struct SileroVad {
     weights: SileroWeights,
     config: VadConfig,
+    cpu: CpuSimdBackend,
     context: [f32; CONTEXT_SAMPLES],
     h: [f32; LSTM_HIDDEN],
     c: [f32; LSTM_HIDDEN],
@@ -247,6 +249,7 @@ impl SileroVad {
         Self {
             weights,
             config,
+            cpu: CpuSimdBackend::new(),
             context: [0.0; CONTEXT_SAMPLES],
             h: [0.0; LSTM_HIDDEN],
             c: [0.0; LSTM_HIDDEN],
@@ -268,30 +271,53 @@ impl SileroVad {
         1.0 / (1.0 + (-x).exp())
     }
 
-    fn conv1d_relu_into(x: &[f32], t_in: usize, w: &Conv1dWeights, out: &mut [f32]) -> usize {
+    fn conv1d_relu_into(
+        cpu: &CpuSimdBackend,
+        x: &[f32],
+        t_in: usize,
+        w: &Conv1dWeights,
+        out: &mut [f32],
+    ) -> usize {
         let t_out = (t_in + 2 * w.padding - w.kernel) / w.stride + 1;
-        for oc in 0..w.out_c {
-            let b = w.bias[oc];
-            for t in 0..t_out {
-                let mut acc = b;
-                let base_in = (t * w.stride) as isize - w.padding as isize;
-                for ic in 0..w.in_c {
-                    let wr = &w.weight[(oc * w.in_c + ic) * w.kernel..];
-                    let xr = &x[ic * t_in..];
-                    for k in 0..w.kernel {
-                        let ti = base_in + k as isize;
-                        if ti >= 0 && (ti as usize) < t_in {
-                            acc += xr[ti as usize] * wr[k];
-                        }
-                    }
+        let col_len = w.in_c * w.kernel;
+        // Stack im2col buffer for standard Silero VAD layers (max 129 * 3 = 387).
+        let mut stack_col = [0.0f32; 512];
+        let mut heap_col = Vec::new();
+        let col = if col_len <= stack_col.len() {
+            &mut stack_col[..col_len]
+        } else {
+            heap_col.resize(col_len, 0.0);
+            &mut heap_col[..]
+        };
+        for t in 0..t_out {
+            let base_in = (t * w.stride) as isize - w.padding as isize;
+            for ic in 0..w.in_c {
+                let xr = &x[ic * t_in..];
+                let dst = &mut col[ic * w.kernel..(ic + 1) * w.kernel];
+                for k in 0..w.kernel {
+                    let ti = base_in + k as isize;
+                    dst[k] = if ti >= 0 && (ti as usize) < t_in {
+                        xr[ti as usize]
+                    } else {
+                        0.0
+                    };
                 }
+            }
+            for oc in 0..w.out_c {
+                let wr = &w.weight[oc * col_len..(oc + 1) * col_len];
+                let acc = w.bias[oc] + cpu.dot_f32(col, wr);
                 out[oc * t_out + t] = acc.max(0.0);
             }
         }
         t_out
     }
 
-    fn stft_mag_into(stft_basis: &[f32], padded: &[f32], out: &mut [f32]) -> usize {
+    fn stft_mag_into(
+        cpu: &CpuSimdBackend,
+        stft_basis: &[f32],
+        padded: &[f32],
+        out: &mut [f32],
+    ) -> usize {
         let frames = (padded.len() - STFT_SIZE) / STFT_HOP + 1;
         for f in 0..frames {
             let win = &padded[f * STFT_HOP..f * STFT_HOP + STFT_SIZE];
@@ -299,12 +325,7 @@ impl SileroVad {
                 let re_w = &stft_basis[b * STFT_SIZE..(b + 1) * STFT_SIZE];
                 let im_w =
                     &stft_basis[(STFT_BINS + b) * STFT_SIZE..(STFT_BINS + b + 1) * STFT_SIZE];
-                let mut re = 0.0f32;
-                let mut im = 0.0f32;
-                for i in 0..STFT_SIZE {
-                    re += win[i] * re_w[i];
-                    im += win[i] * im_w[i];
-                }
+                let (re, im) = cpu.dot_f32_dual(win, re_w, im_w);
                 out[b * frames + f] = (re * re + im * im).sqrt();
             }
         }
@@ -314,13 +335,10 @@ impl SileroVad {
     fn lstm_step(&mut self, x: &[f32]) {
         let mut gates = [0.0f32; 4 * LSTM_HIDDEN];
         for g in 0..4 * LSTM_HIDDEN {
-            let mut acc = self.weights.lstm_b[g];
             let wi_row = &self.weights.lstm_wi[g * LSTM_HIDDEN..(g + 1) * LSTM_HIDDEN];
             let wh_row = &self.weights.lstm_wh[g * LSTM_HIDDEN..(g + 1) * LSTM_HIDDEN];
-            for i in 0..LSTM_HIDDEN {
-                acc += wi_row[i] * x[i] + wh_row[i] * self.h[i];
-            }
-            gates[g] = acc;
+            gates[g] =
+                self.weights.lstm_b[g] + self.cpu.dot_f32_pair_sum(wi_row, x, wh_row, &self.h);
         }
         for i in 0..LSTM_HIDDEN {
             let ing = Self::sigmoid(gates[i]);
@@ -422,11 +440,40 @@ impl VadProvider for SileroVad {
         self.context
             .copy_from_slice(&samples[WINDOW_SAMPLES - CONTEXT_SAMPLES..]);
 
-        let mut t = Self::stft_mag_into(&self.weights.stft_basis, &padded, &mut self.buf_a);
-        t = Self::conv1d_relu_into(&self.buf_a, t, &self.weights.conv_enc[0], &mut self.buf_b);
-        t = Self::conv1d_relu_into(&self.buf_b, t, &self.weights.conv_enc[1], &mut self.buf_a);
-        t = Self::conv1d_relu_into(&self.buf_a, t, &self.weights.conv_enc[2], &mut self.buf_b);
-        t = Self::conv1d_relu_into(&self.buf_b, t, &self.weights.conv_enc[3], &mut self.buf_a);
+        let mut t = Self::stft_mag_into(
+            &self.cpu,
+            &self.weights.stft_basis,
+            &padded,
+            &mut self.buf_a,
+        );
+        t = Self::conv1d_relu_into(
+            &self.cpu,
+            &self.buf_a,
+            t,
+            &self.weights.conv_enc[0],
+            &mut self.buf_b,
+        );
+        t = Self::conv1d_relu_into(
+            &self.cpu,
+            &self.buf_b,
+            t,
+            &self.weights.conv_enc[1],
+            &mut self.buf_a,
+        );
+        t = Self::conv1d_relu_into(
+            &self.cpu,
+            &self.buf_a,
+            t,
+            &self.weights.conv_enc[2],
+            &mut self.buf_b,
+        );
+        t = Self::conv1d_relu_into(
+            &self.cpu,
+            &self.buf_b,
+            t,
+            &self.weights.conv_enc[3],
+            &mut self.buf_a,
+        );
 
         let mut frame = [0.0f32; LSTM_HIDDEN];
         for fi in 0..t {
