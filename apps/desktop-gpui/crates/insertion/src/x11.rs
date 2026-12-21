@@ -313,6 +313,88 @@ impl InsertionBackend for X11Backend {
         );
         with_restore_outcome(typed, remap.finish())
     }
+
+    fn send_paste_chord(
+        &self,
+        target: &TargetSnapshot,
+        chord: crate::paste::PasteChord,
+        stop: &dyn Fn() -> Option<InsertError>,
+    ) -> Result<(), InsertError> {
+        const XK_INSERT: Keysym = 0xff63;
+        const XK_V_LOWER: Keysym = 0x0076;
+
+        let (mod_row, key_sym) = match chord {
+            crate::paste::PasteChord::CtrlV => (2usize, XK_V_LOWER), // Control modifier row
+            crate::paste::PasteChord::ShiftInsert => (0usize, XK_INSERT), // Shift modifier row
+            crate::paste::PasteChord::CmdV => {
+                return Err(InsertError::Unavailable {
+                    reason: "Cmd+V is not an X11 paste chord".to_string(),
+                });
+            }
+        };
+        let _insert_lock = INSERT_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let session = Session::open()?;
+        session.xkb_init()?;
+        let keyboard = Keyboard::load(&session)?;
+        let mod_rows = session.modifier_rows()?;
+        let mod_code = mod_rows
+            .get(mod_row)
+            .and_then(|row| row.iter().copied().find(|&kc| kc != 0))
+            .ok_or_else(|| InsertError::Rejected {
+                reason: format!("no modifier keycode bound for {}", chord.label()),
+            })?;
+        let key_code = keyboard
+            .find(key_sym)
+            .and_then(|plan| match plan {
+                CharPlan::Mapped {
+                    keycode,
+                    shift: None,
+                } => Some(keycode),
+                _ => None,
+            })
+            .ok_or_else(|| InsertError::Rejected {
+                reason: format!("no unshifted keycode mapped for {} key", chord.label()),
+            })?;
+        if let Some(error) = stop() {
+            return Err(error);
+        }
+        let state = self.chunk_check(&session, &target.target_ref)?;
+        let _grab = ServerGrab::new(&session)?;
+        let mut pressed = PressedKeys {
+            session: &session,
+            keys: Vec::new(),
+        };
+        if let Some(changed) = KeyboardState::read(&session)?.changed_from(&state) {
+            return Err(changed);
+        }
+        self.check_target(&session, &target.target_ref)?;
+        // Re-verify both keycode bindings under ServerGrab in case the layout
+        // changed while waiting out held modifiers.
+        let live_key_syms = session.keycode_syms(key_code)?;
+        if live_key_syms.first().copied() != Some(key_sym) {
+            return Err(InsertError::KeyboardStateUnsupported {
+                reason: format!("keyboard mapping changed before sending {}", chord.label()),
+            });
+        }
+        let live_mod_rows = session.modifier_rows()?;
+        if !live_mod_rows
+            .get(mod_row)
+            .is_some_and(|row| row.contains(&mod_code))
+        {
+            return Err(InsertError::KeyboardStateUnsupported {
+                reason: format!("modifier mapping changed before sending {}", chord.label()),
+            });
+        }
+        if let Some(error) = stop() {
+            return Err(error);
+        }
+        pressed.press(mod_code).map_err(reply_error)?;
+        pressed.press(key_code).map_err(reply_error)?;
+        std::thread::sleep(self.key_hold);
+        pressed.release(key_code).map_err(reply_error)?;
+        pressed.release(mod_code).map_err(reply_error)?;
+        Ok(())
+    }
 }
 
 /// One connection plus the screen's root window.

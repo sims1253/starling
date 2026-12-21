@@ -621,7 +621,9 @@ ChunkStreamer::ChunkStreamer(int sample_rate, double chunk_seconds,
     advance_ = std::max(1, chunk_ - overlap_);
     min_ = static_cast<int>(min_seconds * sample_rate);
     partial_interval_ = partial_interval;
-    max_overlap_words_ = std::max(8, static_cast<int>(overlap_seconds * 6) + 6);
+    const double clamped_overlap_seconds =
+        sr_ > 0 ? static_cast<double>(overlap_) / sr_ : 0.0;
+    max_overlap_words_ = std::max(8, static_cast<int>(clamped_overlap_seconds * 6) + 6);
     lookback_ = static_cast<int>(
         *std::max_element(std::begin(kRedecodeShifts), std::end(kRedecodeShifts))
         * overlap_);

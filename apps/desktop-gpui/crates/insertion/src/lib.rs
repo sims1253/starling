@@ -39,6 +39,9 @@ use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
 pub mod atspi;
+#[cfg(target_os = "macos")]
+pub mod macos;
+pub mod paste;
 #[cfg(feature = "runtime")]
 pub mod runtime;
 #[cfg(any(test, feature = "test-doubles"))]
@@ -61,6 +64,7 @@ const MODIFIER_POLL_INTERVAL: Duration = Duration::from_millis(20);
 pub enum BackendKind {
     X11,
     Windows,
+    MacOs,
     /// Wayland's virtual keyboard: no target identity.
     Wayland,
     /// The scripted test double (feature `test-doubles`).
@@ -73,6 +77,7 @@ impl BackendKind {
         match self {
             BackendKind::X11 => "x11",
             BackendKind::Windows => "win",
+            BackendKind::MacOs => "mac",
             BackendKind::Wayland => "wl",
             BackendKind::Fake => "fake",
         }
@@ -82,6 +87,7 @@ impl BackendKind {
         [
             BackendKind::X11,
             BackendKind::Windows,
+            BackendKind::MacOs,
             BackendKind::Wayland,
             BackendKind::Fake,
         ]
@@ -342,6 +348,23 @@ pub trait InsertionBackend: Send + Sync {
         }
         self.insert(target, text)
     }
+    /// Send a paste chord (`Ctrl+V`, `Cmd+V`, or terminal-safe `Shift+Insert`)
+    /// into `target`. Backends revalidate focus and wait for held modifiers
+    /// before synthesizing the chord.
+    fn send_paste_chord(
+        &self,
+        _target: &TargetSnapshot,
+        chord: paste::PasteChord,
+        _stop: &dyn Fn() -> Option<InsertError>,
+    ) -> Result<(), InsertError> {
+        Err(InsertError::Unavailable {
+            reason: format!(
+                "{} backend does not support sending paste chord {}",
+                self.kind().scheme(),
+                chord.label()
+            ),
+        })
+    }
 }
 
 /// One backend as [`Inserter::availability`] reports it.
@@ -403,7 +426,11 @@ impl Inserter {
         let backends: Vec<Box<dyn InsertionBackend>> = vec![Box::new(
             windows::WindowsBackend::with_excluded_pids(excluded),
         )];
-        #[cfg(not(any(target_os = "linux", windows)))]
+        #[cfg(target_os = "macos")]
+        let backends: Vec<Box<dyn InsertionBackend>> = vec![Box::new(
+            macos::MacOsBackend::with_excluded_pids(excluded),
+        )];
+        #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
         let backends: Vec<Box<dyn InsertionBackend>> = {
             let _ = excluded;
             Vec::new()
@@ -525,6 +552,41 @@ impl Inserter {
         }
     }
 
+    /// Deliver `text` to `target` using clipboard save → write → paste chord
+    /// (`Shift+Insert` for terminals, `Cmd+V` on macOS, `Ctrl+V` elsewhere) →
+    /// conditional restore. Serialized with `insert_lock` so synthetic typing
+    /// and paste chords never interleave.
+    pub fn paste_fallback(
+        &self,
+        clipboard: &dyn paste::ClipboardAccess,
+        target: &TargetSnapshot,
+        text: &str,
+        chord_override: Option<paste::PasteChord>,
+        restore_delay: Duration,
+        stop: &dyn Fn() -> Option<InsertError>,
+    ) -> Result<paste::PasteOutcome, InsertError> {
+        match self.backend_for(target) {
+            Some(backend) => {
+                let _whole_insert = self
+                    .insert_lock
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                paste::paste_with_clipboard_restore(
+                    backend,
+                    clipboard,
+                    target,
+                    text,
+                    chord_override,
+                    restore_delay,
+                    stop,
+                )
+            }
+            None => Err(InsertError::Unavailable {
+                reason: format!("no {} backend in this session", target.backend.scheme()),
+            }),
+        }
+    }
+
     pub fn backend_for(&self, target: &TargetSnapshot) -> Option<&dyn InsertionBackend> {
         self.backends
             .iter()
@@ -602,6 +664,14 @@ impl<T: InsertionBackend + ?Sized> InsertionBackend for std::sync::Arc<T> {
         stop: &dyn Fn() -> Option<InsertError>,
     ) -> Result<InsertReceipt, InsertError> {
         (**self).insert_guarded(target, text, stop)
+    }
+    fn send_paste_chord(
+        &self,
+        target: &TargetSnapshot,
+        chord: paste::PasteChord,
+        stop: &dyn Fn() -> Option<InsertError>,
+    ) -> Result<(), InsertError> {
+        (**self).send_paste_chord(target, chord, stop)
     }
 }
 
@@ -902,6 +972,7 @@ mod tests {
         for (kind, active, focus, pid) in [
             (BackendKind::X11, 0x600001, 0x600002, Some(4213)),
             (BackendKind::Windows, 0x00060418, 0x00090c2e, Some(8)),
+            (BackendKind::MacOs, 0x1234abcd, 0x5678ef01, Some(999)),
             (BackendKind::Fake, 1, 1, None),
             (BackendKind::Wayland, 3, 0, None),
             (BackendKind::X11, u32::MAX, 1, None),

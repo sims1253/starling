@@ -49,8 +49,8 @@ constexpr double kDefaultMaxChunk      = 30.0;
 // removed Python server used 5 s / 3 s).
 constexpr double kDefaultMinChunk      = 1.0;
 constexpr double kDefaultPartialInt    = 0.5;
-constexpr double kDefaultStreamChunk   = 12.0;
-constexpr double kDefaultStreamOverlap = 3.0;
+constexpr double kDefaultStreamChunk   = 4.0;
+constexpr double kDefaultStreamOverlap = 1.0;
 constexpr double kWarmupSeconds        = 5.0;
 constexpr int    kMaxWaiters           = 8;
 constexpr int    kMaxUploadMB          = 256;

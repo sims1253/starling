@@ -95,8 +95,8 @@ flag runs a warmup at startup; omit the square brackets when using it.
 | `--idle-timeout <s>` | `0` (never) | Shut down after N seconds idle |
 | `--request-timeout-seconds <s>` | `600` | Fail queued requests after N s waiting for the engine (`504`) |
 | `--granite-chunk-fairness` | off | Opt in to one FIFO turn per Granite chunk; requires `--model granite` |
-| `--stream-chunk-seconds <s>` | `12.0` | Fixed WS stream window |
-| `--stream-overlap-seconds <s>` | `3.0` | Overlap between windows |
+| `--stream-chunk-seconds <s>` | `4.0` | Fixed WS stream window (commits at 4 s, then every `chunk - overlap` = 3 s; `stable_words` lags committed words by `max_overlap_words_`, 12 at default; pass `12.0` for legacy longer windows or `0` for whole-buffer mode) |
+| `--stream-overlap-seconds <s>` | `1.0` | Overlap between windows (25% of default chunk) |
 | `--min-chunk-seconds <s>` | `1.0` | Min audio before first partial |
 | `--partial-interval-seconds <s>` | `0.5` | Min gap between partials |
 | `--max-stream-seconds <s>` | `60.0` | Per-WS-connection LIVE buffer cap in s (0 = unlimited); see `WS /stream` |
@@ -240,7 +240,10 @@ receive JSON messages:
   every later partial and the final start with exactly those words, so a
   client may treat them as final while the take is still being spoken (the
   desktop staging editor does). The count only grows, and it is 0 in the
-  whole-buffer mode (`--stream-chunk-seconds 0`).
+  whole-buffer mode (`--stream-chunk-seconds 0`). The default commit window is
+  `4.0` s (`1.0` s overlap) so words stabilize responsively during everyday
+  dictation instead of waiting 12 s; pass `--stream-chunk-seconds 12.0
+  --stream-overlap-seconds 3.0` if you prefer longer context windows.
 - `{"type":"final","text":"...","segments":[...],"duration_s":12.5}`: on commit.
   An optional `"loop_suspected":true` (absent otherwise) means a committed
   window still looked like a decoding loop (more words than its audio
@@ -337,7 +340,7 @@ at microphone pace and to report latency, work and stop-time metrics.
 **Buffer cap** (`--max-stream-seconds`, default 60 s): a binary frame that
 would push the session's live audio buffer past the cap is refused. The cap
 counts the audio past the committed boundary. The session also keeps up to
-0.75 x the overlap before that boundary (2.25 s by default) for re-decodes;
+0.75 x the overlap before that boundary (0.75 s by default) for re-decodes;
 that audio is not counted, so memory is bounded by the cap plus it. The
 server emits one error frame:
 
@@ -457,7 +460,8 @@ incomplete commits preserve the remaining audio for a later retry.
   overlap). Not covered: in a re-decoded window, the shared audio (the
   overlap plus the shift) can hold more words than the 24 committed words
   searched: above about 5.3 words/s for the 1.5 s shift, 6.4 for 0.75 s and
-  4.6 for 2.25 s (default 3 s overlap). Ordinary text still aligns, but
+  4.6 for 2.25 s (at a 3 s overlap; 1 s default overlap yields 0.5 / 0.25 /
+  0.75 s shifts). Ordinary text still aligns, but
   exactly periodic text can then repeat up to the words outside the search.
   Searching more committed words would delay `stable_words` for every take,
   and words alone cannot tell a shared repetition from a newly spoken one;

@@ -5607,6 +5607,8 @@ dependencies = [
 name = "starling-insertion"
 version = "0.1.0"
 dependencies = [
+ "core-foundation",
+ "core-graphics",
  "log",
  "serde",
  "starling-insertion",
@@ -5614,6 +5616,44 @@ dependencies = [
  "tempfile",
  "wayland-client",
  "wayland-scanner",
+ "windows-sys 0.101.0",
+ "x11rb 0.14.0",
+ "zbus",
+]
+
+[[package]]
+name = "starling-pill"
+version = "0.1.0"
+dependencies = [
+ "core-foundation",
+ "core-graphics",
+ "cosmic-text",
+ "log",
+ "png",
+ "serde",
+ "tiny-skia",
+ "wayland-client",
+ "windows-sys 0.101.0",
+ "x11rb 0.14.0",
+]
+
+[[package]]
+name = "starling-platform"
+version = "0.1.0"
+dependencies = [
+ "core-foundation",
+ "core-graphics",
+ "dirs 7.0.0",
+ "global-hotkey",
+ "log",
+ "serde",
+ "serde_json",
+ "starling-dictation",
+ "starling-insertion",
+ "starling-processing",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
  "windows-sys 0.101.0",
  "x11rb 0.14.0",
  "zbus",
@@ -5629,6 +5669,24 @@ dependencies = [
  "starling-dictation",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "starling-resident"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "log",
+ "schemars",
+ "serde",
+ "serde_json",
+ "starling-dictation",
+ "starling-insertion",
+ "starling-pill",
+ "starling-platform",
+ "starling-runtime-host",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

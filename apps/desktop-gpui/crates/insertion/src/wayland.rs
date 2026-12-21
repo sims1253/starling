@@ -35,8 +35,8 @@ use wayland_client::protocol::{wl_keyboard, wl_registry, wl_seat};
 use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, QueueHandle};
 
 use crate::{
-    format_ref, insertion_guards, merge_excluded_pids, BackendKind, InsertError, InsertReceipt,
-    InsertionBackend, TargetCheck, TargetSnapshot, EVIDENCE_SYNTHETIC_KEYS,
+    format_ref, insertion_guards, merge_excluded_pids, parse_ref, BackendKind, InsertError,
+    InsertReceipt, InsertionBackend, TargetCheck, TargetSnapshot, EVIDENCE_SYNTHETIC_KEYS,
 };
 
 #[allow(
@@ -229,6 +229,75 @@ impl InsertionBackend for WaylandBackend {
                 cause: Box::new(cause),
             }),
         }
+    }
+
+    fn send_paste_chord(
+        &self,
+        target: &TargetSnapshot,
+        chord: crate::paste::PasteChord,
+        stop: &dyn Fn() -> Option<InsertError>,
+    ) -> Result<(), InsertError> {
+        if parse_ref(&target.target_ref).is_none() {
+            return Err(InsertError::Rejected {
+                reason: format!("malformed target ref: {}", target.target_ref),
+            });
+        }
+        if target
+            .pid
+            .is_some_and(|pid| self.excluded_pids.contains(&pid))
+        {
+            return Err(InsertError::TargetIsStarling);
+        }
+        let (mod_sym, mod_name, mod_mask, key_sym) = match chord {
+            crate::paste::PasteChord::CtrlV => ("Control_L", "Control", 0x04u32, "v"),
+            crate::paste::PasteChord::ShiftInsert => ("Shift_L", "Shift", 0x01u32, "Insert"),
+            crate::paste::PasteChord::CmdV => {
+                return Err(InsertError::Unavailable {
+                    reason: "Cmd+V is not a Wayland paste chord".to_string(),
+                });
+            }
+        };
+        let keymap = format!(
+            "xkb_keymap {{\n\
+             xkb_keycodes \"starling\" {{\nminimum = 8;\nmaximum = 10;\n<M0> = 9;\n<K0> = 10;\n}};\n\
+             xkb_types \"starling\" {{ include \"complete\" }};\n\
+             xkb_compatibility \"starling\" {{ include \"complete\" }};\n\
+             xkb_symbols \"starling\" {{\nkey <M0> {{[ {mod_sym} ]}};\nkey <K0> {{[ {key_sym} ]}};\nmodifier_map {mod_name} {{ <M0> }};\n}};\n\
+             }};\n"
+        );
+        let file = keymap_file(&keymap)?;
+        let _insert_lock = INSERT_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(error) = stop() {
+            return Err(error);
+        }
+        let mut session = Session::open()?;
+        let keyboard =
+            session
+                .manager
+                .create_virtual_keyboard(&session.seat, &session.queue.handle(), ());
+        keyboard.keymap(
+            wl_keyboard::KeymapFormat::XkbV1.into(),
+            file.as_fd(),
+            keymap.len() as u32 + 1,
+        );
+        keyboard.modifiers(0, 0, 0, 0);
+        let mut result = session.roundtrip();
+        if result.is_ok() {
+            if let Some(error) = stop() {
+                result = Err(error);
+            } else {
+                keyboard.key(self.now_ms(), 1, KEY_PRESSED);
+                keyboard.modifiers(mod_mask, 0, 0, 0);
+                keyboard.key(self.now_ms(), 2, KEY_PRESSED);
+                keyboard.key(self.now_ms(), 2, KEY_RELEASED);
+                keyboard.modifiers(0, 0, 0, 0);
+                keyboard.key(self.now_ms(), 1, KEY_RELEASED);
+                result = session.roundtrip();
+            }
+        }
+        keyboard.destroy();
+        let _ = session.roundtrip();
+        result
     }
 }
 
