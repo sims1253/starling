@@ -309,6 +309,10 @@ impl ComputeBackend for CubeclBackend {
         &self.device_name
     }
 
+    fn cubecl_client(&self) -> Option<&Client> {
+        Some(&self.client)
+    }
+
     fn linear(&self, x: &[f32], rows: usize, w: &LinearWeight, out: &mut [f32]) -> Result<()> {
         check_linear_dims(x, rows, w, out)?;
         // Single-token GEMV & quantized/BF16 weights stay on SIMD CPU for host-resident models

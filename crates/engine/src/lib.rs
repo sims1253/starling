@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use thiserror::Error;
 
-pub use backend::{BackendKind, ComputeBackend};
+pub use backend::{BackendKind, BackendPreference, ComputeBackend, GpuQuantPolicy};
 pub use traits::{
     AsrOptions, AsrProvider, AudioChunk, SynthesisProvider, Transcript, TranscriptMode, TtsOptions,
     VadEvent, VadProvider, WordSpan,

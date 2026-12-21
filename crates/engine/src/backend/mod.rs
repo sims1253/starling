@@ -10,6 +10,24 @@ pub mod cpu;
     feature = "cubecl-cpu"
 ))]
 pub mod cubecl_kernels;
+#[cfg(any(
+    feature = "wgpu",
+    feature = "vulkan",
+    feature = "metal",
+    feature = "cuda",
+    feature = "rocm",
+    feature = "cubecl-cpu"
+))]
+pub mod gpu_fast_gemm;
+#[cfg(any(
+    feature = "wgpu",
+    feature = "vulkan",
+    feature = "metal",
+    feature = "cuda",
+    feature = "rocm",
+    feature = "cubecl-cpu"
+))]
+pub mod gpu_session;
 
 use crate::tensor::LinearWeight;
 use crate::{EngineError, Result};
@@ -34,6 +52,124 @@ pub enum BackendKind {
     CubeclRocm,
     /// CubeCL experimental CPU JIT runtime.
     CubeclCpu,
+}
+
+/// User-facing execution backend selection policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BackendPreference {
+    /// Automatically prefer a device-resident CubeCL GPU backend when available,
+    /// falling back seamlessly to [`CpuSimdBackend`] on CPU-only hosts or builds
+    /// compiled without GPU features.
+    #[default]
+    Auto,
+    /// Force the pure-Rust SIMD CPU backend (`pulp` + `faer`).
+    Cpu,
+    /// Force a CubeCL GPU backend (probing CUDA -> ROCm -> Metal -> Vulkan -> WGPU),
+    /// returning an error if no compatible GPU adapter is available.
+    Gpu,
+    /// Force a specific backend runtime.
+    Specific(BackendKind),
+}
+
+/// Precision/quantization policy for device-resident GPU weight uploads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GpuQuantPolicy {
+    /// Hybrid policy (default): native `FP16` packed compute for the compute-bound
+    /// encoder + packed `Q8_0` weights for the memory-bandwidth-bound decoder.
+    #[default]
+    HybridF16EncQ8Dec,
+    /// Native `FP16` (with automatic `BF16` fallback) for both encoder and decoder.
+    F16,
+    /// Keep `BF16` weights on GPU (widest dynamic range; skips `FP16` conversion).
+    Bf16,
+    /// Quantize both encoder and decoder `BF16` weights to packed `Q8_0` for minimum
+    /// VRAM footprint (recommended for memory-constrained 2B deployments).
+    AllQ8_0,
+}
+
+impl GpuQuantPolicy {
+    /// Parses a user config / CLI / env value such as `"hybrid"`, `"f16"`, `"bf16"`, or `"q8_0"`.
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" | "hybrid" | "f16-q8" => Ok(Self::HybridF16EncQ8Dec),
+            "f16" | "fp16" => Ok(Self::F16),
+            "bf16" | "no-f16" => Ok(Self::Bf16),
+            "q8" | "q8_0" | "all-q8" | "int8" => Ok(Self::AllQ8_0),
+            other => Err(EngineError::InvalidInput(format!(
+                "unknown GPU quantization policy {other:?} (expected hybrid|f16|bf16|q8_0)"
+            ))),
+        }
+    }
+
+    /// Reads `STARLING_GPU_QUANT` (falling back to legacy `STARLING_GPU_ALL_Q8`,
+    /// `STARLING_GPU_Q8`, or `STARLING_GPU_NO_F16`) if set, else [`Self::default`].
+    pub fn from_env() -> Result<Self> {
+        let is_truthy = |name: &str| {
+            std::env::var(name)
+                .map(|v| {
+                    !matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "" | "0" | "false" | "no"
+                    )
+                })
+                .unwrap_or(false)
+        };
+        if let Ok(v) = std::env::var("STARLING_GPU_QUANT") {
+            return Self::parse(&v);
+        }
+        if is_truthy("STARLING_GPU_ALL_Q8") {
+            return Ok(Self::AllQ8_0);
+        }
+        if is_truthy("STARLING_GPU_NO_F16") {
+            return Ok(Self::Bf16);
+        }
+        if is_truthy("STARLING_GPU_Q8") {
+            return Ok(Self::HybridF16EncQ8Dec);
+        }
+        Ok(Self::default())
+    }
+}
+
+impl BackendPreference {
+    /// Parses a user config / CLI / env value such as `"auto"`, `"cpu"`, `"gpu"`,
+    /// `"wgpu"`, `"vulkan"`, `"metal"`, `"cuda"`, or `"rocm"`.
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(Self::Auto),
+            "cpu" | "cpu-simd" | "simd" => Ok(Self::Cpu),
+            "gpu" | "cubecl" => Ok(Self::Gpu),
+            "wgpu" => Ok(Self::Specific(BackendKind::CubeclWgpu)),
+            "vulkan" => Ok(Self::Specific(BackendKind::CubeclVulkan)),
+            "metal" => Ok(Self::Specific(BackendKind::CubeclMetal)),
+            "cuda" => Ok(Self::Specific(BackendKind::CubeclCuda)),
+            "rocm" | "hip" => Ok(Self::Specific(BackendKind::CubeclRocm)),
+            "cubecl-cpu" => Ok(Self::Specific(BackendKind::CubeclCpu)),
+            other => Err(EngineError::InvalidInput(format!(
+                "unknown backend preference {other:?} (expected auto|cpu|gpu|wgpu|vulkan|metal|cuda|rocm|cubecl-cpu)"
+            ))),
+        }
+    }
+
+    /// Reads `STARLING_BACKEND` from the environment if set, else [`Self::Auto`].
+    pub fn from_env() -> Result<Self> {
+        match std::env::var("STARLING_BACKEND") {
+            Ok(v) => Self::parse(&v),
+            Err(_) => Ok(Self::Auto),
+        }
+    }
+}
+
+/// Resolves a [`BackendPreference`] into a concrete [`ComputeBackend`].
+pub fn resolve_backend(pref: BackendPreference) -> Result<Arc<dyn ComputeBackend>> {
+    match pref {
+        BackendPreference::Auto => Ok(default_backend()),
+        BackendPreference::Cpu => Ok(Arc::new(CpuSimdBackend::new())),
+        BackendPreference::Gpu => try_default_gpu().ok_or_else(|| EngineError::Backend {
+            backend: "gpu".into(),
+            message: "no compatible CubeCL GPU runtime/adapter available".into(),
+        }),
+        BackendPreference::Specific(kind) => create_backend(kind),
+    }
 }
 
 /// Validates input/output dimensions for `linear` before executing any kernel.
@@ -82,6 +218,19 @@ pub trait ComputeBackend: Send + Sync {
 
     /// Human-readable device description (e.g. `"cpu-simd (V3)"` or GPU adapter name).
     fn device_name(&self) -> &str;
+
+    /// Returns the underlying CubeCL client when backed by a CubeCL runtime.
+    #[cfg(any(
+        feature = "wgpu",
+        feature = "vulkan",
+        feature = "metal",
+        feature = "cuda",
+        feature = "rocm",
+        feature = "cubecl-cpu"
+    ))]
+    fn cubecl_client(&self) -> Option<&cubecl::client::Client> {
+        None
+    }
 
     /// Matrix multiplication `out[m, n] = sum_k x[m, k] * w[n, k] + bias[n]`.
     fn linear(&self, x: &[f32], rows: usize, w: &LinearWeight, out: &mut [f32]) -> Result<()>;
@@ -179,14 +328,10 @@ pub fn try_default_gpu() -> Option<Arc<dyn ComputeBackend>> {
     }
 }
 
-/// Returns the default backend for host-resident models.
-///
-/// Until persistent device-resident weight handles and KV caches are wired into
-/// model sessions, [`CpuSimdBackend`] outperforms per-call GPU H2D/D2H transfers
-/// by >10× on typical desktop hardware. Call [`create_backend`] or [`try_default_gpu`]
-/// explicitly to target CubeCL GPU runtimes.
+/// Returns the default backend, preferring a device-resident CubeCL GPU runtime
+/// when compiled in and available on this host, else falling back to [`CpuSimdBackend`].
 pub fn default_backend() -> Arc<dyn ComputeBackend> {
-    Arc::new(CpuSimdBackend::new())
+    try_default_gpu().unwrap_or_else(|| Arc::new(CpuSimdBackend::new()))
 }
 
 /// Constructs a specific backend if compiled and available on this host.

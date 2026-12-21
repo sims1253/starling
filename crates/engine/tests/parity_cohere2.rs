@@ -1,5 +1,7 @@
 use starling_engine::audio::{FrontendConfig, MelFrontend, split_audio_chunks_energy};
-use starling_engine::backend::{ComputeBackend, CpuSimdBackend, try_default_gpu};
+use starling_engine::backend::{
+    BackendKind, BackendPreference, ComputeBackend, CpuSimdBackend, GpuQuantPolicy, try_default_gpu,
+};
 use starling_engine::cohere2::Cohere2Model;
 use starling_engine::cohere2::alignment::{
     AlignmentConfig, align_chunk_words, ctc_forced_align, normalize_word_for_align,
@@ -477,4 +479,554 @@ fn real_cohere2_nano_end_to_end_golden_parity() {
         prev_start = w.start_s;
         let _ = &res.text[w.byte_start..w.byte_end];
     }
+}
+
+#[test]
+fn backend_preference_parsing() {
+    assert_eq!(
+        BackendPreference::parse("auto").unwrap(),
+        BackendPreference::Auto
+    );
+    assert_eq!(
+        BackendPreference::parse("CPU").unwrap(),
+        BackendPreference::Cpu
+    );
+    assert_eq!(
+        BackendPreference::parse("gpu").unwrap(),
+        BackendPreference::Gpu
+    );
+    assert_eq!(
+        BackendPreference::parse("vulkan").unwrap(),
+        BackendPreference::Specific(BackendKind::CubeclVulkan)
+    );
+    assert_eq!(
+        BackendPreference::parse("wgpu").unwrap(),
+        BackendPreference::Specific(BackendKind::CubeclWgpu)
+    );
+    assert_eq!(
+        BackendPreference::parse("metal").unwrap(),
+        BackendPreference::Specific(BackendKind::CubeclMetal)
+    );
+    assert_eq!(
+        BackendPreference::parse("cuda").unwrap(),
+        BackendPreference::Specific(BackendKind::CubeclCuda)
+    );
+    assert_eq!(
+        BackendPreference::parse("rocm").unwrap(),
+        BackendPreference::Specific(BackendKind::CubeclRocm)
+    );
+    assert!(BackendPreference::parse("bogus").is_err());
+
+    assert_eq!(
+        GpuQuantPolicy::parse("hybrid").unwrap(),
+        GpuQuantPolicy::HybridF16EncQ8Dec
+    );
+    assert_eq!(
+        GpuQuantPolicy::parse("auto").unwrap(),
+        GpuQuantPolicy::HybridF16EncQ8Dec
+    );
+    assert_eq!(GpuQuantPolicy::parse("FP16").unwrap(), GpuQuantPolicy::F16);
+    assert_eq!(GpuQuantPolicy::parse("bf16").unwrap(), GpuQuantPolicy::Bf16);
+    assert_eq!(
+        GpuQuantPolicy::parse("q8_0").unwrap(),
+        GpuQuantPolicy::AllQ8_0
+    );
+    assert!(GpuQuantPolicy::parse("bogus").is_err());
+}
+
+#[cfg(any(
+    feature = "wgpu",
+    feature = "vulkan",
+    feature = "metal",
+    feature = "cuda",
+    feature = "rocm",
+    feature = "cubecl-cpu"
+))]
+#[test]
+fn gpu_resident_kernels_match_cpu_simd() {
+    use cubecl::calculate_cube_count_elemwise;
+    use cubecl::prelude::{BufferArg, CubeCount, CubeDim, CubeElement};
+    use starling_engine::backend::gpu_session::{
+        GpuWeight, argmax_dev_kernel, embed_lookup_bf16_dev_kernel, embed_lookup_f32_dev_kernel,
+        fixed_plane_size, flash_attention_gqa_dev_kernel, glu_mask_dev_kernel,
+        launch_flash_attention_dev, launch_linear_dev, rmsnorm_rope_neox_dev_kernel,
+    };
+
+    let cpu = CpuSimdBackend::new();
+    let Some(gpu) = try_default_gpu() else {
+        eprintln!("SKIP: no GPU adapter available for gpu_session parity test");
+        return;
+    };
+    let client = gpu.cubecl_client().expect("cubecl client");
+    eprintln!(
+        "Testing gpu_session kernels on: {} (fixed_plane={:?})",
+        gpu.device_name(),
+        fixed_plane_size(client)
+    );
+    let zero_bias = client.create_from_slice(f32::as_bytes(&[0.0f32]));
+    let read_f32 = |h, len: usize| -> Vec<f32> {
+        let b = client.read_one(h).expect("read_one");
+        f32::from_bytes(&b)[..len].to_vec()
+    };
+
+    // 1. Register-tiled GEMM (reg32x64 for <=160, reg64 for >160; F32, BF16, Q8_0)
+    for (rows, k, n) in [
+        (19usize, 128usize, 71usize),
+        (100, 256, 192),
+        (173, 128, 130),
+    ] {
+        let x: Vec<f32> = (0..rows * k).map(|i| ((i as f32) * 0.017).sin()).collect();
+        let wf: Vec<f32> = (0..n * k)
+            .map(|i| ((i as f32) * 0.013).cos() * 0.2)
+            .collect();
+        let bias: Vec<f32> = (0..n).map(|i| (i as f32) * 0.002 - 0.05).collect();
+        let init_res: Vec<f32> = (0..rows * n)
+            .map(|i| ((i as f32) * 0.029).sin() * 0.5)
+            .collect();
+
+        let w_f32 = LinearWeight::from_f32(n, k, wf.clone(), Some(bias.clone())).unwrap();
+        let w_bf16 = LinearWeight::from_tensor(
+            &TensorData {
+                dtype: Dtype::Bf16,
+                shape: vec![n, k],
+                data: wf
+                    .iter()
+                    .flat_map(|v| half::bf16::from_f32(*v).to_bits().to_le_bytes())
+                    .collect(),
+            },
+            Some(bias.clone()),
+        )
+        .unwrap();
+        let w_q8 = w_f32.quantize_q8_0().unwrap();
+
+        let x_h = client.create_from_slice(f32::as_bytes(&x));
+        for (label, w, policy, tol) in [
+            ("f32", &w_f32, GpuQuantPolicy::Bf16, 1e-3f32),
+            ("bf16", &w_bf16, GpuQuantPolicy::Bf16, 2e-2f32),
+            ("f16", &w_bf16, GpuQuantPolicy::F16, 3e-2f32),
+            ("q8_0", &w_q8, GpuQuantPolicy::AllQ8_0, 2e-2f32),
+        ] {
+            let mut y_cpu = vec![0.0f32; rows * n];
+            cpu.linear(&x, rows, w, &mut y_cpu).unwrap();
+
+            let gw = GpuWeight::upload_with_policy(client, w, policy, false).unwrap();
+            let y_h = client.empty(rows * n * 4);
+            launch_linear_dev(client, &x_h, rows, &gw, &y_h, &zero_bias, false, 1.0);
+            let y_gpu = read_f32(y_h, rows * n);
+            assert_all_close(
+                &format!("gemm_reg64_{label}({rows}x{k}->{n})"),
+                &y_cpu,
+                &y_gpu,
+                tol,
+            );
+
+            // Fused residual add with res_scale = 0.5
+            let res_scale = 0.5f32;
+            let y_res_cpu: Vec<f32> = init_res
+                .iter()
+                .zip(y_cpu.iter())
+                .map(|(r, y)| r + res_scale * y)
+                .collect();
+            let y_res_h = client.create_from_slice(f32::as_bytes(&init_res));
+            launch_linear_dev(
+                client, &x_h, rows, &gw, &y_res_h, &zero_bias, true, res_scale,
+            );
+            let y_res_gpu = read_f32(y_res_h, rows * n);
+            assert_all_close(
+                &format!("gemm_reg64_{label}_res({rows}x{k}->{n})"),
+                &y_res_cpu,
+                &y_res_gpu,
+                tol,
+            );
+        }
+    }
+
+    // 1b. Single-row scaled residual add (rows == 1, res_scale = 0.5) regression test
+    {
+        let (k, n) = (128usize, 64usize);
+        let x: Vec<f32> = (0..k).map(|i| ((i as f32) * 0.031).sin()).collect();
+        let wf: Vec<f32> = (0..n * k)
+            .map(|i| ((i as f32) * 0.017).cos() * 0.2)
+            .collect();
+        let init: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.05).sin()).collect();
+        let w = LinearWeight::from_f32(n, k, wf, None).unwrap();
+        let mut y_cpu = vec![0.0f32; n];
+        cpu.linear(&x, 1, &w, &mut y_cpu).unwrap();
+        let exp: Vec<f32> = init
+            .iter()
+            .zip(y_cpu.iter())
+            .map(|(r, y)| r + 0.5 * y)
+            .collect();
+        let gw = GpuWeight::upload_with_policy(client, &w, GpuQuantPolicy::Bf16, false).unwrap();
+        let x_h = client.create_from_slice(f32::as_bytes(&x));
+        let y_h = client.create_from_slice(f32::as_bytes(&init));
+        launch_linear_dev(client, &x_h, 1, &gw, &y_h, &zero_bias, true, 0.5);
+        assert_all_close("single_row_res_scale_0.5", &exp, &read_f32(y_h, n), 1e-3);
+    }
+
+    // 2. Wave64 GEMV (F32, BF16, Q8_0) with bias & residual add
+    let (gk, gn) = (512usize, 323usize);
+    let gx: Vec<f32> = (0..gk).map(|i| ((i as f32) * 0.021).sin()).collect();
+    let gwf: Vec<f32> = (0..gn * gk)
+        .map(|i| ((i as f32) * 0.011).cos() * 0.15)
+        .collect();
+    let gb: Vec<f32> = (0..gn).map(|i| (i as f32) * 0.001 - 0.1).collect();
+    let w_f32 = LinearWeight::from_f32(gn, gk, gwf.clone(), Some(gb.clone())).unwrap();
+    let w_bf16 = LinearWeight::from_tensor(
+        &TensorData {
+            dtype: Dtype::Bf16,
+            shape: vec![gn, gk],
+            data: gwf
+                .iter()
+                .flat_map(|v| half::bf16::from_f32(*v).to_bits().to_le_bytes())
+                .collect(),
+        },
+        Some(gb.clone()),
+    )
+    .unwrap();
+    let w_q8 = w_f32.quantize_q8_0().unwrap();
+    let gx_h = client.create_from_slice(f32::as_bytes(&gx));
+    for (label, w, tol) in [
+        ("f32", &w_f32, 1e-3f32),
+        ("bf16", &w_bf16, 1e-2f32),
+        ("q8_0", &w_q8, 1e-2f32),
+    ] {
+        let mut y_cpu = vec![0.0f32; gn];
+        cpu.linear(&gx, 1, w, &mut y_cpu).unwrap();
+        let gw = GpuWeight::upload(client, w).unwrap();
+        let y_h = client.empty(gn * 4);
+        launch_linear_dev(client, &gx_h, 1, &gw, &y_h, &zero_bias, false, 1.0);
+        let y_gpu = read_f32(y_h, gn);
+        assert_all_close(&format!("gemv_{label}"), &y_cpu, &y_gpu, tol);
+
+        let init: Vec<f32> = (0..gn).map(|i| (i as f32) * 0.01).collect();
+        let y_res_cpu: Vec<f32> = init.iter().zip(y_cpu.iter()).map(|(a, b)| a + b).collect();
+        let y_res_h = client.create_from_slice(f32::as_bytes(&init));
+        launch_linear_dev(client, &gx_h, 1, &gw, &y_res_h, &zero_bias, true, 1.0);
+        let y_res_gpu = read_f32(y_res_h, gn);
+        assert_all_close(&format!("gemv_{label}_res"), &y_res_cpu, &y_res_gpu, tol);
+    }
+
+    // 3. Fused RMSNorm + NeoX RoPE
+    let (seq, nh, hd) = (17usize, 8usize, 96usize);
+    let rx: Vec<f32> = (0..seq * nh * hd)
+        .map(|i| ((i as f32) * 0.019).sin())
+        .collect();
+    let nw: Vec<f32> = (0..hd)
+        .map(|i| 0.7 + ((i as f32) * 0.05).cos() * 0.3)
+        .collect();
+    let mut r_cpu = vec![0.0f32; seq * nh * hd];
+    cpu.rms_norm(&rx, seq * nh, hd, &nw, 1e-5, &mut r_cpu)
+        .unwrap();
+    cpu.rope_neox(&mut r_cpu, seq, nh, hd, 5, 10_000.0).unwrap();
+    let r_h = client.create_from_slice(f32::as_bytes(&rx));
+    let nw_h = client.create_from_slice(f32::as_bytes(&nw));
+    unsafe {
+        rmsnorm_rope_neox_dev_kernel::launch_unchecked(
+            client,
+            CubeCount::Static((seq * nh) as u32, 1, 1),
+            CubeDim::new_1d(64),
+            BufferArg::from_raw_parts(r_h.clone(), rx.len()),
+            BufferArg::from_raw_parts(nw_h, hd),
+            seq as u32,
+            nh as u32,
+            hd as u32,
+            5u32,
+            1e-5f32,
+            10_000.0f32,
+            32u32,
+            64usize,
+        );
+    }
+    let r_gpu = read_f32(r_h, rx.len());
+    assert_all_close("rmsnorm_rope_neox_dev", &r_cpu, &r_gpu, 1e-3);
+
+    // 4. Online-softmax FlashAttention GQA (bidirectional, causal, pos_offset, valid_kv mask)
+    for (q_len, kv_len, n_heads, n_kv, head_dim, causal, pos_off, valid_kv) in [
+        (
+            16usize, 16usize, 8usize, 8usize, 96usize, false, 0usize, 12usize,
+        ),
+        (5, 19, 8, 4, 128, true, 14, 19),
+        (1, 11, 8, 4, 128, false, 10, 11),
+    ] {
+        let q: Vec<f32> = (0..q_len * n_heads * head_dim)
+            .map(|i| ((i as f32) * 0.013).sin())
+            .collect();
+        let k: Vec<f32> = (0..kv_len * n_kv * head_dim)
+            .map(|i| ((i as f32) * 0.017).cos())
+            .collect();
+        let v: Vec<f32> = (0..kv_len * n_kv * head_dim)
+            .map(|i| ((i as f32) * 0.023).sin())
+            .collect();
+        let mut ao_cpu = vec![0.0f32; q.len()];
+        cpu.attention_gqa(
+            &q,
+            &k,
+            &v,
+            q_len,
+            kv_len,
+            n_heads,
+            n_kv,
+            head_dim,
+            causal,
+            pos_off,
+            Some(valid_kv),
+            &mut ao_cpu,
+        )
+        .unwrap();
+        let q_h = client.create_from_slice(f32::as_bytes(&q));
+        let k_h = client.create_from_slice(f32::as_bytes(&k));
+        let v_h = client.create_from_slice(f32::as_bytes(&v));
+        let ao_h = client.empty(q.len() * 4);
+        unsafe {
+            flash_attention_gqa_dev_kernel::launch_unchecked(
+                client,
+                CubeCount::Static((q_len * n_heads) as u32, 1, 1),
+                CubeDim::new_1d(64),
+                BufferArg::from_raw_parts(q_h.clone(), q.len()),
+                BufferArg::from_raw_parts(k_h.clone(), k.len()),
+                BufferArg::from_raw_parts(v_h.clone(), v.len()),
+                BufferArg::from_raw_parts(ao_h.clone(), q.len()),
+                q_len as u32,
+                kv_len as u32,
+                n_heads as u32,
+                n_kv as u32,
+                head_dim as u32,
+                u32::from(causal),
+                pos_off as u32,
+                valid_kv as u32,
+                1.0f32 / (head_dim as f32).sqrt(),
+                32u32,
+                64usize,
+            );
+        }
+        let ao_gpu = read_f32(ao_h, q.len());
+        assert_all_close(
+            &format!("flash_attn_smem(q={q_len},kv={kv_len},h={n_heads}/{n_kv},c={causal})"),
+            &ao_cpu,
+            &ao_gpu,
+            1e-4,
+        );
+        let ao_p_h = client.empty(q.len() * 4);
+        launch_flash_attention_dev(
+            client,
+            &q_h,
+            &k_h,
+            &v_h,
+            &ao_p_h,
+            q_len,
+            kv_len,
+            n_heads,
+            n_kv,
+            head_dim,
+            causal,
+            pos_off,
+            valid_kv,
+            1.0f32 / (head_dim as f32).sqrt(),
+        );
+        let ao_p_gpu = read_f32(ao_p_h, q.len());
+        assert_all_close(
+            &format!("flash_attn_plane(q={q_len},kv={kv_len},h={n_heads}/{n_kv},c={causal})"),
+            &ao_cpu,
+            &ao_p_gpu,
+            1e-4,
+        );
+    }
+
+    // 5. GLU mask + BF16 embed lookup + argmax
+    let (gr, gd, valid) = (12usize, 64usize, 9usize);
+    let gx: Vec<f32> = (0..gr * 2 * gd)
+        .map(|i| ((i as f32) * 0.013).sin())
+        .collect();
+    let mut go_cpu = vec![0.0f32; gr * gd];
+    cpu.glu_sigmoid(&gx, gr, gd, &mut go_cpu).unwrap();
+    go_cpu[valid * gd..].fill(0.0);
+    let gx_h = client.create_from_slice(f32::as_bytes(&gx));
+    let go_h = client.empty(gr * gd * 4);
+    unsafe {
+        glu_mask_dev_kernel::launch_unchecked(
+            client,
+            calculate_cube_count_elemwise(client, gr * gd, CubeDim::new_1d(256)),
+            CubeDim::new_1d(256),
+            BufferArg::from_raw_parts(gx_h, gx.len()),
+            BufferArg::from_raw_parts(go_h.clone(), gr * gd),
+            (gr * gd) as u32,
+            gd as u32,
+            valid as u32,
+        );
+    }
+    assert_all_close("glu_mask_dev", &go_cpu, &read_f32(go_h, gr * gd), 1e-4);
+
+    let (vocab, eh) = (16usize, 64usize);
+    let emb_f32: Vec<f32> = (0..vocab * eh)
+        .map(|i| half::bf16::from_f32(((i as f32) * 0.037).sin()).to_f32())
+        .collect();
+    let emb_packed: Vec<u32> = emb_f32
+        .chunks_exact(2)
+        .map(|p| {
+            let lo = half::bf16::from_f32(p[0]).to_bits() as u32;
+            let hi = half::bf16::from_f32(p[1]).to_bits() as u32;
+            lo | (hi << 16)
+        })
+        .collect();
+    let ids = [3u32, 11, 0, 15];
+    let ids_h = client.create_from_slice(u32::as_bytes(&ids));
+    let emb_h = client.create_from_slice(u32::as_bytes(&emb_packed));
+    let eo_h = client.empty(ids.len() * eh * 4);
+    unsafe {
+        embed_lookup_bf16_dev_kernel::launch_unchecked(
+            client,
+            calculate_cube_count_elemwise(client, ids.len() * eh, CubeDim::new_1d(256)),
+            CubeDim::new_1d(256),
+            BufferArg::from_raw_parts(emb_h, emb_packed.len()),
+            BufferArg::from_raw_parts(ids_h, ids.len()),
+            BufferArg::from_raw_parts(eo_h.clone(), ids.len() * eh),
+            (ids.len() * eh) as u32,
+            eh as u32,
+        );
+    }
+    let eo_gpu = read_f32(eo_h, ids.len() * eh);
+    let mut eo_cpu = Vec::new();
+    for &id in &ids {
+        eo_cpu.extend_from_slice(&emb_f32[id as usize * eh..(id as usize + 1) * eh]);
+    }
+    assert_all_close("embed_lookup_bf16_dev", &eo_cpu, &eo_gpu, 1e-6);
+
+    // Also verify F32 embedding lookup kernel (F32/Q4_0/fallback-F16 checkpoints).
+    let emb_f32_h = client.create_from_slice(f32::as_bytes(&emb_f32));
+    let ids_h2 = client.create_from_slice(u32::as_bytes(&ids));
+    let eo32_h = client.empty(ids.len() * eh * 4);
+    unsafe {
+        embed_lookup_f32_dev_kernel::launch_unchecked(
+            client,
+            calculate_cube_count_elemwise(client, ids.len() * eh, CubeDim::new_1d(256)),
+            CubeDim::new_1d(256),
+            BufferArg::from_raw_parts(emb_f32_h, emb_f32.len()),
+            BufferArg::from_raw_parts(ids_h2, ids.len()),
+            BufferArg::from_raw_parts(eo32_h.clone(), ids.len() * eh),
+            (ids.len() * eh) as u32,
+            eh as u32,
+        );
+    }
+    assert_all_close(
+        "embed_lookup_f32_dev",
+        &eo_cpu,
+        &read_f32(eo32_h, ids.len() * eh),
+        1e-6,
+    );
+
+    // Argmax: basic max, NaN at index 0, and lowest-index tie break ([0, 5, 5] -> 1).
+    let run_argmax = |vals: &[f32]| -> (u32, f32) {
+        let lh = client.create_from_slice(f32::as_bytes(vals));
+        let ih = client.empty(4);
+        let vh = client.empty(4);
+        unsafe {
+            argmax_dev_kernel::launch_unchecked(
+                client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_1d(256),
+                BufferArg::from_raw_parts(lh, vals.len()),
+                BufferArg::from_raw_parts(ih.clone(), 1),
+                BufferArg::from_raw_parts(vh.clone(), 1),
+                vals.len() as u32,
+                128u32,
+                f32::NEG_INFINITY,
+                256usize,
+            );
+        }
+        let both = client.read(vec![ih, vh]).expect("read argmax");
+        (u32::from_bytes(&both[0])[0], f32::from_bytes(&both[1])[0])
+    };
+    let mut logits: Vec<f32> = (0..16384)
+        .map(|i| ((i as f32) * 0.001).sin() - 5.0)
+        .collect();
+    logits[12345] = 42.5;
+    assert_eq!(run_argmax(&logits), (12345, 42.5));
+    let mut nan0 = vec![-1.0f32; 512];
+    nan0[0] = f32::NAN;
+    nan0[300] = 7.25;
+    assert_eq!(run_argmax(&nan0), (300, 7.25));
+    let tie = vec![0.0f32, 5.0, 5.0, 2.0];
+    assert_eq!(run_argmax(&tie), (1, 5.0));
+    let all_nan = vec![f32::NAN; 64];
+    assert!(!run_argmax(&all_nan).1.is_finite());
+
+    // Regression: conv2d_chw must not panic on empty output plane (input smaller than kernel).
+    let mut empty_out = Vec::<f32>::new();
+    starling_engine::conformer::conv2d_chw(
+        &[1.0; 4],
+        1,
+        2,
+        2,
+        &[1.0; 9],
+        &[0.0],
+        1,
+        3,
+        3,
+        2,
+        0,
+        1,
+        &mut empty_out,
+    );
+}
+
+#[test]
+#[ignore = "compares full 450M Cohere2-nano CPU vs GPU-resident end-to-end; run with --release -- --ignored"]
+fn real_cohere2_nano_cpu_vs_gpu_parity_and_bench() {
+    let Some(snapshot) = find_cached_cohere2_nano() else {
+        eprintln!("SKIP: cohere-transcribe-2.0-nano not found in HF cache");
+        return;
+    };
+    let wav =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/2086-149220-0033.wav");
+    let (pcm, sr) = read_wav_f32(&wav);
+    assert_eq!(sr, 16_000);
+    let audio_s = pcm.len() as f64 / sr as f64;
+    let opts = AsrOptions {
+        language: None,
+        punctuation: true,
+        word_timestamps: true,
+        ..Default::default()
+    };
+
+    let t0 = std::time::Instant::now();
+    let cpu_model =
+        Cohere2Model::load_hf_snapshot_with_preference(&snapshot, BackendPreference::Cpu)
+            .expect("load cpu");
+    let cpu_load_s = t0.elapsed().as_secs_f64();
+    let t1 = std::time::Instant::now();
+    let cpu_res = cpu_model
+        .transcribe(&pcm, &opts, &CancelToken::new())
+        .expect("cpu transcribe");
+    let cpu_tx_s = t1.elapsed().as_secs_f64();
+    eprintln!(
+        "[CPU {}] audio={audio_s:.2}s load={cpu_load_s:.2}s transcribe={cpu_tx_s:.3}s RTF={:.3} text={:?}",
+        cpu_model.active_device_name(),
+        cpu_tx_s / audio_s,
+        cpu_res.text
+    );
+
+    let t2 = std::time::Instant::now();
+    let gpu_model =
+        Cohere2Model::load_hf_snapshot_with_preference(&snapshot, BackendPreference::Gpu)
+            .expect("load gpu");
+    let gpu_load_s = t2.elapsed().as_secs_f64();
+    // Warmup run (compiles CubeCL pipelines once).
+    let gpu_warm = gpu_model
+        .transcribe(&pcm, &opts, &CancelToken::new())
+        .expect("gpu warmup");
+    let gpu_warm_s = t2.elapsed().as_secs_f64() - gpu_load_s;
+    let t3 = std::time::Instant::now();
+    let gpu_res = gpu_model
+        .transcribe(&pcm, &opts, &CancelToken::new())
+        .expect("gpu transcribe");
+    let gpu_tx_s = t3.elapsed().as_secs_f64();
+    eprintln!(
+        "[GPU {}] audio={audio_s:.2}s load={gpu_load_s:.2}s warmup={gpu_warm_s:.3}s transcribe={gpu_tx_s:.3}s RTF={:.3} text={:?}",
+        gpu_model.active_device_name(),
+        gpu_tx_s / audio_s,
+        gpu_res.text
+    );
+    assert_eq!(gpu_warm.text, gpu_res.text);
+    assert_eq!(cpu_res.text, gpu_res.text, "CPU vs GPU transcript mismatch");
 }

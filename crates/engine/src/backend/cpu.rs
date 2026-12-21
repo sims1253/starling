@@ -632,8 +632,16 @@ impl ComputeBackend for CpuSimdBackend {
     }
 
     fn silu_inplace(&self, x: &mut [f32]) -> Result<()> {
-        for v in x.iter_mut() {
-            *v = silu(*v);
+        if x.len() >= 32_768 {
+            x.par_chunks_mut(16_384).for_each(|chunk| {
+                for v in chunk.iter_mut() {
+                    *v = silu(*v);
+                }
+            });
+        } else {
+            for v in x.iter_mut() {
+                *v = silu(*v);
+            }
         }
         Ok(())
     }
