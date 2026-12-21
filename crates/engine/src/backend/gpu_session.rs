@@ -3311,10 +3311,12 @@ impl GpuCohere2Session {
                 !matches!(
                     (&l.ffn1_gate.kind, &l.ffn1_up.kind),
                     (GpuWeightKind::PackedF16(_), GpuWeightKind::PackedF16(_))
-                ) || !matches!(
-                    (&l.ffn2_gate.kind, &l.ffn2_up.kind),
-                    (GpuWeightKind::PackedF16(_), GpuWeightKind::PackedF16(_))
-                )
+                ) || l.ffn1_gate.bias.is_some() != l.ffn1_up.bias.is_some()
+                    || !matches!(
+                        (&l.ffn2_gate.kind, &l.ffn2_up.kind),
+                        (GpuWeightKind::PackedF16(_), GpuWeightKind::PackedF16(_))
+                    )
+                    || l.ffn2_gate.bias.is_some() != l.ffn2_up.bias.is_some()
             });
         let u = self.client.empty(h_sz * f32_b);
         let (g, v_ff) = if needs_ffn_scratch {

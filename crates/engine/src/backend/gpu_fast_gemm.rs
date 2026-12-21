@@ -224,13 +224,10 @@ pub fn gemm_bf16_vec4_64x64_kernel(
         }
         sm_x[tx * 17usize + ty] = xv;
 
-        // W: 8 k_pairs × 16 vec4-n = 128 pairs -> 256 threads load 2 BF16 weights each = 512 weights -> wait:
-        // 64 rows × 8 k_pairs = 512 u32 loads / 256 threads = 2 u32s/thread, grouped into vec4 on ty<8/ty>=8:
-        let gp_local = ty % 8usize;
+        // W: 8 k_pairs × 16 vec4-n = 128 vec4-pairs; the first half of warps (ty < 8)
+        // loads all 4 rows for each (k_pair = ty, n_vec = tx).
+        let gp_local = ty;
         let gp = k0 / 2usize + gp_local;
-        let half_n = ty / 8usize; // 0 or 1
-        let n_vec = (tx / 2usize) + half_n * 8usize; // 0..16
-        let _sub = tx % 2usize; // 2 threads split? No, simpler: ty < 8 loads all 4 rows for tx in 0..16
         let nw_base = base_n + tx * 4usize;
         if ty < 8usize {
             let mut wl = Vector::<f32, Const<4>>::empty();
@@ -249,7 +246,6 @@ pub fn gemm_bf16_vec4_64x64_kernel(
             sm_w[(gp_local * 2usize) * 17usize + tx] = wl;
             sm_w[(gp_local * 2usize + 1usize) * 17usize + tx] = wh;
         }
-        let _ = n_vec;
         sync_cube();
 
         #[unroll]

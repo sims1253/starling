@@ -19,8 +19,7 @@ use crate::audio::{FrontendConfig, MelFeatures, MelFrontend, split_audio_chunks_
 ))]
 use crate::backend::gpu_session::GpuCohere2Session;
 use crate::backend::{
-    BackendKind, BackendPreference, ComputeBackend, GpuQuantPolicy, default_backend,
-    resolve_backend,
+    BackendKind, BackendPreference, ComputeBackend, GpuQuantPolicy, resolve_backend,
 };
 use crate::cohere2::alignment::{AlignmentConfig, align_chunk_words};
 use crate::cohere2::decoder::{Cohere2Decoder, DecoderConfig, DecoderLayer};
@@ -828,6 +827,11 @@ fn assemble_model<'a>(
 
 impl Cohere2Model {
     /// Loads a Starling `cohere2` GGUF checkpoint (supports `bf16_exact`, `Q8_0`, `Q4_0`, `F16`, `F32`).
+    ///
+    /// When `backend` is `None`, resolves `STARLING_BACKEND` (defaulting to
+    /// [`BackendPreference::Auto`], which prefers GPU with CPU-SIMD fallback).
+    /// When a custom non-CubeCL [`ComputeBackend`] is passed, encoder/alignment
+    /// fall back to [`CpuSimdBackend`] while decoding uses the supplied backend.
     pub fn load_gguf(
         path: impl AsRef<Path>,
         backend: Option<Arc<dyn ComputeBackend>>,
@@ -972,8 +976,13 @@ impl Cohere2Model {
             align: ac,
             tokens: tc,
         };
-        let is_auto = backend.is_none();
-        let backend = backend.unwrap_or_else(default_backend);
+        let (backend, is_auto) = match backend {
+            Some(b) => (b, false),
+            None => {
+                let pref = BackendPreference::from_env()?;
+                (resolve_backend(pref)?, pref == BackendPreference::Auto)
+            }
+        };
         assemble_model(
             config,
             mel,
@@ -1167,8 +1176,13 @@ impl Cohere2Model {
             align: ac,
             tokens: tc,
         };
-        let is_auto = backend.is_none();
-        let backend = backend.unwrap_or_else(default_backend);
+        let (backend, is_auto) = match backend {
+            Some(b) => (b, false),
+            None => {
+                let pref = BackendPreference::from_env()?;
+                (resolve_backend(pref)?, pref == BackendPreference::Auto)
+            }
+        };
         assemble_model(
             config,
             mel,
@@ -1311,6 +1325,9 @@ impl Cohere2Model {
     }
 
     /// Runs encoder + multimodal projector on mel features, returning `(enc_proj, t_enc, valid_enc, ctc_logits, boundary_logits)`.
+    ///
+    /// Uses the device-resident GPU session when available; otherwise executes on
+    /// [`CpuSimdBackend`] to avoid per-op host/device round-trips.
     #[allow(clippy::type_complexity)]
     pub fn run_encoder(
         &self,
