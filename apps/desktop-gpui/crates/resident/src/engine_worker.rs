@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use starling_engine::backend::{create_backend, default_backend, try_default_gpu};
+use starling_engine::backend::{create_backend, default_backend};
 use starling_engine::cohere2::Cohere2Model;
 use starling_engine::{AsrOptions, AsrProvider, BackendKind, CancelToken, ComputeBackend, TranscriptMode};
 
@@ -43,31 +43,23 @@ pub trait AsrLoader: Send + Sync {
 pub struct CubeclAsrLoader;
 
 impl CubeclAsrLoader {
-    fn resolve_backend(pref: BackendPreference) -> (Arc<dyn ComputeBackend>, String) {
+    fn resolve_backend(pref: BackendPreference) -> Result<(Arc<dyn ComputeBackend>, String), String> {
         if let Some(requested) = pref.to_backend_kind() {
-            match create_backend(requested) {
-                Ok(b) => {
-                    let name = b.device_name().to_string();
-                    return (b, name);
-                }
-                Err(err) => {
-                    log::warn!(
-                        "requested backend {} unavailable ({err}); falling back to default",
-                        backend_kind_str(requested)
-                    );
-                }
-            }
+            let b = create_backend(requested).map_err(|err| {
+                format!(
+                    "requested backend {} is unavailable: {err}",
+                    backend_kind_str(requested)
+                )
+            })?;
+            let name = b.device_name().to_string();
+            return Ok((b, name));
         }
-        // Prefer CubeCL GPU if available unless the user explicitly requested CPU SIMD.
-        if pref == BackendPreference::Auto {
-            if let Some(gpu) = try_default_gpu() {
-                let name = gpu.device_name().to_string();
-                return (gpu, name);
-            }
-        }
-        let cpu = default_backend();
-        let name = cpu.device_name().to_string();
-        (cpu, name)
+        // `starling_engine::backend::default_backend()` returns `CpuSimdBackend`,
+        // which outperforms per-call GPU H2D/D2H transfers until device-resident
+        // sessions land. Users can opt into CubeCL GPU backends explicitly.
+        let backend = default_backend();
+        let name = backend.device_name().to_string();
+        Ok((backend, name))
     }
 }
 
@@ -78,7 +70,7 @@ impl AsrLoader for CubeclAsrLoader {
         path: &Path,
         backend_pref: BackendPreference,
     ) -> Result<LoadedAsr, String> {
-        let (backend, device_name) = Self::resolve_backend(backend_pref);
+        let (backend, device_name) = Self::resolve_backend(backend_pref)?;
         let backend_kind = backend.kind();
         let model = if path.is_dir() {
             Cohere2Model::load_hf_snapshot(path, Some(backend))
@@ -106,6 +98,7 @@ pub struct EngineRuntimeStatus {
 }
 
 struct ResidentSlot {
+    generation: u64,
     loaded: LoadedAsr,
     path: std::path::PathBuf,
     backend_pref: BackendPreference,
@@ -117,6 +110,8 @@ struct ResidentSlot {
 pub struct EngineWorker {
     loader: Arc<dyn AsrLoader>,
     idle_evict_after: Duration,
+    /// Serializes cold loads so concurrent callers never duplicate multi-GB allocations.
+    load_mu: Mutex<()>,
     slot: Mutex<Option<ResidentSlot>>,
 }
 
@@ -125,6 +120,7 @@ impl EngineWorker {
         Self {
             loader,
             idle_evict_after,
+            load_mu: Mutex::new(()),
             slot: Mutex::new(None),
         }
     }
@@ -151,36 +147,49 @@ impl EngineWorker {
         }
     }
 
+    /// Returns a lease only if the matching model is **already** resident in memory
+    /// (never triggers a cold disk load). Used by live chunked previews.
+    pub fn try_acquire_loaded(
+        &self,
+        model_id: &str,
+        path: &Path,
+        backend_pref: BackendPreference,
+    ) -> Option<EngineLease<'_>> {
+        let mut guard = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        let s = guard.as_mut()?;
+        if s.loaded.model_id == model_id && s.path == path && s.backend_pref == backend_pref {
+            s.in_flight += 1;
+            s.last_used = Instant::now();
+            return Some(EngineLease {
+                worker: self,
+                generation: s.generation,
+                provider: Arc::clone(&s.loaded.provider),
+                model_id: s.loaded.model_id.clone(),
+                backend: backend_kind_str(s.loaded.backend_kind).to_string(),
+                device: s.loaded.device_name.clone(),
+            });
+        }
+        None
+    }
+
     /// Demand-loads `(model_id, path, backend_pref)` if not already resident,
-    /// returning a leased reference that prevents idle eviction while active.
+    /// returning a leased reference tied to a monotonic slot generation.
     pub fn acquire(
         &self,
         model_id: &str,
         path: &Path,
         backend_pref: BackendPreference,
     ) -> Result<EngineLease<'_>, String> {
-        // Fast path: already loaded with matching config.
-        {
-            let mut guard = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(s) = guard.as_mut() {
-                if s.loaded.model_id == model_id
-                    && s.path == path
-                    && s.backend_pref == backend_pref
-                {
-                    s.in_flight += 1;
-                    s.last_used = Instant::now();
-                    return Ok(EngineLease {
-                        worker: self,
-                        provider: Arc::clone(&s.loaded.provider),
-                        model_id: s.loaded.model_id.clone(),
-                        backend: backend_kind_str(s.loaded.backend_kind).to_string(),
-                        device: s.loaded.device_name.clone(),
-                    });
-                }
-            }
+        if let Some(lease) = self.try_acquire_loaded(model_id, path, backend_pref) {
+            return Ok(lease);
         }
 
-        // Load outside the mutex so status queries never stall during multi-second loads.
+        // Serialize cold loads and double-check slot after acquiring `load_mu`.
+        let _load_guard = self.load_mu.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(lease) = self.try_acquire_loaded(model_id, path, backend_pref) {
+            return Ok(lease);
+        }
+
         let loaded = self.loader.load(model_id, path, backend_pref)?;
         let provider = Arc::clone(&loaded.provider);
         let backend = backend_kind_str(loaded.backend_kind).to_string();
@@ -188,7 +197,9 @@ impl EngineWorker {
         let model_id_owned = loaded.model_id.clone();
 
         let mut guard = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        let next_gen = guard.as_ref().map(|s| s.generation + 1).unwrap_or(1);
         *guard = Some(ResidentSlot {
+            generation: next_gen,
             loaded,
             path: path.to_path_buf(),
             backend_pref,
@@ -198,6 +209,7 @@ impl EngineWorker {
 
         Ok(EngineLease {
             worker: self,
+            generation: next_gen,
             provider,
             model_id: model_id_owned,
             backend,
@@ -242,10 +254,10 @@ impl EngineWorker {
         false
     }
 
-    fn release_lease(&self, model_id: &str) {
+    fn release_lease(&self, generation: u64) {
         let mut guard = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(s) = guard.as_mut() {
-            if s.loaded.model_id == model_id {
+            if s.generation == generation {
                 s.in_flight = s.in_flight.saturating_sub(1);
                 s.last_used = Instant::now();
             }
@@ -256,6 +268,7 @@ impl EngineWorker {
 /// Active hold on a loaded pure-Rust ASR model; prevents idle eviction while transcribing.
 pub struct EngineLease<'a> {
     worker: &'a EngineWorker,
+    generation: u64,
     provider: Arc<dyn AsrProvider>,
     pub model_id: String,
     pub backend: String,
@@ -285,7 +298,7 @@ impl<'a> EngineLease<'a> {
 
 impl Drop for EngineLease<'_> {
     fn drop(&mut self) {
-        self.worker.release_lease(&self.model_id);
+        self.worker.release_lease(self.generation);
     }
 }
 

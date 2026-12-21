@@ -113,6 +113,7 @@
           ]
         },
         "activeModelId": {
+          "default": null,
           "description": "Active selected model ID (e.g. `\"cohere2-nano\"`, `\"cohere2-2b\"`).",
           "type": [
             "string",
@@ -142,6 +143,7 @@
         },
         "cleanupTier": {
           "$ref": "#/$defs/CleanupTier",
+          "default": "polish",
           "description": "Default non-destructive cleanup tier applied after transcription."
         },
         "elapsedMs": {
@@ -150,10 +152,12 @@
           "type": "integer"
         },
         "engineBackend": {
+          "default": "unloaded",
           "description": "Active compute backend (`\"cubecl-wgpu\"`, `\"cubecl-vulkan\"`, `\"cubecl-metal\"`,\n`\"cubecl-cuda\"`, `\"cubecl-rocm\"`, `\"cpu-simd\"`, or `\"unloaded\"`).",
           "type": "string"
         },
         "engineDevice": {
+          "default": null,
           "description": "Human-readable device description reported by `starling-engine`.",
           "type": [
             "string",
@@ -164,6 +168,7 @@
           "type": "boolean"
         },
         "lastTranscript": {
+          "default": null,
           "description": "Final transcript text from the most recent completed take (normal or staged).",
           "type": [
             "string",
@@ -177,10 +182,12 @@
           "type": "string"
         },
         "modelLoaded": {
+          "default": false,
           "description": "Whether the active ASR model is currently resident in memory.",
           "type": "boolean"
         },
         "modelsAvailable": {
+          "default": 0,
           "description": "Count of installed pure-Rust ASR models available for immediate loading.",
           "format": "uint",
           "minimum": 0,
@@ -195,6 +202,7 @@
           "type": "integer"
         },
         "pillEnabled": {
+          "default": true,
           "type": "boolean"
         },
         "pillPlacement": {
@@ -207,6 +215,7 @@
           ]
         },
         "pillTheme": {
+          "default": "dark",
           "type": "string"
         },
         "protocolVersion": {
@@ -239,13 +248,16 @@
               "type": "null"
             }
           ],
+          "default": null,
           "description": "Set when the active take is a staged recording (no system delivery)."
         },
         "vadBackend": {
+          "default": "disabled",
           "description": "Active VAD backend (`\"silero-vad-v5\"`, `\"energy-fallback\"`, or `\"disabled\"`).",
           "type": "string"
         },
         "vadSpeechDetected": {
+          "default": false,
           "description": "Whether VAD detected speech during the active/most recent take.",
           "type": "boolean"
         }
@@ -260,19 +272,11 @@
         "livePreview",
         "stableWords",
         "pillPlacement",
-        "pillEnabled",
-        "pillTheme",
         "shortcutBackend",
         "a11yBackend",
         "a11yAvailable",
         "allowUnverified",
-        "audioAttached",
-        "modelLoaded",
-        "engineBackend",
-        "vadBackend",
-        "vadSpeechDetected",
-        "cleanupTier",
-        "modelsAvailable"
+        "audioAttached"
       ],
       "type": "object"
     },

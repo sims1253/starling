@@ -180,7 +180,9 @@ pub struct DaemonStatus {
     pub active_window_title: Option<String>,
     pub pill_placement: String,
     pub pill_placement_reason: Option<String>,
+    #[serde(default = "default_true")]
     pub pill_enabled: bool,
+    #[serde(default = "default_pill_theme")]
     pub pill_theme: String,
     pub shortcut_backend: String,
     pub a11y_backend: String,
@@ -190,27 +192,53 @@ pub struct DaemonStatus {
     /// `false` only in `--preview-lifecycle` mode without an attached capture host.
     pub audio_attached: bool,
     /// Active selected model ID (e.g. `"cohere2-nano"`, `"cohere2-2b"`).
+    #[serde(default)]
     pub active_model_id: Option<String>,
     /// Whether the active ASR model is currently resident in memory.
+    #[serde(default)]
     pub model_loaded: bool,
     /// Active compute backend (`"cubecl-wgpu"`, `"cubecl-vulkan"`, `"cubecl-metal"`,
     /// `"cubecl-cuda"`, `"cubecl-rocm"`, `"cpu-simd"`, or `"unloaded"`).
+    #[serde(default = "default_unloaded")]
     pub engine_backend: String,
     /// Human-readable device description reported by `starling-engine`.
+    #[serde(default)]
     pub engine_device: Option<String>,
     /// Active VAD backend (`"silero-vad-v5"`, `"energy-fallback"`, or `"disabled"`).
+    #[serde(default = "default_vad_backend")]
     pub vad_backend: String,
     /// Whether VAD detected speech during the active/most recent take.
+    #[serde(default)]
     pub vad_speech_detected: bool,
     /// Default non-destructive cleanup tier applied after transcription.
+    #[serde(default)]
     pub cleanup_tier: CleanupTier,
     /// Set when the active take is a staged recording (no system delivery).
+    #[serde(default)]
     pub staged_target: Option<StagedTarget>,
     /// Final transcript text from the most recent completed take (normal or staged).
+    #[serde(default)]
     pub last_transcript: Option<String>,
     /// Count of installed pure-Rust ASR models available for immediate loading.
+    #[serde(default)]
     pub models_available: usize,
     pub resident_rss_bytes: Option<u64>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_pill_theme() -> String {
+    "dark".to_string()
+}
+
+fn default_unloaded() -> String {
+    "unloaded".to_string()
+}
+
+fn default_vad_backend() -> String {
+    "disabled".to_string()
 }
 
 /// Commands sent from `starling` CLI, `starling-pill`, or the Electron UI to `starlingd`.

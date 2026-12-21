@@ -208,14 +208,29 @@ fn run_enhanced_with_timeout(
     let worker_cancel = ProcessingCancelToken::new();
     let wc = worker_cancel.clone();
     let (tx, rx) = mpsc::channel();
-    std::thread::Builder::new()
+    static IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 2 {
+        IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        return Err("enhanced cleanup busy; fell back to polish".to_string());
+    }
+    struct InFlightGuard;
+    impl Drop for InFlightGuard {
+        fn drop(&mut self) {
+            IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    if let Err(e) = std::thread::Builder::new()
         .name("starling-enhanced-cleanup".into())
         .spawn(move || {
+            let _g = InFlightGuard;
             let mut sink = |_delta: &str| {};
             let res = provider.run(&req, &mut sink, &wc);
             let _ = tx.send(res);
         })
-        .map_err(|e| format!("failed to spawn enhanced cleanup worker: {e}"))?;
+    {
+        IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        return Err(format!("failed to spawn enhanced cleanup worker: {e}"));
+    }
 
     let deadline = Instant::now() + timeout;
     loop {

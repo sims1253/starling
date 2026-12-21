@@ -10,6 +10,24 @@ use starling_resident::{default_socket_path, export_contract_schema, DaemonConfi
 
 static EXIT: AtomicBool = AtomicBool::new(false);
 
+struct StderrLogger;
+
+impl log::Log for StderrLogger {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() <= log::Level::Info
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            eprintln!("starlingd [{}] {}: {}", record.level(), record.target(), record.args());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+static LOGGER: StderrLogger = StderrLogger;
+
 #[cfg(unix)]
 extern "C" fn on_signal(_sig: i32) {
     EXIT.store(true, Ordering::SeqCst);
@@ -36,11 +54,13 @@ USAGE:
 }
 
 fn main() {
+    let _ = log::set_logger(&LOGGER).map(|()| log::set_max_level(log::LevelFilter::Info));
+
     let mut socket: Option<PathBuf> = None;
     let mut data_dir: Option<PathBuf> = None;
-    let mut enable_pill = true;
-    let mut theme_str = "dark".to_string();
-    let mut mode = "Direct".to_string();
+    let mut enable_pill: Option<bool> = None;
+    let mut theme_opt: Option<String> = None;
+    let mut mode: Option<String> = None;
     let mut hotkey: Option<String> = Some("Ctrl+Shift+Space".to_string());
     let mut enable_hotkeys = true;
     let mut idle_evict_secs: u64 = 5 * 60;
@@ -65,20 +85,20 @@ fn main() {
                 };
                 data_dir = Some(PathBuf::from(val));
             }
-            "--no-pill" => enable_pill = false,
+            "--no-pill" => enable_pill = Some(false),
             "--theme" => {
                 let Some(val) = args.next() else {
                     eprintln!("starlingd: --theme requires dark, light, or high-contrast");
                     std::process::exit(2);
                 };
-                theme_str = val;
+                theme_opt = Some(val);
             }
             "--mode" => {
                 let Some(val) = args.next() else {
                     eprintln!("starlingd: --mode requires a mode name");
                     std::process::exit(2);
                 };
-                mode = val;
+                mode = Some(val);
             }
             "--hotkey" => {
                 let Some(val) = args.next() else {
@@ -127,14 +147,19 @@ fn main() {
         return;
     }
 
-    let theme = match theme_str.to_ascii_lowercase().as_str() {
-        "dark" => PillThemeMode::Dark,
-        "light" => PillThemeMode::Light,
-        "high-contrast" | "high_contrast" | "hc" => PillThemeMode::HighContrast,
-        other => {
-            eprintln!("starlingd: invalid --theme {other:?}; expected dark, light, or high-contrast");
-            std::process::exit(2);
-        }
+    let theme = match theme_opt.as_deref() {
+        None => None,
+        Some(t) => match t.to_ascii_lowercase().as_str() {
+            "dark" => Some(PillThemeMode::Dark),
+            "light" => Some(PillThemeMode::Light),
+            "high-contrast" | "high_contrast" | "hc" => Some(PillThemeMode::HighContrast),
+            other => {
+                eprintln!(
+                    "starlingd: invalid --theme {other:?}; expected dark, light, or high-contrast"
+                );
+                std::process::exit(2);
+            }
+        },
     };
 
     #[cfg(unix)]

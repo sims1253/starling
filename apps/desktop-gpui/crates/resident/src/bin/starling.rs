@@ -25,6 +25,9 @@ USAGE:
     starling [--socket <path>] delete-model <id>
     starling [--socket <path>] load-model | unload-model
     starling [--socket <path>] history [--offset N] [--limit N] [--json]
+    starling [--socket <path>] get-take <capture-id> [--json]
+    starling [--socket <path>] delete-take <capture-id>
+    starling [--socket <path>] dictionary [--json]
     starling [--socket <path>] reprocess <capture-id> [--model <id>] [--mode <name>] [--tier <raw|polish|enhanced>] [--json]
     starling [--socket <path>] schema
     starling [--socket <path>] shutdown",
@@ -150,7 +153,16 @@ fn main() {
             }
             Some("install-model") => {
                 let model_id = positional.get(1).unwrap_or_else(|| die("`install-model` requires <id> <path>"));
-                let src = positional.get(2).cloned();
+                let src = positional.get(2).map(|raw| {
+                    let p = PathBuf::from(raw);
+                    if p.is_relative() {
+                        p.canonicalize()
+                            .map(|c| c.display().to_string())
+                            .unwrap_or_else(|_| raw.clone())
+                    } else {
+                        raw.clone()
+                    }
+                });
                 ResidentCommand::InstallModel {
                     model_id: model_id.clone(),
                     source_path: src,
@@ -166,6 +178,19 @@ fn main() {
                 offset: opt_offset,
                 limit: opt_limit,
             },
+            Some("get-take") => {
+                let capture_id = positional.get(1).unwrap_or_else(|| die("`get-take` requires a capture id"));
+                ResidentCommand::GetTake {
+                    capture_id: capture_id.clone(),
+                }
+            }
+            Some("delete-take") => {
+                let capture_id = positional.get(1).unwrap_or_else(|| die("`delete-take` requires a capture id"));
+                ResidentCommand::DeleteTake {
+                    capture_id: capture_id.clone(),
+                }
+            }
+            Some("dictionary") => ResidentCommand::GetDictionary,
             Some("reprocess") => {
                 let capture_id = positional.get(1).unwrap_or_else(|| die("`reprocess` requires a capture id"));
                 ResidentCommand::ReprocessTake {

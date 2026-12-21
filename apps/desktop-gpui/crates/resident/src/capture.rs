@@ -151,6 +151,7 @@ impl CaptureFactory for ReplayCaptureFactory {
             chunk_size: self.chunk_size,
             cursor: Arc::new(Mutex::new(0)),
             journal: Arc::new(Mutex::new(journal)),
+            ack_samples: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             started_at: Instant::now(),
         }))
     }
@@ -162,6 +163,7 @@ struct ReplayCapture {
     chunk_size: usize,
     cursor: Arc<Mutex<usize>>,
     journal: Arc<Mutex<Option<JournalWriter<starling_dictation::journal::FileSink>>>>,
+    ack_samples: Arc<std::sync::atomic::AtomicU64>,
     started_at: Instant,
 }
 
@@ -186,9 +188,10 @@ impl ActiveCapture for ReplayCapture {
             .unwrap_or_else(PoisonError::into_inner)
             .as_mut()
         {
-            let _ = writer.append_frames(&chunk);
-            if writer.boundary_due() {
-                let _ = writer.write_boundary();
+            if writer.append_frames(&chunk).is_ok() && writer.boundary_due() {
+                if let Ok(ack) = writer.write_boundary() {
+                    self.ack_samples.store(ack, std::sync::atomic::Ordering::Release);
+                }
             }
         }
         vec![chunk]
@@ -205,12 +208,7 @@ impl ActiveCapture for ReplayCapture {
     }
 
     fn acknowledged_samples(&self) -> u64 {
-        self.journal
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .map(JournalWriter::total_samples)
-            .unwrap_or(0)
+        self.ack_samples.load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn elapsed(&self) -> Duration {
@@ -226,21 +224,49 @@ impl ActiveCapture for ReplayCapture {
         let journal_report = {
             let mut guard = self.journal.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(mut writer) = guard.take() {
-                if !remaining.is_empty() {
-                    let _ = writer.append_frames(&remaining);
+                if self.samples.is_empty() {
+                    let path = writer.path().to_path_buf();
+                    let liveness = writer.liveness();
+                    drop(writer);
+                    liveness.release();
+                    let _ = std::fs::remove_file(&path);
+                    None
+                } else {
+                    let append_err = if !remaining.is_empty() {
+                        writer.append_frames(&remaining).err()
+                    } else {
+                        None
+                    };
+                    let liveness = writer.liveness();
+                    let (ack, finalized, fault) = if let Some(err) = append_err {
+                        (
+                            self.ack_samples.load(std::sync::atomic::Ordering::Acquire),
+                            false,
+                            Some(err.to_string()),
+                        )
+                    } else {
+                        match writer.finalize() {
+                            Ok(ack) => {
+                                self.ack_samples.store(ack, std::sync::atomic::Ordering::Release);
+                                (ack, true, None)
+                            }
+                            Err(err) => (
+                                self.ack_samples.load(std::sync::atomic::Ordering::Acquire),
+                                false,
+                                Some(err.to_string()),
+                            ),
+                        }
+                    };
+                    Some(JournalReport {
+                        id: writer.id().to_string(),
+                        path: writer.path().to_path_buf(),
+                        sample_rate: writer.sample_rate(),
+                        acknowledged_samples: ack,
+                        finalized,
+                        fault,
+                        liveness,
+                    })
                 }
-                let liveness = writer.liveness();
-                let finalized = writer.finalize();
-                let ack = finalized.as_ref().copied().unwrap_or(writer.total_samples());
-                Some(JournalReport {
-                    id: writer.id().to_string(),
-                    path: writer.path().to_path_buf(),
-                    sample_rate: writer.sample_rate(),
-                    acknowledged_samples: ack,
-                    finalized: finalized.is_ok(),
-                    fault: finalized.err().map(|e| e.to_string()),
-                    liveness,
-                })
             } else {
                 None
             }

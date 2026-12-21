@@ -125,11 +125,6 @@ impl VadTracker {
                             }
                         }
                     }
-                    // Also evaluate instantaneous probability on trailing full window
-                    // when no start event fired yet so UI diagnostics stay honest.
-                    if self.last_prob.is_none() && !events.is_empty() {
-                        self.last_prob = Some(0.0);
-                    }
                     return VadStep {
                         level,
                         probability: self.last_prob,

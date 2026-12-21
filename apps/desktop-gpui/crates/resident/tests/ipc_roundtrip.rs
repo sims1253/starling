@@ -167,12 +167,12 @@ fn daemon_ipc_lifecycle_subscribe_and_version_check() {
     let daemon = ResidentDaemon::start(DaemonConfig {
         socket_path: socket.clone(),
         data_dir,
-        enable_pill: false,
+        enable_pill: Some(false),
         enable_hotkeys: false,
-        theme: PillThemeMode::Dark,
+        theme: Some(PillThemeMode::Dark),
         click_through: true,
         screen_share_excluded: true,
-        mode: "Direct".to_string(),
+        mode: Some("Direct".to_string()),
         allow_unverified: false,
         preview_lifecycle: true,
         ..Default::default()
@@ -357,9 +357,9 @@ fn end_to_end_live_wav_silero_vad_engine_cleanup_flac_delivery_and_reprocess() {
     let daemon = ResidentDaemon::start(DaemonConfig {
         socket_path: socket.clone(),
         data_dir: data_dir.clone(),
-        enable_pill: false,
+        enable_pill: Some(false),
         enable_hotkeys: false,
-        mode: "Direct".to_string(),
+        mode: Some("Direct".to_string()),
         idle_evict_after: Duration::from_secs(60),
         cleanup: CleanupConfig {
             enhanced_provider: Some(Arc::new(TimeoutEnhancedProvider::new())),
@@ -410,10 +410,12 @@ fn end_to_end_live_wav_silero_vad_engine_cleanup_flac_delivery_and_reprocess() {
         other => panic!("expected SystemCheck, got {other:?}"),
     }
 
-    // Start live dictation, let chunks flow through Silero VAD + journal, then stop.
+    // Start live dictation (honest `Starting` until first audio chunk arrives -> `Listening`), then stop.
     match cli.send(ResidentCommand::Start).unwrap() {
-        ResidentReply::Status { status } => assert_eq!(status.phase, DaemonPhase::Listening),
-        other => panic!("expected Listening, got {other:?}"),
+        ResidentReply::Status { status } => {
+            assert!(matches!(status.phase, DaemonPhase::Starting | DaemonPhase::Listening));
+        }
+        other => panic!("expected Starting/Listening, got {other:?}"),
     }
     std::thread::sleep(Duration::from_millis(350));
     match cli.send(ResidentCommand::Stop).unwrap() {
@@ -464,21 +466,44 @@ fn end_to_end_live_wav_silero_vad_engine_cleanup_flac_delivery_and_reprocess() {
     assert!(fake_backend.field().contains(&delivered_text));
     assert_eq!(asr_loads.load(Ordering::SeqCst), 1, "model should load once on demand");
 
-    // Verify FLAC persistence in store_v2 history!
+    // Verify FLAC persistence in store_v2 history (compression runs async off delivery path)!
     let cid = capture_id.expect("normal dictation must persist to store_v2");
+    let flac_deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_flac = false;
+    while Instant::now() < flac_deadline {
+        if let ResidentReply::History { takes, total, .. } = cli
+            .send(ResidentCommand::ListHistory {
+                offset: 0,
+                limit: 10,
+            })
+            .unwrap()
+        {
+            assert_eq!(total, 1);
+            assert_eq!(takes[0].id, cid);
+            assert!(!takes[0].peaks.is_empty(), "history take must include cached waveform peaks");
+            assert!(takes[0].versions.len() >= 2, "must retain Raw and Polish revisions");
+            // Committed head (Polish) must appear last for Electron default selection.
+            assert_eq!(takes[0].versions.last().unwrap().tier, CleanupTier::Polish);
+            if takes[0].audio_format == "flac" {
+                saw_flac = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(saw_flac, "history audio must compress to FLAC asynchronously off delivery path");
+
+    // limit: 0 must return 0 takes with accurate total.
     match cli
         .send(ResidentCommand::ListHistory {
             offset: 0,
-            limit: 10,
+            limit: 0,
         })
         .unwrap()
     {
         ResidentReply::History { takes, total, .. } => {
+            assert!(takes.is_empty());
             assert_eq!(total, 1);
-            assert_eq!(takes[0].id, cid);
-            assert_eq!(takes[0].audio_format, "flac", "history audio must be compressed to FLAC");
-            assert!(!takes[0].peaks.is_empty(), "history take must include waveform peaks");
-            assert!(takes[0].versions.len() >= 2, "must retain Raw and Polish revisions");
         }
         other => panic!("expected History, got {other:?}"),
     }
@@ -591,8 +616,8 @@ fn quiet_audio_still_transcribes_and_cancel_aborts_delivery() {
 
     let daemon = ResidentDaemon::start(DaemonConfig {
         socket_path: socket.clone(),
-        data_dir,
-        enable_pill: false,
+        data_dir: data_dir.clone(),
+        enable_pill: Some(false),
         enable_hotkeys: false,
         capture_factory: Some(capture_factory),
         asr_loader: Some(Arc::new(StubLoader {
@@ -669,6 +694,99 @@ fn quiet_audio_still_transcribes_and_cancel_aborts_delivery() {
     assert!(scratch_cid.is_some(), "scratch staged take must persist to store_v2");
     assert_eq!(fake_backend.insertions().len(), typed_before, "scratch staged take must NOT deliver");
 
+    // DeleteTake must remove both capture AND its document/revisions from SQLite.
+    let scid = scratch_cid.unwrap();
+    cli.send(ResidentCommand::DeleteTake {
+        capture_id: scid.clone(),
+    })
+    .unwrap();
+    let store_v2 = starling_dictation::store_v2::StoreV2::open(data_dir.join("store_v2")).unwrap();
+    assert!(store_v2.get_document(&scid).unwrap().is_none(), "deleted take must not leave orphan revisions");
+    drop(store_v2);
+
+    // Cancelled take must NOT leave a journal behind in journals/ for recovery.
     let _ = cli.send(ResidentCommand::Shutdown);
     daemon.wait_and_cleanup();
+    let journals_dir = data_dir.join("journals");
+    let leftover: Vec<_> = std::fs::read_dir(&journals_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("sj"))
+        .collect();
+    assert!(leftover.is_empty(), "cancelled journals must be discarded, found {leftover:?}");
+}
+
+#[test]
+fn busy_rejects_overlapping_take_during_processing_and_config_persists_across_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let socket = tmp.path().join("busy.sock");
+    let data_dir = tmp.path().join("data");
+    let models_dir = data_dir.join("models");
+    std::fs::create_dir_all(&models_dir).unwrap();
+    std::fs::write(models_dir.join("cohere2-nano.gguf"), b"GGUF").unwrap();
+
+    let daemon = ResidentDaemon::start(DaemonConfig {
+        socket_path: socket.clone(),
+        data_dir: data_dir.clone(),
+        enable_pill: Some(false),
+        enable_hotkeys: false,
+        capture_factory: Some(Arc::new(ReplayCaptureFactory::new(vec![0.1f32; 8_000], 16_000))),
+        asr_loader: Some(Arc::new(StubLoader {
+            calls: Arc::new(AtomicUsize::new(0)),
+            loads: Arc::new(AtomicUsize::new(0)),
+            delay: Duration::from_millis(500),
+            text: "slow take".to_string(),
+        })),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let mut cli = ResidentClient::connect(&socket).unwrap();
+    cli.send(ResidentCommand::SetMode {
+        mode: "Notes".to_string(),
+    })
+    .unwrap();
+    cli.send(ResidentCommand::SetPill {
+        enabled: false,
+        theme: "light".to_string(),
+    })
+    .unwrap();
+
+    cli.send(ResidentCommand::StartStaged {
+        target: StagedTarget::Test,
+    })
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(120));
+    cli.send(ResidentCommand::Stop).unwrap();
+
+    // While slow take is in Processing, a second Start MUST return `busy`.
+    match cli.send(ResidentCommand::Start).unwrap() {
+        ResidentReply::Error { code, .. } => assert_eq!(code, "busy"),
+        other => panic!("expected busy error during Processing, got {other:?}"),
+    }
+
+    // Cancel during Processing must succeed cleanly and allow clean shutdown.
+    let _ = cli.send(ResidentCommand::Cancel);
+    let _ = cli.send(ResidentCommand::Shutdown);
+    daemon.wait_and_cleanup();
+
+    // Restart with default (None) overrides: persisted mode & theme MUST survive!
+    let daemon2 = ResidentDaemon::start(DaemonConfig {
+        socket_path: socket.clone(),
+        data_dir,
+        enable_hotkeys: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut cli2 = ResidentClient::connect(&socket).unwrap();
+    match cli2.send(ResidentCommand::Status).unwrap() {
+        ResidentReply::Status { status } => {
+            assert_eq!(status.mode, "Notes");
+            assert!(!status.pill_enabled);
+            assert_eq!(status.pill_theme, "light");
+        }
+        other => panic!("expected Status, got {other:?}"),
+    }
+    let _ = cli2.send(ResidentCommand::Shutdown);
+    daemon2.wait_and_cleanup();
 }

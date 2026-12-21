@@ -254,20 +254,26 @@ pub fn validate_checkpoint_path(entry: &EngineModelEntry, path: &Path) -> Result
                 canon.display()
             ));
         }
-        return Ok(canon);
-    }
-    if canon.is_dir() {
-        if !canon.join("config.json").is_file() {
+        let ext = canon
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase);
+        if !matches!(ext.as_deref(), Some("safetensors") | Some("gguf")) {
             return Err(format!(
-                "snapshot directory {} is missing config.json",
+                "unsupported silero-vad file extension for {} (expected .safetensors or .gguf)",
                 canon.display()
             ));
         }
-        if !canon.join("model.safetensors").is_file() {
-            return Err(format!(
-                "snapshot directory {} is missing model.safetensors",
-                canon.display()
-            ));
+        return Ok(canon);
+    }
+    if canon.is_dir() {
+        for required in ["config.json", "processor_config.json", "tokenizer.json", "model.safetensors"] {
+            if !canon.join(required).is_file() {
+                return Err(format!(
+                    "snapshot directory {} is missing {required}",
+                    canon.display()
+                ));
+            }
         }
         return Ok(canon);
     }
@@ -276,11 +282,11 @@ pub fn validate_checkpoint_path(entry: &EngineModelEntry, path: &Path) -> Result
             .extension()
             .and_then(|s| s.to_str())
             .map(str::to_ascii_lowercase);
-        if matches!(ext.as_deref(), Some("gguf") | Some("safetensors")) {
+        if ext.as_deref() == Some("gguf") {
             return Ok(canon);
         }
         return Err(format!(
-            "unsupported checkpoint file extension for {} (expected .gguf, .safetensors, or HF snapshot directory)",
+            "unsupported checkpoint file for {} (expected a .gguf file or an HF snapshot directory containing config.json, processor_config.json, tokenizer.json, and model.safetensors)",
             canon.display()
         ));
     }
@@ -382,8 +388,17 @@ pub fn register_local_model(
     let entry = find_catalog_entry(model_id)
         .ok_or_else(|| format!("unknown model id {model_id:?}"))?;
     let canon = validate_checkpoint_path(&entry, source_path)?;
-    config.model_paths.insert(model_id.to_string(), canon.clone());
-    config.save(data_dir)?;
+    if entry.family == "silero-vad" {
+        // Parse Silero weights upfront so corrupt/unrelated files fail at install time.
+        let archive = starling_engine::loader::CheckpointFile::open(&canon)
+            .map_err(|e| format!("failed to open Silero VAD weights {}: {e}", canon.display()))?;
+        starling_engine::vad::SileroWeights::from_source(&archive)
+            .map_err(|e| format!("invalid Silero VAD weights {}: {e}", canon.display()))?;
+    }
+    let mut candidate = config.clone();
+    candidate.model_paths.insert(model_id.to_string(), canon.clone());
+    candidate.save(data_dir)?;
+    *config = candidate;
     Ok(canon)
 }
 
@@ -402,9 +417,12 @@ pub fn remove_model(
             "model {model_id} is currently active; select another model before deleting it"
         ));
     }
-    let registered = config.model_paths.remove(model_id);
-    if let Some(path) = registered {
-        // Only delete files physically inside our managed `models_dir`.
+    let mut candidate = config.clone();
+    let registered = candidate.model_paths.remove(model_id);
+    candidate.save(data_dir)?;
+    *config = candidate;
+
+    let remove_managed = |path: &Path| {
         if let (Ok(canon_dir), Ok(canon_path)) = (models_dir.canonicalize(), path.canonicalize()) {
             if canon_path.starts_with(&canon_dir) && canon_path != canon_dir {
                 let _ = if canon_path.is_dir() {
@@ -414,8 +432,19 @@ pub fn remove_model(
                 };
             }
         }
+    };
+    if let Some(path) = registered {
+        remove_managed(&path);
     }
-    config.save(data_dir)?;
+    for managed in [
+        models_dir.join(entry.id),
+        models_dir.join(format!("{}.gguf", entry.id)),
+        models_dir.join(format!("{}.safetensors", entry.id)),
+    ] {
+        if managed.exists() {
+            remove_managed(&managed);
+        }
+    }
     Ok(())
 }
 
