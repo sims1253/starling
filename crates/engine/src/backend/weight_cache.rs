@@ -158,7 +158,8 @@ pub fn default_cache_path_for(
                 .canonicalize()
                 .unwrap_or_else(|_| source_path.to_path_buf());
             let hash = fnv1a_bytes(key.to_string_lossy().as_bytes());
-            return PathBuf::from(trimmed).join(format!("{hash:016x}-p{p}-c{backend_caps:x}.wcache"));
+            return PathBuf::from(trimmed)
+                .join(format!("{hash:016x}-p{p}-c{backend_caps:x}.wcache"));
         }
     }
     let mut os = source_path.as_os_str().to_os_string();
@@ -484,7 +485,8 @@ impl MappedWeightCache {
 
         let mut entries = Vec::with_capacity(entry_count);
         for i in 0..entry_count {
-            let entry = WeightCacheEntry::decode(&table_slice[i * ENTRY_SIZE..(i + 1) * ENTRY_SIZE])?;
+            let entry =
+                WeightCacheEntry::decode(&table_slice[i * ENTRY_SIZE..(i + 1) * ENTRY_SIZE])?;
             if entry.entry_index as usize != i {
                 return None;
             }
@@ -505,13 +507,18 @@ impl MappedWeightCache {
             if entry.primary_offset < cursor {
                 return None;
             }
-            cursor = align_up(entry.primary_offset.checked_add(entry.primary_len)?, CACHE_ALIGN)?;
+            cursor = align_up(
+                entry.primary_offset.checked_add(entry.primary_len)?,
+                CACHE_ALIGN,
+            )?;
             if entry.secondary_len > 0 {
                 if entry.secondary_offset < cursor {
                     return None;
                 }
-                cursor =
-                    align_up(entry.secondary_offset.checked_add(entry.secondary_len)?, CACHE_ALIGN)?;
+                cursor = align_up(
+                    entry.secondary_offset.checked_add(entry.secondary_len)?,
+                    CACHE_ALIGN,
+                )?;
             }
             if entry.has_bias {
                 if entry.bias_offset < cursor {
@@ -593,7 +600,9 @@ impl WeightCacheBuilder {
         if expected_entries == 0 || expected_entries > MAX_ENTRIES {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                format!("weight cache entry count {expected_entries} out of range 1..={MAX_ENTRIES}"),
+                format!(
+                    "weight cache entry count {expected_entries} out of range 1..={MAX_ENTRIES}"
+                ),
             ));
         }
         let (src_size, src_fp) = sampled_fnv1a_file(&target.source_path)?;
@@ -688,10 +697,12 @@ impl WeightCacheBuilder {
                 "weight cache exceeded expected entry count",
             ));
         }
-        let out_f = u32::try_from(out_features)
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "out_features overflow"))?;
-        let in_f = u32::try_from(in_features)
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "in_features overflow"))?;
+        let out_f = u32::try_from(out_features).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "out_features overflow")
+        })?;
+        let in_f = u32::try_from(in_features).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "in_features overflow")
+        })?;
 
         let (primary_offset, primary_len) = self.write_aligned_blob(primary)?;
         let (secondary_offset, secondary_len) = match secondary {
@@ -866,7 +877,11 @@ mod tests {
         assert_eq!(s1, Some(q8_scales.as_slice()));
         assert!(b1.is_none());
 
-        let (p0_off, b0_off, s1_off) = (e0.primary_offset as usize, e0.bias_offset as usize, e1.secondary_offset as usize);
+        let (p0_off, b0_off, s1_off) = (
+            e0.primary_offset as usize,
+            e0.bias_offset as usize,
+            e1.secondary_offset as usize,
+        );
         drop(mapped);
 
         // Policy mismatch rejected.

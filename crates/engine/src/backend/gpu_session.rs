@@ -3311,7 +3311,15 @@ impl GpuCohere2Session {
         decoder: &Cohere2Decoder,
         policy: GpuQuantPolicy,
     ) -> Result<Self> {
-        Self::upload_cached(client, device_name, encoder, projector, decoder, policy, None)
+        Self::upload_cached(
+            client,
+            device_name,
+            encoder,
+            projector,
+            decoder,
+            policy,
+            None,
+        )
     }
 
     /// Uploads all weights using an optional single-file mmap'd repacked weight cache.
@@ -3383,9 +3391,8 @@ impl GpuCohere2Session {
         expected_slots.push((&decoder.embed, true));
 
         let caps = Self::backend_caps(&client);
-        let cache_target = cache_source.and_then(|src| {
-            super::weight_cache::WeightCacheTarget::for_source(src, policy, caps)
-        });
+        let cache_target = cache_source
+            .and_then(|src| super::weight_cache::WeightCacheTarget::for_source(src, policy, caps));
         let mapped_cache = cache_target
             .as_ref()
             .and_then(super::weight_cache::MappedWeightCache::open)
@@ -3423,10 +3430,12 @@ impl GpuCohere2Session {
                 let (entry, primary, secondary, bias) = mapped.get(idx).ok_or_else(|| {
                     EngineError::InvalidInput("validated weight cache entry missing".into())
                 })?;
-                return GpuWeight::upload_from_cache_entry(&client, entry, primary, secondary, bias)
-                    .ok_or_else(|| {
-                        EngineError::InvalidInput("validated weight cache entry malformed".into())
-                    });
+                return GpuWeight::upload_from_cache_entry(
+                    &client, entry, primary, secondary, bias,
+                )
+                .ok_or_else(|| {
+                    EngineError::InvalidInput("validated weight cache entry malformed".into())
+                });
             }
             GpuWeight::upload_with_cache(&client, w, policy, is_decoder, cache_builder.as_mut())
         };

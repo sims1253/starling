@@ -1216,10 +1216,8 @@ fn real_cohere2_nano_weight_cache_cold_vs_warm_and_parity() {
     }
 
     // Write cache to a temp directory so HF cache stays clean.
-    let cache_dir = std::env::temp_dir().join(format!(
-        "starling-wcache-bench-{}",
-        std::process::id()
-    ));
+    let cache_dir =
+        std::env::temp_dir().join(format!("starling-wcache-bench-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&cache_dir);
     std::fs::create_dir_all(&cache_dir).unwrap();
     // SAFETY: single-threaded ignored test sets test-scoped cache dir env var.
@@ -1248,7 +1246,11 @@ fn real_cohere2_nano_weight_cache_cold_vs_warm_and_parity() {
         .map(|e| e.path())
         .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("wcache"))
         .collect();
-    assert_eq!(cache_files.len(), 1, "expected 1 .wcache file for {quant_policy:?}, got {cache_files:?}");
+    assert_eq!(
+        cache_files.len(),
+        1,
+        "expected 1 .wcache file for {quant_policy:?}, got {cache_files:?}"
+    );
     let cache_mb = std::fs::metadata(&cache_files[0])
         .expect("cache file should exist after cold load")
         .len() as f64
@@ -1259,7 +1261,10 @@ fn real_cohere2_nano_weight_cache_cold_vs_warm_and_parity() {
         Cohere2Model::load_hf_snapshot_with_preference(&snapshot, BackendPreference::Gpu)
             .expect("warm load gpu");
     let warm1_load_s = t_warm1.elapsed().as_secs_f64();
-    assert!(warm_model.loaded_gpu_cache(), "warm1 load MUST hit mmap cache");
+    assert!(
+        warm_model.loaded_gpu_cache(),
+        "warm1 load MUST hit mmap cache"
+    );
     let warm_tx = warm_model
         .transcribe(&pcm, &opts, &CancelToken::new())
         .expect("warm transcribe");
@@ -1270,7 +1275,10 @@ fn real_cohere2_nano_weight_cache_cold_vs_warm_and_parity() {
         Cohere2Model::load_hf_snapshot_with_preference(&snapshot, BackendPreference::Gpu)
             .expect("warm load gpu 2");
     let warm2_load_s = t_warm2.elapsed().as_secs_f64();
-    assert!(warm_model2.loaded_gpu_cache(), "warm2 load MUST hit mmap cache");
+    assert!(
+        warm_model2.loaded_gpu_cache(),
+        "warm2 load MUST hit mmap cache"
+    );
     drop(warm_model2);
 
     eprintln!(
@@ -1280,7 +1288,10 @@ fn real_cohere2_nano_weight_cache_cold_vs_warm_and_parity() {
         cold_tx.text,
         warm_tx.text
     );
-    assert_eq!(cold_tx.text, warm_tx.text, "cold vs warm transcript mismatch");
+    assert_eq!(
+        cold_tx.text, warm_tx.text,
+        "cold vs warm transcript mismatch"
+    );
 
     let _ = std::fs::remove_dir_all(&cache_dir);
     unsafe {

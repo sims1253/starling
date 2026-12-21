@@ -1,7 +1,6 @@
 //! Compute backend abstraction uniting CubeCL GPU kernels and pure-Rust SIMD CPU fallback.
 
 pub mod cpu;
-pub mod weight_cache;
 #[cfg(any(
     feature = "wgpu",
     feature = "vulkan",
@@ -29,6 +28,7 @@ pub mod gpu_fast_gemm;
     feature = "cubecl-cpu"
 ))]
 pub mod gpu_session;
+pub mod weight_cache;
 
 use crate::tensor::LinearWeight;
 use crate::{EngineError, Result};
