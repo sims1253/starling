@@ -69,6 +69,10 @@ pub struct DaemonConfig {
     pub screen_share_excluded: bool,
     pub mode: String,
     pub allow_unverified: bool,
+    /// Allow IPC/pill lifecycle preview transitions when no audio capture or
+    /// inference engine is attached (disabled by default so the daemon never
+    /// simulates a live recording silently).
+    pub preview_lifecycle: bool,
 }
 
 impl Default for DaemonConfig {
@@ -81,6 +85,7 @@ impl Default for DaemonConfig {
             screen_share_excluded: true,
             mode: "Direct".to_string(),
             allow_unverified: false,
+            preview_lifecycle: false,
         }
     }
 }
@@ -100,6 +105,7 @@ struct SharedState {
     a11y_backend: String,
     a11y_available: bool,
     allow_unverified: bool,
+    preview_lifecycle: bool,
     subscribers: Vec<mpsc::SyncSender<ResidentResponse>>,
 }
 
@@ -127,6 +133,7 @@ impl SharedState {
             a11y_backend: self.a11y_backend.clone(),
             a11y_available: self.a11y_available,
             allow_unverified: self.allow_unverified,
+            audio_attached: false,
             resident_rss_bytes: process_rss(std::process::id()),
         }
     }
@@ -144,6 +151,7 @@ impl SharedState {
 /// Exclusive Unix flock guard preventing two racing `starlingd` starts from
 /// unlinking each other's live socket. Released automatically by the OS on crash.
 #[cfg(unix)]
+#[allow(dead_code)]
 struct SocketLock(std::fs::File);
 
 #[cfg(unix)]
@@ -278,6 +286,7 @@ impl ResidentDaemon {
             a11y_backend,
             a11y_available,
             allow_unverified: config.allow_unverified,
+            preview_lifecycle: config.preview_lifecycle,
             subscribers: Vec::new(),
         }));
 
@@ -542,6 +551,11 @@ fn handle_connection(
                 if err.kind() == std::io::ErrorKind::WouldBlock
                     || err.kind() == std::io::ErrorKind::TimedOut =>
             {
+                // A timeout before any byte keeps the idle poll loop alive;
+                // a partial frame closes cleanly rather than desyncing mid-frame.
+                if err.to_string().contains("partial") {
+                    break;
+                }
                 continue;
             }
             Err(_) => break,
@@ -683,6 +697,13 @@ fn dispatch_command(
             }
         }
         ResidentCommand::Toggle => {
+            let (preview, active) = {
+                let state = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                (state.preview_lifecycle, state.activation.active_take().is_some())
+            };
+            if !active && !preview {
+                return audio_unavailable_reply();
+            }
             let now = Instant::now();
             let effect = shared
                 .lock()
@@ -702,6 +723,13 @@ fn dispatch_command(
             )
         }
         ResidentCommand::Start => {
+            let preview = shared
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .preview_lifecycle;
+            if !preview {
+                return audio_unavailable_reply();
+            }
             let now = Instant::now();
             let effect = shared
                 .lock()
@@ -798,6 +826,15 @@ fn dispatch_command(
             }
         }
         ResidentCommand::Subscribe => unreachable!("handled before dispatch"),
+    }
+}
+
+fn audio_unavailable_reply() -> ResidentReply {
+    ResidentReply::Error {
+        code: "audio_capture_unavailable".to_string(),
+        message: "starlingd foundation build has no audio capture/engine attached yet; \
+                  pass --preview-lifecycle to exercise IPC and pill transitions"
+            .to_string(),
     }
 }
 

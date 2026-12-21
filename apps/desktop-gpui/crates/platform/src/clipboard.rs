@@ -267,8 +267,9 @@ impl ClipboardAccess for SystemClipboard {
             CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard,
             SetClipboardData,
         };
+        use windows_sys::Win32::Foundation::GlobalFree;
         use windows_sys::Win32::System::Memory::{
-            GlobalAlloc, GlobalFree, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+            GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
         };
         const CF_UNICODETEXT: u32 = 13;
 

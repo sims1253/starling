@@ -109,6 +109,10 @@
         "allowUnverified": {
           "type": "boolean"
         },
+        "audioAttached": {
+          "description": "Whether real audio capture + inference engine are attached to this daemon.\n`false` in the foundation build unless a capture/engine host is wired.",
+          "type": "boolean"
+        },
         "elapsedMs": {
           "format": "uint64",
           "minimum": 0,
@@ -175,7 +179,8 @@
         "shortcutBackend",
         "a11yBackend",
         "a11yAvailable",
-        "allowUnverified"
+        "allowUnverified",
+        "audioAttached"
       ],
       "type": "object"
     },

@@ -145,9 +145,10 @@ pub fn evaluate(facts: &Facts) -> SystemCheckReport {
             match facts.session.layer_shell_supported {
                 Some(true) => lines.push(line(
                     "Floating pill",
-                    Verdict::Ok,
-                    "wlr-layer-shell available: pill anchors bottom-center, non-activating, click-through.",
-                    None,
+                    Verdict::Limited,
+                    "zwlr_layer_shell_v1 is available, but native Wayland wl_shm pill \
+                     presentation is not yet wired; relying on screen-reader / CLI status.",
+                    Some("Use X11 or rely on OS screen-reader announcements and `starling status` until wl_shm presentation lands."),
                 )),
                 Some(false) => lines.push(line(
                     "Floating pill",

@@ -102,4 +102,18 @@ mod tests {
         assert!(event_json.contains("stableWords"), "expected camelCase stableWords");
         assert!(!event_json.contains("elapsed_ms"), "unexpected snake_case elapsed_ms");
     }
+
+    #[test]
+    fn committed_contract_schema_matches_export() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../../packages/contracts/resident-ipc/resident-ipc.schema.json");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        let committed: Value = serde_json::from_str(&text).expect("valid committed JSON schema");
+        assert_eq!(
+            committed,
+            export_contract_schema(),
+            "packages/contracts/resident-ipc/resident-ipc.schema.json is out of sync; regenerate with `starling schema`"
+        );
+    }
 }

@@ -26,7 +26,8 @@ fn print_help() {
 
 USAGE:
     starlingd [--socket <path>] [--no-pill] [--theme <dark|light|high-contrast>]
-              [--mode <name>] [--allow-unverified] [--export-schema] [--help] [--version]",
+              [--mode <name>] [--allow-unverified] [--preview-lifecycle]
+              [--export-schema] [--help] [--version]",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -37,6 +38,7 @@ fn main() {
     let mut theme_str = "dark".to_string();
     let mut mode = "Direct".to_string();
     let mut allow_unverified = false;
+    let mut preview_lifecycle = false;
     let mut export_schema = false;
 
     let mut args = std::env::args().skip(1);
@@ -65,6 +67,7 @@ fn main() {
                 mode = val;
             }
             "--allow-unverified" => allow_unverified = true,
+            "--preview-lifecycle" => preview_lifecycle = true,
             "--export-schema" => export_schema = true,
             "--help" | "-h" => {
                 print_help();
@@ -126,6 +129,7 @@ fn main() {
         theme,
         mode,
         allow_unverified,
+        preview_lifecycle,
         ..Default::default()
     };
 

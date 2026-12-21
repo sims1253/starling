@@ -70,6 +70,9 @@ pub struct DaemonStatus {
     pub a11y_backend: String,
     pub a11y_available: bool,
     pub allow_unverified: bool,
+    /// Whether real audio capture + inference engine are attached to this daemon.
+    /// `false` in the foundation build unless a capture/engine host is wired.
+    pub audio_attached: bool,
     pub resident_rss_bytes: Option<u64>,
 }
 
@@ -309,9 +312,21 @@ pub fn write_frame<W: Write, T: Serialize>(writer: &mut W, value: &T) -> io::Res
 }
 
 /// Read one length-prefixed JSON frame, checking length before allocation.
+/// Distinguishes an idle timeout before any header byte from a mid-frame timeout.
 pub fn read_frame<R: Read, T: for<'de> Deserialize<'de>>(reader: &mut R) -> io::Result<T> {
     let mut header = [0u8; 4];
-    reader.read_exact(&mut header)?;
+    match reader.read(&mut header[..1]) {
+        Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "EOF")),
+        Ok(_) => {}
+        Err(e) => return Err(e),
+    }
+    reader.read_exact(&mut header[1..]).map_err(|e| {
+        if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) {
+            io::Error::new(e.kind(), format!("partial frame header timeout: {e}"))
+        } else {
+            e
+        }
+    })?;
     let len = u32::from_be_bytes(header) as usize;
     if len == 0 || len > MAX_FRAME_BYTES {
         return Err(io::Error::new(
@@ -320,7 +335,13 @@ pub fn read_frame<R: Read, T: for<'de> Deserialize<'de>>(reader: &mut R) -> io::
         ));
     }
     let mut buf = vec![0u8; len];
-    reader.read_exact(&mut buf)?;
+    reader.read_exact(&mut buf).map_err(|e| {
+        if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) {
+            io::Error::new(e.kind(), format!("partial frame body timeout: {e}"))
+        } else {
+            e
+        }
+    })?;
     serde_json::from_slice(&buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 

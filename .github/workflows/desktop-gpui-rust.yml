@@ -129,15 +129,17 @@ jobs:
       - name: Test the storage-v2 lease
         working-directory: apps/desktop-gpui
         run: cargo test -p starling-dictation --lib store_v2
-      # The insertion crate's Windows backend is cfg(windows) only.
-      - name: Check the insertion crate
+      # The insertion crate's Windows backend and the new resident crates are cfg(windows).
+      - name: Check the insertion and resident crates
         working-directory: apps/desktop-gpui
-        run: cargo check -p starling-insertion --all-targets
+        run: cargo check -p starling-insertion -p starling-platform -p starling-pill -p starling-resident --all-targets
       # The app's Windows build is otherwise packaged only on master (by the
       # experimental release), so pull requests compile it here.
-      - name: Check the app
+      - name: Check the app and resident crates
         working-directory: apps/desktop-gpui
-        run: cargo check -p starling-gpui
+        run: |
+          cargo check -p starling-gpui
+          cargo check -p starling-insertion -p starling-platform -p starling-pill -p starling-resident --all-targets
 
   # The app's macOS cfg paths on every run; the universal DMG below is too
   # slow (~15 min) for every PR push.
@@ -158,9 +160,11 @@ jobs:
         with:
           workspaces: apps/desktop-gpui
           save-if: ${{ github.ref == 'refs/heads/master' }}
-      - name: Check the app
+      - name: Check the app and resident crates
         working-directory: apps/desktop-gpui
-        run: cargo check -p starling-gpui
+        run: |
+          cargo check -p starling-gpui
+          cargo check -p starling-insertion -p starling-platform -p starling-pill -p starling-resident --all-targets
 
   # Packaged desktop lanes: the universal macOS bundle (DMG) and the portable
   # Windows archive. Unsigned — artifacts are development builds for testing,

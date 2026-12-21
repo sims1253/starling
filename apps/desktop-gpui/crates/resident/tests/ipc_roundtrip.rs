@@ -21,6 +21,7 @@ fn daemon_ipc_lifecycle_subscribe_and_version_check() {
         screen_share_excluded: true,
         mode: "Direct".to_string(),
         allow_unverified: false,
+        preview_lifecycle: true,
     })
     .unwrap();
 
@@ -122,4 +123,31 @@ fn daemon_ipc_lifecycle_subscribe_and_version_check() {
     }
     daemon.wait_and_cleanup();
     assert!(!socket.exists(), "socket should be removed on shutdown");
+}
+
+#[test]
+fn daemon_without_preview_flag_refuses_simulated_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let socket = tmp.path().join("honest.sock");
+
+    let daemon = ResidentDaemon::start(DaemonConfig {
+        socket_path: socket.clone(),
+        enable_pill: false,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let mut cli = ResidentClient::connect(&socket).unwrap();
+    match cli.send(ResidentCommand::Status).unwrap() {
+        ResidentReply::Status { status } => assert!(!status.audio_attached),
+        other => panic!("expected Status, got {other:?}"),
+    }
+    for cmd in [ResidentCommand::Start, ResidentCommand::Toggle] {
+        match cli.send(cmd).unwrap() {
+            ResidentReply::Error { code, .. } => assert_eq!(code, "audio_capture_unavailable"),
+            other => panic!("expected audio_capture_unavailable, got {other:?}"),
+        }
+    }
+    let _ = cli.send(ResidentCommand::Shutdown);
+    daemon.wait_and_cleanup();
 }
