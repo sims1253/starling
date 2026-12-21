@@ -547,9 +547,9 @@ fn gpu_resident_kernels_match_cpu_simd() {
     use cubecl::calculate_cube_count_elemwise;
     use cubecl::prelude::{BufferArg, CubeCount, CubeDim, CubeElement};
     use starling_engine::backend::gpu_session::{
-        GpuWeight, argmax_dev_kernel, embed_lookup_bf16_dev_kernel, fixed_plane_size,
-        flash_attention_gqa_dev_kernel, glu_mask_dev_kernel, launch_flash_attention_dev,
-        launch_linear_dev, rmsnorm_rope_neox_dev_kernel,
+        GpuWeight, argmax_dev_kernel, embed_lookup_bf16_dev_kernel, embed_lookup_f32_dev_kernel,
+        fixed_plane_size, flash_attention_gqa_dev_kernel, glu_mask_dev_kernel,
+        launch_flash_attention_dev, launch_linear_dev, rmsnorm_rope_neox_dev_kernel,
     };
 
     let cpu = CpuSimdBackend::new();
@@ -600,15 +600,16 @@ fn gpu_resident_kernels_match_cpu_simd() {
         let w_q8 = w_f32.quantize_q8_0().unwrap();
 
         let x_h = client.create_from_slice(f32::as_bytes(&x));
-        for (label, w, tol) in [
-            ("f32", &w_f32, 1e-3f32),
-            ("bf16", &w_bf16, 2e-2f32),
-            ("q8_0", &w_q8, 2e-2f32),
+        for (label, w, policy, tol) in [
+            ("f32", &w_f32, GpuQuantPolicy::Bf16, 1e-3f32),
+            ("bf16", &w_bf16, GpuQuantPolicy::Bf16, 2e-2f32),
+            ("f16", &w_bf16, GpuQuantPolicy::F16, 3e-2f32),
+            ("q8_0", &w_q8, GpuQuantPolicy::AllQ8_0, 2e-2f32),
         ] {
             let mut y_cpu = vec![0.0f32; rows * n];
             cpu.linear(&x, rows, w, &mut y_cpu).unwrap();
 
-            let gw = GpuWeight::upload(client, w).unwrap();
+            let gw = GpuWeight::upload_with_policy(client, w, policy, false).unwrap();
             let y_h = client.empty(rows * n * 4);
             launch_linear_dev(client, &x_h, rows, &gw, &y_h, &zero_bias, false, 1.0);
             let y_gpu = read_f32(y_h, rows * n);
@@ -638,6 +639,29 @@ fn gpu_resident_kernels_match_cpu_simd() {
                 tol,
             );
         }
+    }
+
+    // 1b. Single-row scaled residual add (rows == 1, res_scale = 0.5) regression test
+    {
+        let (k, n) = (128usize, 64usize);
+        let x: Vec<f32> = (0..k).map(|i| ((i as f32) * 0.031).sin()).collect();
+        let wf: Vec<f32> = (0..n * k)
+            .map(|i| ((i as f32) * 0.017).cos() * 0.2)
+            .collect();
+        let init: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.05).sin()).collect();
+        let w = LinearWeight::from_f32(n, k, wf, None).unwrap();
+        let mut y_cpu = vec![0.0f32; n];
+        cpu.linear(&x, 1, &w, &mut y_cpu).unwrap();
+        let exp: Vec<f32> = init
+            .iter()
+            .zip(y_cpu.iter())
+            .map(|(r, y)| r + 0.5 * y)
+            .collect();
+        let gw = GpuWeight::upload_with_policy(client, &w, GpuQuantPolicy::Bf16, false).unwrap();
+        let x_h = client.create_from_slice(f32::as_bytes(&x));
+        let y_h = client.create_from_slice(f32::as_bytes(&init));
+        launch_linear_dev(client, &x_h, 1, &gw, &y_h, &zero_bias, true, 0.5);
+        assert_all_close("single_row_res_scale_0.5", &exp, &read_f32(y_h, n), 1e-3);
     }
 
     // 2. Wave64 GEMV (F32, BF16, Q8_0) with bias & residual add
@@ -868,26 +892,82 @@ fn gpu_resident_kernels_match_cpu_simd() {
     }
     assert_all_close("embed_lookup_bf16_dev", &eo_cpu, &eo_gpu, 1e-6);
 
+    // Also verify F32 embedding lookup kernel (F32/Q4_0/fallback-F16 checkpoints).
+    let emb_f32_h = client.create_from_slice(f32::as_bytes(&emb_f32));
+    let ids_h2 = client.create_from_slice(u32::as_bytes(&ids));
+    let eo32_h = client.empty(ids.len() * eh * 4);
+    unsafe {
+        embed_lookup_f32_dev_kernel::launch_unchecked(
+            client,
+            calculate_cube_count_elemwise(client, ids.len() * eh, CubeDim::new_1d(256)),
+            CubeDim::new_1d(256),
+            BufferArg::from_raw_parts(emb_f32_h, emb_f32.len()),
+            BufferArg::from_raw_parts(ids_h2, ids.len()),
+            BufferArg::from_raw_parts(eo32_h.clone(), ids.len() * eh),
+            (ids.len() * eh) as u32,
+            eh as u32,
+        );
+    }
+    assert_all_close(
+        "embed_lookup_f32_dev",
+        &eo_cpu,
+        &read_f32(eo32_h, ids.len() * eh),
+        1e-6,
+    );
+
+    // Argmax: basic max, NaN at index 0, and lowest-index tie break ([0, 5, 5] -> 1).
+    let run_argmax = |vals: &[f32]| -> (u32, f32) {
+        let lh = client.create_from_slice(f32::as_bytes(vals));
+        let ih = client.empty(4);
+        let vh = client.empty(4);
+        unsafe {
+            argmax_dev_kernel::launch_unchecked(
+                client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_1d(256),
+                BufferArg::from_raw_parts(lh, vals.len()),
+                BufferArg::from_raw_parts(ih.clone(), 1),
+                BufferArg::from_raw_parts(vh.clone(), 1),
+                vals.len() as u32,
+                128u32,
+                f32::NEG_INFINITY,
+                256usize,
+            );
+        }
+        let both = client.read(vec![ih, vh]).expect("read argmax");
+        (u32::from_bytes(&both[0])[0], f32::from_bytes(&both[1])[0])
+    };
     let mut logits: Vec<f32> = (0..16384)
         .map(|i| ((i as f32) * 0.001).sin() - 5.0)
         .collect();
     logits[12345] = 42.5;
-    let l_h = client.create_from_slice(f32::as_bytes(&logits));
-    let out_id_h = client.empty(4);
-    unsafe {
-        argmax_dev_kernel::launch_unchecked(
-            client,
-            CubeCount::Static(1, 1, 1),
-            CubeDim::new_1d(256),
-            BufferArg::from_raw_parts(l_h, logits.len()),
-            BufferArg::from_raw_parts(out_id_h.clone(), 1),
-            logits.len() as u32,
-            128u32,
-            256usize,
-        );
-    }
-    let id_bytes = client.read_one(out_id_h).expect("read argmax");
-    assert_eq!(u32::from_bytes(&id_bytes)[0], 12345);
+    assert_eq!(run_argmax(&logits), (12345, 42.5));
+    let mut nan0 = vec![-1.0f32; 512];
+    nan0[0] = f32::NAN;
+    nan0[300] = 7.25;
+    assert_eq!(run_argmax(&nan0), (300, 7.25));
+    let tie = vec![0.0f32, 5.0, 5.0, 2.0];
+    assert_eq!(run_argmax(&tie), (1, 5.0));
+    let all_nan = vec![f32::NAN; 64];
+    assert!(!run_argmax(&all_nan).1.is_finite());
+
+    // Regression: conv2d_chw must not panic on empty output plane (input smaller than kernel).
+    let mut empty_out = Vec::<f32>::new();
+    starling_engine::conformer::conv2d_chw(
+        &[1.0; 4],
+        1,
+        2,
+        2,
+        &[1.0; 9],
+        &[0.0],
+        1,
+        3,
+        3,
+        2,
+        0,
+        1,
+        &mut empty_out,
+    );
 }
 
 #[test]

@@ -13,14 +13,16 @@
 use cubecl::prelude::*;
 use half::f16;
 
-/// Returns true when the device supports native `f16` arithmetic and storage.
+/// Returns true when the device supports native `f16` arithmetic, conversion, and buffer storage.
 pub fn supports_f16(client: &Client) -> bool {
     use cubecl::features::TypeUsage;
     use cubecl::ir::{ElemType, FloatKind};
     let u = client
         .properties()
         .type_usage(ElemType::Float(FloatKind::F16));
-    u.contains(TypeUsage::Arithmetic) && u.contains(TypeUsage::Conversion)
+    u.contains(TypeUsage::Arithmetic)
+        && u.contains(TypeUsage::Conversion)
+        && u.contains(TypeUsage::Buffer)
 }
 
 /// Returns true when the device supports vectorized `u32×4` loads.
@@ -532,7 +534,14 @@ pub fn gemm_f16_f32acc_64x128_kernel(
             } else {
                 0.0f32
             };
-            xv.insert(r, f16::cast_from(val));
+            let clamped = if val > 65504.0f32 {
+                65504.0f32
+            } else if val < -65504.0f32 {
+                -65504.0f32
+            } else {
+                val
+            };
+            xv.insert(r, f16::cast_from(clamped));
         }
         sm_x[tx * 17usize + ty] = xv;
 
@@ -700,7 +709,14 @@ pub fn gemm_f16_tileacc_64x128_kernel(
             } else {
                 0.0f32
             };
-            xv.insert(r, f16::cast_from(val));
+            let clamped = if val > 65504.0f32 {
+                65504.0f32
+            } else if val < -65504.0f32 {
+                -65504.0f32
+            } else {
+                val
+            };
+            xv.insert(r, f16::cast_from(clamped));
         }
         sm_x[tx * 17usize + ty] = xv;
 
@@ -878,7 +894,14 @@ pub fn gemm_f16_tileacc_32x64_kernel(
             } else {
                 0.0f32
             };
-            xv.insert(r, f16::cast_from(val));
+            let clamped = if val > 65504.0f32 {
+                65504.0f32
+            } else if val < -65504.0f32 {
+                -65504.0f32
+            } else {
+                val
+            };
+            xv.insert(r, f16::cast_from(clamped));
         }
         sm_x[tx * 9usize + ty] = xv;
 
@@ -967,7 +990,7 @@ pub fn gemm_f16_tileacc_32x64_kernel(
 }
 
 /// 128-bit vectorized BF16 GEMV using `Vector<u32, Const<4>>` (8 BF16 weights / load!)
-/// + zero-barrier `plane_sum`. Requires `k_dim % 8 == 0`.
+/// + zero-barrier `plane_sum` (outside column guard for strict WGSL uniformity).
 #[cube(launch_unchecked)]
 pub fn gemv_bf16_vec4_plane_kernel(
     x: &[f32],
@@ -983,10 +1006,10 @@ pub fn gemv_bf16_vec4_plane_kernel(
     let local_row = UNIT_POS_Y as usize;
     let lane = UNIT_POS_X;
     let col = CUBE_POS_X as usize * 4usize + local_row;
+    let mut acc = 0.0f32;
     if col < n_dim as usize {
         let k_octs = k_dim / 8u32;
         let wb = col * (k_octs as usize);
-        let mut acc = 0.0f32;
         let mut ko = lane;
         while ko < k_octs {
             let v = w_bf16[wb + ko as usize];
@@ -1000,23 +1023,23 @@ pub fn gemv_bf16_vec4_plane_kernel(
             }
             ko += plane_size;
         }
-        let sum = plane_sum(acc);
-        if lane == 0u32 {
-            let mut val = sum;
-            if has_bias != 0u32 {
-                val += bias[col];
-            }
-            if add_residual != 0u32 {
-                out[col] = out[col] + val;
-            } else {
-                out[col] = val;
-            }
+    }
+    let sum = plane_sum(acc);
+    if lane == 0u32 && col < n_dim as usize {
+        let mut val = sum;
+        if has_bias != 0u32 {
+            val += bias[col];
+        }
+        if add_residual != 0u32 {
+            out[col] = out[col] + val;
+        } else {
+            out[col] = val;
         }
     }
 }
 
 /// 128-bit vectorized Q8_0 GEMV using `Vector<u32, Const<4>>` (16 i8 weights / load!)
-/// + zero-barrier `plane_sum`. Requires `k_dim % 32 == 0`.
+/// + zero-barrier `plane_sum` (outside column guard for strict WGSL uniformity).
 #[cube(launch_unchecked)]
 pub fn gemv_q8_0_vec4_plane_kernel(
     x: &[f32],
@@ -1033,12 +1056,12 @@ pub fn gemv_q8_0_vec4_plane_kernel(
     let local_row = UNIT_POS_Y as usize;
     let lane = UNIT_POS_X;
     let col = CUBE_POS_X as usize * 4usize + local_row;
+    let mut acc = 0.0f32;
     if col < n_dim as usize {
         let k_s16 = k_dim / 16u32;
         let bpr = (k_dim / 32u32) as usize;
         let qb = col * (k_s16 as usize);
         let sb = col * bpr;
-        let mut acc = 0.0f32;
         let mut ks = lane;
         while ks < k_s16 {
             let ks_us = ks as usize;
@@ -1060,17 +1083,17 @@ pub fn gemv_q8_0_vec4_plane_kernel(
             acc += scale * block_acc;
             ks += plane_size;
         }
-        let sum = plane_sum(acc);
-        if lane == 0u32 {
-            let mut val = sum;
-            if has_bias != 0u32 {
-                val += bias[col];
-            }
-            if add_residual != 0u32 {
-                out[col] = out[col] + val;
-            } else {
-                out[col] = val;
-            }
+    }
+    let sum = plane_sum(acc);
+    if lane == 0u32 && col < n_dim as usize {
+        let mut val = sum;
+        if has_bias != 0u32 {
+            val += bias[col];
+        }
+        if add_residual != 0u32 {
+            out[col] = out[col] + val;
+        } else {
+            out[col] = val;
         }
     }
 }
@@ -1132,7 +1155,14 @@ pub fn gemm_f16_pre_64x128_kernel(
             } else {
                 0.0f32
             };
-            xv.insert(r, f16::cast_from(val));
+            let clamped = if val > 65504.0f32 {
+                65504.0f32
+            } else if val < -65504.0f32 {
+                -65504.0f32
+            } else {
+                val
+            };
+            xv.insert(r, f16::cast_from(clamped));
         }
         sm_x[tx * 17usize + ty] = xv;
 
@@ -1145,10 +1175,16 @@ pub fn gemm_f16_pre_64x128_kernel(
         #[unroll]
         for r in 0..4usize {
             let gn = nw_base + r;
-            let (v0, v1) = if gn < n_u && gk0 + 1usize < k_u {
-                (w_f16[gn * k_u + gk0], w_f16[gn * k_u + gk0 + 1usize])
+            let z = f16::cast_from(0.0f32);
+            let v0 = if gn < n_u && gk0 < k_u {
+                w_f16[gn * k_u + gk0]
             } else {
-                (f16::cast_from(0.0f32), f16::cast_from(0.0f32))
+                z
+            };
+            let v1 = if gn < n_u && gk0 + 1usize < k_u {
+                w_f16[gn * k_u + gk0 + 1usize]
+            } else {
+                z
             };
             wl.insert(r, v0);
             wh.insert(r, v1);
@@ -1307,7 +1343,14 @@ pub fn gemm_f16_pre_32x64_kernel(
             } else {
                 0.0f32
             };
-            xv.insert(r, f16::cast_from(val));
+            let clamped = if val > 65504.0f32 {
+                65504.0f32
+            } else if val < -65504.0f32 {
+                -65504.0f32
+            } else {
+                val
+            };
+            xv.insert(r, f16::cast_from(clamped));
         }
         sm_x[tx * 9usize + ty] = xv;
 
@@ -1318,10 +1361,16 @@ pub fn gemm_f16_pre_32x64_kernel(
         #[unroll]
         for r in 0..4usize {
             let gn = nw_base + r;
-            let (v0, v1) = if gn < n_u && gk0 + 1usize < k_u {
-                (w_f16[gn * k_u + gk0], w_f16[gn * k_u + gk0 + 1usize])
+            let z = f16::cast_from(0.0f32);
+            let v0 = if gn < n_u && gk0 < k_u {
+                w_f16[gn * k_u + gk0]
             } else {
-                (f16::cast_from(0.0f32), f16::cast_from(0.0f32))
+                z
+            };
+            let v1 = if gn < n_u && gk0 + 1usize < k_u {
+                w_f16[gn * k_u + gk0 + 1usize]
+            } else {
+                z
             };
             wl.insert(r, v0);
             wh.insert(r, v1);
@@ -1450,7 +1499,14 @@ pub fn gemm_f16_pre_32x64_swiglu_kernel(
             } else {
                 0.0f32
             };
-            xv.insert(r, f16::cast_from(val));
+            let clamped = if val > 65504.0f32 {
+                65504.0f32
+            } else if val < -65504.0f32 {
+                -65504.0f32
+            } else {
+                val
+            };
+            xv.insert(r, f16::cast_from(clamped));
         }
         sm_x[tx * 9usize + ty] = xv;
 
@@ -1463,21 +1519,22 @@ pub fn gemm_f16_pre_32x64_swiglu_kernel(
         #[unroll]
         for r in 0..4usize {
             let gn = nw_base + r;
-            let valid = gn < n_u && gk0 + 1usize < k_u;
+            let valid0 = gn < n_u && gk0 < k_u;
+            let valid1 = gn < n_u && gk0 + 1usize < k_u;
             let z = f16::cast_from(0.0f32);
-            gl.insert(r, if valid { w_gate[gn * k_u + gk0] } else { z });
+            gl.insert(r, if valid0 { w_gate[gn * k_u + gk0] } else { z });
             gh.insert(
                 r,
-                if valid {
+                if valid1 {
                     w_gate[gn * k_u + gk0 + 1usize]
                 } else {
                     z
                 },
             );
-            ul.insert(r, if valid { w_up[gn * k_u + gk0] } else { z });
+            ul.insert(r, if valid0 { w_up[gn * k_u + gk0] } else { z });
             uh.insert(
                 r,
-                if valid {
+                if valid1 {
                     w_up[gn * k_u + gk0 + 1usize]
                 } else {
                     z
@@ -1569,15 +1626,20 @@ pub fn gemm_f16_pre_32x64_swiglu_kernel(
                 if nr + j < n_u {
                     let g = gv.extract(j);
                     let u = uv.extract(j);
-                    out[ob + j] = (g / (1.0f32 + (-g).exp())) * u;
+                    let sig = if g < -88.0f32 {
+                        0.0f32
+                    } else {
+                        1.0f32 / (1.0f32 + (-g).exp())
+                    };
+                    out[ob + j] = g * sig * u;
                 }
             }
         }
     }
 }
 
-/// 128-bit vectorized pre-packed `f16` GEMV (`Vector<f16, Const<4>>` = 4 `f16` weights/load!)
-/// + zero-barrier `plane_sum`. Requires `k_dim % 4 == 0`.
+/// 64-bit vectorized pre-packed `f16` GEMV (`Vector<f16, Const<4>>` = 4 `f16` weights/load)
+/// + zero-barrier `plane_sum` (outside column guard for strict WGSL uniformity).
 #[cube(launch_unchecked)]
 pub fn gemv_f16_vec4_plane_kernel(
     x: &[f32],
@@ -1593,10 +1655,10 @@ pub fn gemv_f16_vec4_plane_kernel(
     let local_row = UNIT_POS_Y as usize;
     let lane = UNIT_POS_X;
     let col = CUBE_POS_X as usize * 4usize + local_row;
+    let mut acc = 0.0f32;
     if col < n_dim as usize {
         let k_v4 = k_dim / 4u32;
         let wb = col * (k_v4 as usize);
-        let mut acc = 0.0f32;
         let mut kv = lane;
         while kv < k_v4 {
             let v = Vector::<f32, Const<4>>::cast_from(w_f16[wb + kv as usize]);
@@ -1607,17 +1669,17 @@ pub fn gemv_f16_vec4_plane_kernel(
             }
             kv += plane_size;
         }
-        let sum = plane_sum(acc);
-        if lane == 0u32 {
-            let mut val = sum;
-            if has_bias != 0u32 {
-                val += bias[col];
-            }
-            if add_residual != 0u32 {
-                out[col] = out[col] + val;
-            } else {
-                out[col] = val;
-            }
+    }
+    let sum = plane_sum(acc);
+    if lane == 0u32 && col < n_dim as usize {
+        let mut val = sum;
+        if has_bias != 0u32 {
+            val += bias[col];
+        }
+        if add_residual != 0u32 {
+            out[col] = out[col] + val;
+        } else {
+            out[col] = val;
         }
     }
 }

@@ -164,6 +164,9 @@ pub fn conv2d_chw(
     let c_in_per_g = c_in / groups;
     let c_out_per_g = c_out / groups;
     let out_plane = h_out * w_out;
+    if c_out == 0 || out_plane == 0 {
+        return;
+    }
 
     if groups == c_in && groups == c_out {
         let in_plane = h_in * w_in;

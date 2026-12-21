@@ -1334,23 +1334,47 @@ pub fn embed_lookup_bf16_dev_kernel(
     }
 }
 
-/// Single-cube parallel argmax over `vocab_size`, writing **1 `u32` (4 bytes)** to `out_id`.
+/// Looks up one or more token embeddings directly from device-resident F32 embed table.
+#[cube(launch_unchecked)]
+pub fn embed_lookup_f32_dev_kernel(
+    embed_f32: &[f32],
+    token_ids: &[u32],
+    out: &mut [f32],
+    total: u32,
+    hidden_size: u32,
+) {
+    let idx = ABSOLUTE_POS;
+    if idx < total as usize {
+        let h = hidden_size as usize;
+        let t = idx / h;
+        let d = idx % h;
+        let tok = token_ids[t] as usize;
+        out[idx] = embed_f32[tok * h + d];
+    }
+}
+
+/// Single-cube parallel argmax over `vocab_size`, writing `(best_id, best_val)` (8 bytes).
+///
+/// NaN-safe (starts from caller-supplied `init_neg_inf`, not `logits[0]`) and matches CPU
+/// lowest-index tie breaking via `v1 > v0 || (v1 == v0 && i1 < i0)`.
 #[cube(launch_unchecked)]
 pub fn argmax_dev_kernel(
     logits: &[f32],
     out_id: &mut [u32],
+    out_val: &mut [f32],
     n: u32,
     half_block: u32,
+    init_neg_inf: f32,
     #[comptime] block_size: usize,
 ) {
     let tid = UNIT_POS_X;
     let tid_us = tid as usize;
-    let mut best_v = logits[0usize];
-    let mut best_i = 0u32;
+    let mut best_v = init_neg_inf;
+    let mut best_i = n;
     let mut i = tid;
     while i < n {
         let v = logits[i as usize];
-        if v > best_v {
+        if v > best_v || (v == best_v && i < best_i) {
             best_v = v;
             best_i = i;
         }
@@ -1366,9 +1390,10 @@ pub fn argmax_dev_kernel(
     while stride > 0u32 {
         if tid < stride {
             let v0 = sm_v[tid_us];
+            let i0 = sm_i[tid_us];
             let v1 = sm_v[tid_us + stride as usize];
-            if v1 > v0 {
-                let i1 = sm_i[tid_us + stride as usize];
+            let i1 = sm_i[tid_us + stride as usize];
+            if v1 > v0 || (v1 == v0 && i1 < i0) {
                 sm_v[tid_us] = v1;
                 sm_i[tid_us] = i1;
             }
@@ -1378,6 +1403,7 @@ pub fn argmax_dev_kernel(
     }
     if tid == 0u32 {
         out_id[0usize] = sm_i[0usize];
+        out_val[0usize] = sm_v[0usize];
     }
 }
 
@@ -2011,7 +2037,7 @@ pub fn gemm_q8_0_reg32x64_kernel(
     }
 }
 
-/// Zero-barrier, zero-LDS plane-cooperative F32 GEMV (`plane_sum`).
+/// Zero-barrier, zero-LDS plane-cooperative F32 GEMV (`plane_sum` outside guard for WGSL uniformity).
 #[cube(launch_unchecked)]
 pub fn gemv_f32_plane_kernel(
     x: &[f32],
@@ -2027,31 +2053,31 @@ pub fn gemv_f32_plane_kernel(
     let local_row = UNIT_POS_Y as usize;
     let lane = UNIT_POS_X;
     let col = CUBE_POS_X as usize * 4usize + local_row;
+    let mut acc = 0.0f32;
     if col < n_dim as usize {
         let wb = col * (k_dim as usize);
-        let mut acc = 0.0f32;
         let mut k = lane;
         while k < k_dim {
             let kus = k as usize;
             acc += x[kus] * w[wb + kus];
             k += plane_size;
         }
-        let sum = plane_sum(acc);
-        if lane == 0u32 {
-            let mut val = sum;
-            if has_bias != 0u32 {
-                val += bias[col];
-            }
-            if add_residual != 0u32 {
-                out[col] = out[col] + val;
-            } else {
-                out[col] = val;
-            }
+    }
+    let sum = plane_sum(acc);
+    if lane == 0u32 && col < n_dim as usize {
+        let mut val = sum;
+        if has_bias != 0u32 {
+            val += bias[col];
+        }
+        if add_residual != 0u32 {
+            out[col] = out[col] + val;
+        } else {
+            out[col] = val;
         }
     }
 }
 
-/// Zero-barrier, zero-LDS plane-cooperative packed-BF16 GEMV (`plane_sum`).
+/// Zero-barrier, zero-LDS plane-cooperative packed-BF16 GEMV (`plane_sum` outside guard for WGSL uniformity).
 #[cube(launch_unchecked)]
 pub fn gemv_bf16_plane_kernel(
     x: &[f32],
@@ -2067,10 +2093,10 @@ pub fn gemv_bf16_plane_kernel(
     let local_row = UNIT_POS_Y as usize;
     let lane = UNIT_POS_X;
     let col = CUBE_POS_X as usize * 4usize + local_row;
+    let mut acc = 0.0f32;
     if col < n_dim as usize {
         let k_pairs = k_dim / 2u32;
         let wb = col * (k_pairs as usize);
-        let mut acc = 0.0f32;
         let mut kp = lane;
         while kp < k_pairs {
             let pair = w_bf16[wb + kp as usize];
@@ -2080,22 +2106,22 @@ pub fn gemv_bf16_plane_kernel(
             acc += x[k0] * w0 + x[k0 + 1usize] * w1;
             kp += plane_size;
         }
-        let sum = plane_sum(acc);
-        if lane == 0u32 {
-            let mut val = sum;
-            if has_bias != 0u32 {
-                val += bias[col];
-            }
-            if add_residual != 0u32 {
-                out[col] = out[col] + val;
-            } else {
-                out[col] = val;
-            }
+    }
+    let sum = plane_sum(acc);
+    if lane == 0u32 && col < n_dim as usize {
+        let mut val = sum;
+        if has_bias != 0u32 {
+            val += bias[col];
+        }
+        if add_residual != 0u32 {
+            out[col] = out[col] + val;
+        } else {
+            out[col] = val;
         }
     }
 }
 
-/// Zero-barrier, zero-LDS plane-cooperative packed-Q8_0 GEMV (`plane_sum`).
+/// Zero-barrier, zero-LDS plane-cooperative packed-Q8_0 GEMV (`plane_sum` outside guard for WGSL uniformity).
 #[cube(launch_unchecked)]
 pub fn gemv_q8_0_plane_kernel(
     x: &[f32],
@@ -2112,12 +2138,12 @@ pub fn gemv_q8_0_plane_kernel(
     let local_row = UNIT_POS_Y as usize;
     let lane = UNIT_POS_X;
     let col = CUBE_POS_X as usize * 4usize + local_row;
+    let mut acc = 0.0f32;
     if col < n_dim as usize {
         let k_quads = k_dim / 4u32;
         let bpr = (k_dim / 32u32) as usize;
         let qb = col * (k_quads as usize);
         let sb = col * bpr;
-        let mut acc = 0.0f32;
         let mut kq = lane;
         while kq < k_quads {
             let kq_us = kq as usize;
@@ -2132,17 +2158,17 @@ pub fn gemv_q8_0_plane_kernel(
                 * (x[k0] * w0 + x[k0 + 1usize] * w1 + x[k0 + 2usize] * w2 + x[k0 + 3usize] * w3);
             kq += plane_size;
         }
-        let sum = plane_sum(acc);
-        if lane == 0u32 {
-            let mut val = sum;
-            if has_bias != 0u32 {
-                val += bias[col];
-            }
-            if add_residual != 0u32 {
-                out[col] = out[col] + val;
-            } else {
-                out[col] = val;
-            }
+    }
+    let sum = plane_sum(acc);
+    if lane == 0u32 && col < n_dim as usize {
+        let mut val = sum;
+        if has_bias != 0u32 {
+            val += bias[col];
+        }
+        if add_residual != 0u32 {
+            out[col] = out[col] + val;
+        } else {
+            out[col] = val;
         }
     }
 }
@@ -2308,6 +2334,9 @@ pub fn launch_flash_attention_dev(
     valid_kv: usize,
     scale: f32,
 ) {
+    if head_dim == 0 || head_dim > 256 {
+        panic!("flash_attention_gqa requires 1 <= head_dim <= 256 (got {head_dim})");
+    }
     let q_sz = q_len * n_heads * head_dim;
     let kv_sz = kv_len * n_kv_heads * head_dim;
     if let Some(ps) = fixed_plane_size(client) {
@@ -2385,7 +2414,12 @@ pub fn launch_linear_dev(
     };
     let add_r = u32::from(add_residual);
 
-    if rows == 1 {
+    // GEMV kernels only implement unscaled residual add (res_scale == 1.0); route
+    // scaled single-row residuals (e.g. 1-frame Macaron FFN res_scale = 0.5) to GEMM.
+    if rows == 0 || n == 0 || k == 0 {
+        return;
+    }
+    if rows == 1 && !(add_residual && res_scale != 1.0) {
         let cubes_x = n.div_ceil(GEMV_ROWS_PER_CUBE) as u32;
         let count = CubeCount::Static(cubes_x, 1, 1);
         if let Some(ps) = fixed_plane_size(client) {
@@ -2408,41 +2442,25 @@ pub fn launch_linear_dev(
                     );
                 },
                 GpuWeightKind::PackedF16(wh) => {
-                    if super::gpu_fast_gemm::supports_vec4_u32(client) && k.is_multiple_of(8) {
-                        unsafe {
-                            super::gpu_fast_gemm::gemv_f16_vec4_plane_kernel::launch_unchecked(
-                                client,
-                                count,
-                                dim,
-                                BufferArg::from_raw_parts(x.clone(), k),
-                                BufferArg::from_raw_parts(wh.clone(), n * k / 4),
-                                BufferArg::from_raw_parts(b_h, b_len),
-                                BufferArg::from_raw_parts(out.clone(), n),
-                                k as u32,
-                                n as u32,
-                                has_bias,
-                                add_r,
-                                ps,
-                            );
-                        }
-                    } else {
-                        // Safe fallback: upload guarantees % 8 == 0.
-                        unsafe {
-                            super::gpu_fast_gemm::gemv_f16_vec4_plane_kernel::launch_unchecked(
-                                client,
-                                count,
-                                dim,
-                                BufferArg::from_raw_parts(x.clone(), k),
-                                BufferArg::from_raw_parts(wh.clone(), n * k / 4),
-                                BufferArg::from_raw_parts(b_h, b_len),
-                                BufferArg::from_raw_parts(out.clone(), n),
-                                k as u32,
-                                n as u32,
-                                has_bias,
-                                add_r,
-                                ps,
-                            );
-                        }
+                    assert!(
+                        k.is_multiple_of(4),
+                        "PackedF16 GEMV requires k_dim % 4 == 0 (got {k})"
+                    );
+                    unsafe {
+                        super::gpu_fast_gemm::gemv_f16_vec4_plane_kernel::launch_unchecked(
+                            client,
+                            count,
+                            dim,
+                            BufferArg::from_raw_parts(x.clone(), k),
+                            BufferArg::from_raw_parts(wh.clone(), n * k / 4),
+                            BufferArg::from_raw_parts(b_h, b_len),
+                            BufferArg::from_raw_parts(out.clone(), n),
+                            k as u32,
+                            n as u32,
+                            has_bias,
+                            add_r,
+                            ps,
+                        );
                     }
                 }
                 GpuWeightKind::PackedBf16(wh) => {
@@ -2519,25 +2537,10 @@ pub fn launch_linear_dev(
                     add_r,
                 );
             },
-            GpuWeightKind::PackedF16(wh) => {
-                // Upload only selects PackedF16 when fixed_plane_size & vec4_u32 are available.
-                let ps = fixed_plane_size(client).unwrap_or(32);
-                unsafe {
-                    super::gpu_fast_gemm::gemv_f16_vec4_plane_kernel::launch_unchecked(
-                        client,
-                        count,
-                        CubeDim::new_2d(ps, GEMV_ROWS_PER_CUBE as u32),
-                        BufferArg::from_raw_parts(x.clone(), k),
-                        BufferArg::from_raw_parts(wh.clone(), n * k / 4),
-                        BufferArg::from_raw_parts(b_h, b_len),
-                        BufferArg::from_raw_parts(out.clone(), n),
-                        k as u32,
-                        n as u32,
-                        has_bias,
-                        add_r,
-                        ps,
-                    );
-                }
+            GpuWeightKind::PackedF16(_) => {
+                unreachable!(
+                    "GpuWeight::upload_with_policy only creates PackedF16 when fixed_plane_size is Some"
+                );
             }
             GpuWeightKind::PackedBf16(wh) => unsafe {
                 gemv_bf16_kernel::launch_unchecked(
@@ -2980,6 +2983,19 @@ impl GpuCohere2Session {
         decoder: &Cohere2Decoder,
         policy: GpuQuantPolicy,
     ) -> Result<Self> {
+        let ec = &encoder.config;
+        let dc = &decoder.config;
+        if ec.head_dim == 0 || ec.head_dim > 256 || dc.head_dim == 0 || dc.head_dim > 256 {
+            return Err(EngineError::InvalidInput(format!(
+                "GPU session requires 1 <= head_dim <= 256 (enc={}, dec={})",
+                ec.head_dim, dc.head_dim
+            )));
+        }
+        if dc.vocab_size == 0 || dc.max_length == 0 {
+            return Err(EngineError::InvalidInput(
+                "GPU session requires vocab_size > 0 and max_length > 0".into(),
+            ));
+        }
         let up_f32 = |v: &[f32]| client.create_from_slice(f32::as_bytes(v));
         let sub = &encoder.subsampler;
         let subsampler = GpuSubsampler {
@@ -3099,7 +3115,9 @@ impl GpuCohere2Session {
         t_in: usize,
         f_in: usize,
         valid_in: usize,
+        cancel: &CancelToken,
     ) -> Result<(Handle, usize, usize)> {
+        cancel.check()?;
         use crate::conformer::subsampling_step_len;
         let sub = &self.subsampler;
         let c = sub.channels;
@@ -3252,6 +3270,17 @@ impl GpuCohere2Session {
         tap_layers: &[usize],
         cancel: &CancelToken,
     ) -> Result<(Handle, Vec<(usize, Vec<f32>)>)> {
+        let expected = t_enc
+            .checked_mul(self.enc_hidden)
+            .ok_or_else(|| EngineError::InvalidInput("encoder input shape overflow".into()))?;
+        if t_enc == 0 || sub_out.len() != expected {
+            return Err(EngineError::InvalidInput(format!(
+                "run_encoder_dev input len {} != {t_enc} * {}",
+                sub_out.len(),
+                self.enc_hidden
+            )));
+        }
+        cancel.check()?;
         let h = self.client.create_from_slice(f32::as_bytes(sub_out));
         self.run_encoder_from_handle(h, t_enc, valid_enc, tap_layers, cancel)
     }
@@ -3265,15 +3294,37 @@ impl GpuCohere2Session {
         tap_layers: &[usize],
         cancel: &CancelToken,
     ) -> Result<(Handle, Vec<(usize, Vec<f32>)>)> {
+        if t_enc == 0 {
+            return Err(EngineError::InvalidInput(
+                "run_encoder_from_handle received t_enc == 0".into(),
+            ));
+        }
+        cancel.check()?;
         let h_dim = self.enc_hidden;
         let inter = self.enc_inter;
         let h_sz = t_enc * h_dim;
         let i_sz = t_enc * inter;
         let f32_b = std::mem::size_of::<f32>();
 
+        let needs_ffn_scratch = t_enc == 1
+            || self.enc_layers.iter().any(|l| {
+                !matches!(
+                    (&l.ffn1_gate.kind, &l.ffn1_up.kind),
+                    (GpuWeightKind::PackedF16(_), GpuWeightKind::PackedF16(_))
+                ) || !matches!(
+                    (&l.ffn2_gate.kind, &l.ffn2_up.kind),
+                    (GpuWeightKind::PackedF16(_), GpuWeightKind::PackedF16(_))
+                )
+            });
         let u = self.client.empty(h_sz * f32_b);
-        let g = self.client.empty(i_sz * f32_b);
-        let v_ff = self.client.empty(i_sz * f32_b);
+        let (g, v_ff) = if needs_ffn_scratch {
+            (
+                self.client.empty(i_sz * f32_b),
+                self.client.empty(i_sz * f32_b),
+            )
+        } else {
+            (self.zero_bias.clone(), self.zero_bias.clone())
+        };
         let act = self.client.empty(i_sz * f32_b);
         let q = self.client.empty(h_sz * f32_b);
         let k = self.client.empty(h_sz * f32_b);
@@ -3563,17 +3614,14 @@ impl GpuCohere2Session {
         // Read back only requested alignment taps (if any).
         let mut tapped = Vec::with_capacity(tapped_handles.len());
         for (li, th) in tapped_handles {
-            let bytes = self.client.read_one(th).map_err(|e| EngineError::Backend {
-                backend: self.device_name.clone(),
-                message: format!("tap readback failed: {e:?}"),
-            })?;
-            tapped.push((li, f32::from_bytes(&bytes)[..h_sz].to_vec()));
+            cancel.check()?;
+            tapped.push((li, self.read_f32(th, h_sz)?));
         }
         Ok((enc_proj, tapped))
     }
 
     /// Runs the complete autoregressive decoder purely on GPU, reading back ONLY
-    /// **4 bytes (`u32`) per generated token**!
+    /// **8 bytes (`best_id: u32, best_val: f32`) per generated token**!
     pub fn decode_greedy_dev(
         &self,
         enc_proj: &Handle,
@@ -3591,11 +3639,37 @@ impl GpuCohere2Session {
         let inter = self.dec_inter;
         let vocab = self.dec_vocab;
         let max_len = self.dec_max_len;
+        if prompt_ids.is_empty() || t_enc == 0 {
+            return Err(EngineError::InvalidInput(
+                "GPU decoder received empty prompt or encoder output".into(),
+            ));
+        }
+        if prompt_ids.len() > max_len {
+            return Err(EngineError::InvalidInput(format!(
+                "prompt length {} exceeds decoder max_length {max_len}",
+                prompt_ids.len()
+            )));
+        }
+        if vocab == 0 {
+            return Err(EngineError::InvalidInput(
+                "GPU decoder vocabulary size must be > 0".into(),
+            ));
+        }
+        let mut prompt_u32 = Vec::with_capacity(prompt_ids.len());
+        for &id in prompt_ids {
+            if id < 0 || id as usize >= vocab {
+                return Err(EngineError::InvalidInput(format!(
+                    "token id {id} out of range (vocab {vocab})"
+                )));
+            }
+            prompt_u32.push(id as u32);
+        }
         let f32_b = std::mem::size_of::<f32>();
         let scale = 1.0 / (hd as f32).sqrt();
         const QK_BLOCK: usize = 64;
 
         // 1. Precompute cross-attention K (after k_norm) and V on GPU once!
+        let ck_raw = self.client.empty(t_enc * h_dec * f32_b);
         let mut cross_kv: Vec<(Handle, Handle)> = Vec::with_capacity(self.dec_layers.len());
         for l in &self.dec_layers {
             cancel.check()?;
@@ -3606,14 +3680,15 @@ impl GpuCohere2Session {
                 enc_proj,
                 t_enc,
                 &l.cross_k,
-                &ck,
+                &ck_raw,
                 &self.zero_bias,
                 false,
                 1.0,
             );
+            // Non-aliased RMSNorm (safe on CUDA/HIP/ROCm __restrict__ pointers).
             launch_rmsnorm_dev(
                 &self.client,
-                &ck,
+                &ck_raw,
                 &l.cross_k_norm,
                 &ck,
                 t_enc * nh,
@@ -3654,9 +3729,11 @@ impl GpuCohere2Session {
         let g = self.client.empty(max_l * inter * f32_b);
         let fup = self.client.empty(max_l * inter * f32_b);
         let fact = self.client.empty(max_l * inter * f32_b);
+        let last_raw = self.client.empty(h_dec * f32_b);
         let last_n = self.client.empty(h_dec * f32_b);
         let logits = self.client.empty(vocab * f32_b);
         let out_id_h = self.client.empty(std::mem::size_of::<u32>());
+        let out_val_h = self.client.empty(std::mem::size_of::<f32>());
 
         let run_step = |ids_opt: Option<&[u32]>, pos_offset: usize| -> Result<u32> {
             let (ids_h, l) = match ids_opt {
@@ -3710,12 +3787,18 @@ impl GpuCohere2Session {
                         h_dec as u32,
                     );
                 },
-                GpuWeightKind::F32(_) => {
-                    return Err(EngineError::Backend {
-                        backend: self.device_name.clone(),
-                        message: "GPU decoder expects F16/BF16/Q8_0 tied embedding".into(),
-                    });
-                }
+                GpuWeightKind::F32(embed_f32) => unsafe {
+                    embed_lookup_f32_dev_kernel::launch_unchecked(
+                        &self.client,
+                        emb_cnt,
+                        CubeDim::new_1d(ELEMWISE_BLOCK as u32),
+                        BufferArg::from_raw_parts(embed_f32.clone(), vocab * h_dec),
+                        BufferArg::from_raw_parts(ids_h, l),
+                        BufferArg::from_raw_parts(dh.clone(), l * h_dec),
+                        (l * h_dec) as u32,
+                        h_dec as u32,
+                    );
+                },
             }
 
             let s_tot = pos_offset + l;
@@ -3834,7 +3917,7 @@ impl GpuCohere2Session {
                     1.0,
                 );
 
-                // Cross-Attention
+                // Cross-Attention (write normed cross-Q into `u` to avoid aliasing `q`)
                 launch_rmsnorm_dev(
                     &self.client,
                     &dh,
@@ -3858,14 +3941,14 @@ impl GpuCohere2Session {
                     &self.client,
                     &q,
                     &dl.cross_q_norm,
-                    &q,
+                    &u,
                     l * nh,
                     hd,
                     self.dec_eps,
                 );
                 launch_flash_attention_dev(
                     &self.client,
-                    &q,
+                    &u,
                     &cross_kv[li].0,
                     &cross_kv[li].1,
                     &attn,
@@ -3938,7 +4021,6 @@ impl GpuCohere2Session {
                     self.dec_eps,
                 );
             } else {
-                // Extract last row via small slice-copy kernel
                 unsafe {
                     embed_copy_row_kernel::launch_unchecked(
                         &self.client,
@@ -3949,14 +4031,15 @@ impl GpuCohere2Session {
                         ),
                         CubeDim::new_1d(ELEMWISE_BLOCK as u32),
                         BufferArg::from_raw_parts(dh.clone(), l * h_dec),
-                        BufferArg::from_raw_parts(last_n.clone(), h_dec),
+                        BufferArg::from_raw_parts(last_raw.clone(), h_dec),
                         last_src_off as u32,
                         h_dec as u32,
                     );
                 }
+                // Non-aliased RMSNorm (safe on CUDA/HIP/ROCm __restrict__ pointers).
                 launch_rmsnorm_dev(
                     &self.client,
-                    &last_n,
+                    &last_raw,
                     &self.dec_final_norm,
                     &last_n,
                     1,
@@ -3982,22 +4065,44 @@ impl GpuCohere2Session {
                     CubeDim::new_1d(AM_BLOCK as u32),
                     BufferArg::from_raw_parts(logits.clone(), vocab),
                     BufferArg::from_raw_parts(out_id_h.clone(), 1),
+                    BufferArg::from_raw_parts(out_val_h.clone(), 1),
                     vocab as u32,
                     (AM_BLOCK / 2) as u32,
+                    f32::NEG_INFINITY,
                     AM_BLOCK,
                 );
             }
-            let bytes =
-                self.client
-                    .read_one(out_id_h.clone())
-                    .map_err(|e| EngineError::Backend {
-                        backend: self.device_name.clone(),
-                        message: format!("argmax readback failed: {e:?}"),
-                    })?;
-            Ok(u32::from_bytes(&bytes)[0])
+            let both = self
+                .client
+                .read(vec![out_id_h.clone(), out_val_h.clone()])
+                .map_err(|e| EngineError::Backend {
+                    backend: self.device_name.clone(),
+                    message: format!("argmax readback failed: {e:?}"),
+                })?;
+            if both.len() != 2 {
+                return Err(EngineError::Backend {
+                    backend: self.device_name.clone(),
+                    message: "argmax readback returned unexpected buffer count".into(),
+                });
+            }
+            let val_slice = f32::from_bytes(&both[1]);
+            if val_slice.is_empty() || !val_slice[0].is_finite() {
+                return Err(EngineError::Backend {
+                    backend: self.device_name.clone(),
+                    message: "decoder produced non-finite logits".into(),
+                });
+            }
+            let id_slice = u32::from_bytes(&both[0]);
+            if id_slice.is_empty() || id_slice[0] as usize >= vocab {
+                return Err(EngineError::Backend {
+                    backend: self.device_name.clone(),
+                    message: "decoder argmax returned invalid token id".into(),
+                });
+            }
+            Ok(id_slice[0])
         };
 
-        let prompt_u32: Vec<u32> = prompt_ids.iter().map(|&id| id as u32).collect();
+        cancel.check()?;
         let mut nxt = run_step(Some(&prompt_u32), 0)?;
         let mut generated = Vec::new();
         let mut pos = prompt_ids.len();
@@ -4026,7 +4131,17 @@ impl GpuCohere2Session {
                 backend: self.device_name.clone(),
                 message: format!("GPU readback failed: {e:?}"),
             })?;
-        Ok(f32::from_bytes(&bytes)[..len].to_vec())
+        let data = f32::from_bytes(&bytes);
+        if data.len() < len {
+            return Err(EngineError::Backend {
+                backend: self.device_name.clone(),
+                message: format!(
+                    "GPU readback truncated: got {} floats, expected {len}",
+                    data.len()
+                ),
+            });
+        }
+        Ok(data[..len].to_vec())
     }
 }
 

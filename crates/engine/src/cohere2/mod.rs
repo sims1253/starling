@@ -583,6 +583,7 @@ fn assemble_model<'a>(
     get_view: &dyn Fn(&str) -> Result<(TensorView<'a>, bool)>,
     backend: Arc<dyn ComputeBackend>,
     quant_policy: GpuQuantPolicy,
+    allow_cpu_fallback: bool,
 ) -> Result<Cohere2Model> {
     validate_config(&config)?;
     let ec = &config.encoder;
@@ -769,18 +770,40 @@ fn assemble_model<'a>(
         feature = "rocm",
         feature = "cubecl-cpu"
     ))]
-    let gpu_session = if let Some(client) = backend.cubecl_client() {
-        Some(GpuCohere2Session::upload(
+    let (gpu_session, backend) = if let Some(client) = backend.cubecl_client() {
+        match GpuCohere2Session::upload(
             client.clone(),
             backend.device_name().to_owned(),
             &encoder,
             &projector,
             &decoder,
             quant_policy,
-        )?)
+        ) {
+            Ok(s) => (Some(s), backend),
+            Err(e) if allow_cpu_fallback => {
+                eprintln!(
+                    "starling-engine: GPU session upload failed ({e}); falling back to CPU SIMD"
+                );
+                (
+                    None,
+                    Arc::new(crate::backend::CpuSimdBackend::new()) as Arc<dyn ComputeBackend>,
+                )
+            }
+            Err(e) => return Err(e),
+        }
     } else {
-        None
+        (None, backend)
     };
+
+    #[cfg(not(any(
+        feature = "wgpu",
+        feature = "vulkan",
+        feature = "metal",
+        feature = "cuda",
+        feature = "rocm",
+        feature = "cubecl-cpu"
+    )))]
+    let _ = (quant_policy, allow_cpu_fallback);
 
     Ok(Cohere2Model {
         config,
@@ -949,6 +972,7 @@ impl Cohere2Model {
             align: ac,
             tokens: tc,
         };
+        let is_auto = backend.is_none();
         let backend = backend.unwrap_or_else(default_backend);
         assemble_model(
             config,
@@ -958,6 +982,7 @@ impl Cohere2Model {
             &|name| Ok((g.get_tensor_view(name)?, false)),
             backend,
             quant_policy,
+            is_auto,
         )
     }
 
@@ -1142,6 +1167,7 @@ impl Cohere2Model {
             align: ac,
             tokens: tc,
         };
+        let is_auto = backend.is_none();
         let backend = backend.unwrap_or_else(default_backend);
         assemble_model(
             config,
@@ -1151,6 +1177,7 @@ impl Cohere2Model {
             &|name| adapter.get_view(name),
             backend,
             quant_policy,
+            is_auto,
         )
     }
 
@@ -1183,7 +1210,11 @@ impl Cohere2Model {
         pref: BackendPreference,
         quant_policy: GpuQuantPolicy,
     ) -> Result<Self> {
-        Self::load_gguf_inner(path, Some(resolve_backend(pref)?), quant_policy)
+        if pref == BackendPreference::Auto {
+            Self::load_gguf_inner(path, None, quant_policy)
+        } else {
+            Self::load_gguf_inner(path, Some(resolve_backend(pref)?), quant_policy)
+        }
     }
 
     /// Loads a HuggingFace `CohereLabs/cohere-transcribe-2.0*` snapshot using a
@@ -1202,7 +1233,11 @@ impl Cohere2Model {
         pref: BackendPreference,
         quant_policy: GpuQuantPolicy,
     ) -> Result<Self> {
-        Self::load_hf_snapshot_inner(dir, Some(resolve_backend(pref)?), quant_policy)
+        if pref == BackendPreference::Auto {
+            Self::load_hf_snapshot_inner(dir, None, quant_policy)
+        } else {
+            Self::load_hf_snapshot_inner(dir, Some(resolve_backend(pref)?), quant_policy)
+        }
     }
 
     /// Returns the active [`GpuQuantPolicy`] when running on a device-resident GPU session.
@@ -1247,18 +1282,21 @@ impl Cohere2Model {
         tapped: &[(usize, Vec<f32>)],
         cancel: &CancelToken,
     ) -> Result<(Option<Vec<f32>>, Option<Vec<f32>>)> {
+        // Run host-resident alignment heads on CPU SIMD to avoid wasteful per-op
+        // H2D/D2H GPU round-trips (e.g. 4x SiLU round-trips inside WordBoundaryHead).
+        let cpu = crate::backend::CpuSimdBackend::new();
         let mut ctc_logits = None;
         let mut boundary_logits = None;
         if let Some(ref heads) = self.alignment {
             for (layer_idx, hidden) in tapped {
                 if *layer_idx == self.config.align.word_timestamp_layer {
                     let mut ctc = vec![0.0f32; t_enc * heads.ctc.out_features()];
-                    self.backend.linear(hidden, t_enc, &heads.ctc, &mut ctc)?;
+                    cpu.linear(hidden, t_enc, &heads.ctc, &mut ctc)?;
                     ctc_logits = Some(ctc);
                 }
                 if *layer_idx == self.config.align.word_boundary_layer {
                     boundary_logits = Some(heads.boundary.forward(
-                        self.backend.as_ref(),
+                        &cpu,
                         &self.config.align,
                         self.config.encoder.subsampling_factor,
                         hidden,
@@ -1289,8 +1327,35 @@ impl Cohere2Model {
         } else {
             Vec::new()
         };
+        #[cfg(any(
+            feature = "wgpu",
+            feature = "vulkan",
+            feature = "metal",
+            feature = "cuda",
+            feature = "rocm",
+            feature = "cubecl-cpu"
+        ))]
+        if let Some(ref gpu) = self.gpu_session {
+            let (sub_h, t_enc, valid_enc) = gpu.run_subsampler_dev(
+                &mel.data,
+                mel.n_frames,
+                self.config.encoder.n_mels,
+                mel.valid_frames,
+                cancel,
+            )?;
+            let (enc_proj_h, tapped) =
+                gpu.run_encoder_from_handle(sub_h, t_enc, valid_enc, &taps, cancel)?;
+            let proj = gpu.read_f32(enc_proj_h, t_enc * self.projector.out_features())?;
+            let (ctc_logits, boundary_logits) = if do_align {
+                self.run_alignment_heads(mel, t_enc, &tapped, cancel)?
+            } else {
+                (None, None)
+            };
+            return Ok((proj, t_enc, valid_enc, ctc_logits, boundary_logits));
+        }
+        let cpu = crate::backend::CpuSimdBackend::new();
         let enc = self.encoder.forward(
-            self.backend.as_ref(),
+            &cpu,
             &mel.data,
             mel.n_frames,
             mel.valid_frames,
@@ -1298,8 +1363,7 @@ impl Cohere2Model {
             cancel,
         )?;
         let mut proj = vec![0.0f32; enc.n_frames * self.projector.out_features()];
-        self.backend
-            .linear(&enc.hidden, enc.n_frames, &self.projector, &mut proj)?;
+        cpu.linear(&enc.hidden, enc.n_frames, &self.projector, &mut proj)?;
 
         let mut ctc_logits = None;
         let mut boundary_logits = None;
@@ -1307,13 +1371,12 @@ impl Cohere2Model {
             for (layer_idx, hidden) in &enc.tapped {
                 if *layer_idx == self.config.align.word_timestamp_layer {
                     let mut ctc = vec![0.0f32; enc.n_frames * heads.ctc.out_features()];
-                    self.backend
-                        .linear(hidden, enc.n_frames, &heads.ctc, &mut ctc)?;
+                    cpu.linear(hidden, enc.n_frames, &heads.ctc, &mut ctc)?;
                     ctc_logits = Some(ctc);
                 }
                 if *layer_idx == self.config.align.word_boundary_layer {
                     boundary_logits = Some(heads.boundary.forward(
-                        self.backend.as_ref(),
+                        &cpu,
                         &self.config.align,
                         self.config.encoder.subsampling_factor,
                         hidden,
@@ -1372,7 +1435,14 @@ impl AsrProvider for Cohere2Model {
         let mut all_words: Vec<WordSpan> = Vec::new();
         let mut alignment_ok = options.word_timestamps && self.alignment.is_some();
 
-        let _profile = std::env::var_os("STARLING_PROFILE").is_some();
+        let _profile = std::env::var("STARLING_PROFILE")
+            .map(|v| {
+                !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "" | "0" | "false" | "no"
+                )
+            })
+            .unwrap_or(false);
         for (start_s, end_s) in chunks {
             let chunk_pcm = &pcm[start_s..end_s];
             if chunk_pcm.len() < self.config.frontend.hop_length {
@@ -1410,6 +1480,7 @@ impl AsrProvider for Cohere2Model {
                         mel.n_frames,
                         self.config.encoder.n_mels,
                         mel.valid_frames,
+                        cancel,
                     )?;
                     if _profile {
                         let _ = cubecl::future::block_on(gpu.client().sync());

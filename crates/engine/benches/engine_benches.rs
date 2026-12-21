@@ -257,9 +257,27 @@ fn main() {
             );
             let zero_bias =
                 client.create_from_slice(cubecl::prelude::CubeElement::as_bytes(&[0.0f32]));
-            let gw_f32 = GpuWeight::upload(client, &w_enc_f32).unwrap();
-            let gw_bf16 = GpuWeight::upload(client, &w_enc_bf16).unwrap();
-            let gw_q8 = GpuWeight::upload(client, &w_enc_q8).unwrap();
+            let gw_f32 = GpuWeight::upload_with_policy(
+                client,
+                &w_enc_f32,
+                starling_engine::GpuQuantPolicy::Bf16,
+                false,
+            )
+            .unwrap();
+            let gw_bf16 = GpuWeight::upload_with_policy(
+                client,
+                &w_enc_bf16,
+                starling_engine::GpuQuantPolicy::Bf16,
+                false,
+            )
+            .unwrap();
+            let gw_q8 = GpuWeight::upload_with_policy(
+                client,
+                &w_enc_q8,
+                starling_engine::GpuQuantPolicy::AllQ8_0,
+                false,
+            )
+            .unwrap();
             let x_h = client.create_from_slice(cubecl::prelude::CubeElement::as_bytes(&x_enc));
             let y_h = client.empty(100 * 2304 * 4);
 
@@ -307,12 +325,31 @@ fn main() {
             );
 
             // Resident GEMV (lm_head 1x1024 -> 16384)
-            let glm_f32 = GpuWeight::upload(client, &w_lm_f32).unwrap();
-            let glm_bf16 = GpuWeight::upload(client, &w_lm_bf16).unwrap();
-            let glm_q8 = GpuWeight::upload(client, &w_lm_q8).unwrap();
+            let glm_f32 = GpuWeight::upload_with_policy(
+                client,
+                &w_lm_f32,
+                starling_engine::GpuQuantPolicy::Bf16,
+                false,
+            )
+            .unwrap();
+            let glm_bf16 = GpuWeight::upload_with_policy(
+                client,
+                &w_lm_bf16,
+                starling_engine::GpuQuantPolicy::Bf16,
+                false,
+            )
+            .unwrap();
+            let glm_q8 = GpuWeight::upload_with_policy(
+                client,
+                &w_lm_q8,
+                starling_engine::GpuQuantPolicy::AllQ8_0,
+                false,
+            )
+            .unwrap();
             let xd_h = client.create_from_slice(cubecl::prelude::CubeElement::as_bytes(&x_dec));
             let yd_h = client.empty(16384 * 4);
             let id_h = client.empty(4);
+            let val_h = client.empty(4);
             bench_gpu_resident(
                 "gpu res gemv_f32 lm_head (1x1024->16384)",
                 client,
@@ -347,8 +384,10 @@ fn main() {
                     cubecl::prelude::CubeDim::new_1d(256),
                     cubecl::prelude::BufferArg::from_raw_parts(yd_h.clone(), 16384),
                     cubecl::prelude::BufferArg::from_raw_parts(id_h.clone(), 1),
+                    cubecl::prelude::BufferArg::from_raw_parts(val_h.clone(), 1),
                     16384u32,
                     128u32,
+                    f32::NEG_INFINITY,
                     256usize,
                 );
             });

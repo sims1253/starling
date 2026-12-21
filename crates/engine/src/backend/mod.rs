@@ -104,17 +104,27 @@ impl GpuQuantPolicy {
     /// Reads `STARLING_GPU_QUANT` (falling back to legacy `STARLING_GPU_ALL_Q8`,
     /// `STARLING_GPU_Q8`, or `STARLING_GPU_NO_F16`) if set, else [`Self::default`].
     pub fn from_env() -> Result<Self> {
+        let is_truthy = |name: &str| {
+            std::env::var(name)
+                .map(|v| {
+                    !matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "" | "0" | "false" | "no"
+                    )
+                })
+                .unwrap_or(false)
+        };
         if let Ok(v) = std::env::var("STARLING_GPU_QUANT") {
             return Self::parse(&v);
         }
-        if std::env::var_os("STARLING_GPU_ALL_Q8").is_some() {
+        if is_truthy("STARLING_GPU_ALL_Q8") {
             return Ok(Self::AllQ8_0);
         }
-        if std::env::var_os("STARLING_GPU_Q8").is_some() {
-            return Ok(Self::HybridF16EncQ8Dec);
-        }
-        if std::env::var_os("STARLING_GPU_NO_F16").is_some() {
+        if is_truthy("STARLING_GPU_NO_F16") {
             return Ok(Self::Bf16);
+        }
+        if is_truthy("STARLING_GPU_Q8") {
+            return Ok(Self::HybridF16EncQ8Dec);
         }
         Ok(Self::default())
     }
@@ -135,7 +145,7 @@ impl BackendPreference {
             "rocm" | "hip" => Ok(Self::Specific(BackendKind::CubeclRocm)),
             "cubecl-cpu" => Ok(Self::Specific(BackendKind::CubeclCpu)),
             other => Err(EngineError::InvalidInput(format!(
-                "unknown backend preference {other:?} (expected auto|cpu|gpu|wgpu|vulkan|metal|cuda|rocm)"
+                "unknown backend preference {other:?} (expected auto|cpu|gpu|wgpu|vulkan|metal|cuda|rocm|cubecl-cpu)"
             ))),
         }
     }
