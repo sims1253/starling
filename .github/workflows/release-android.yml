@@ -264,13 +264,18 @@ jobs:
             done
             test -f "$unpacked/lib/arm64-v8a/libstarling_jni.so"
             "$objdump" -d "$unpacked/lib/arm64-v8a/libstarling_jni.so" > "$unpacked/libstarling_jni.dis"
+            fmla="$(grep -cP '\tfmla\s' "$unpacked/libstarling_jni.dis" || true)"
             sdot="$(grep -cP '\tsdot\s' "$unpacked/libstarling_jni.dis" || true)"
             smmla="$(grep -cP '\tsmmla\s' "$unpacked/libstarling_jni.dis" || true)"
-            echo "variant '${suffix:-standard}' ($arch): $sdot sdot, $smmla smmla instructions"
-            if [ "$sdot" -eq 0 ] \
+            echo "variant '${suffix:-standard}' ($arch): $fmla fmla, $sdot sdot, $smmla smmla instructions"
+            # Pure-Rust aarch64 kernels emit NEON FMA (`fmla`), not `sdot`
+            # (which came from ggml's hand-written int8 dot-product kernels).
+            # Verify NEON vectorization is present and `smmla` stays absent
+            # unless the variant explicitly enables +i8mm.
+            if [ "$fmla" -eq 0 ] \
                 || { [ "$want_smmla" = yes ] && [ "$smmla" -eq 0 ]; } \
                 || { [ "$want_smmla" = no ] && [ "$smmla" -ne 0 ]; }; then
-              echo "::error::variant '${suffix:-standard}' failed ISA verification for $arch (sdot=$sdot, smmla=$smmla)"
+              echo "::error::variant '${suffix:-standard}' failed ISA verification for $arch (fmla=$fmla, sdot=$sdot, smmla=$smmla)"
               exit 1
             fi
             mv "$built" "dist/starling-mobile-${VERSION_NAME}${suffix}.apk"

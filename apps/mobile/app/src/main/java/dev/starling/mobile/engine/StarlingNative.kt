@@ -26,7 +26,11 @@ object StarlingNative {
     /** Mono float32 samples in [-1, 1] at [sampleRate] Hz; null on failure. */
     external fun transcribe(handle: Long, samples: FloatArray, sampleRate: Int): String?
 
-    /** Polled by the engine during [transcribeCancellable] / [transcribeWithOptions]. */
+    /**
+     * Polled from a background watcher thread every 25 ms during
+     * [transcribeCancellable] / [transcribeWithOptions]. Implementations must
+     * be thread-safe and lock-free (must not acquire locks held by the caller).
+     */
     fun interface Cancel {
         /** True asks the call in progress to stop. */
         fun requested(): Boolean

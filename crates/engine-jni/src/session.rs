@@ -556,15 +556,21 @@ impl EngineHandle {
         let audio_ms = (samples.len() as f64 / expected_sr as f64) * 1000.0;
         let t0 = Instant::now();
 
-        let run_once = |model: &Cohere2Model| -> Result<starling_engine::Transcript, EngineError> {
+        enum RunError {
+            Engine(EngineError),
+            Panic(String),
+        }
+
+        let run_once = |model: &Cohere2Model| -> Result<starling_engine::Transcript, RunError> {
             match catch_unwind(AssertUnwindSafe(|| {
                 model.transcribe(samples, &opts, &cancel)
             })) {
-                Ok(r) => r,
-                Err(p) => Err(EngineError::Backend {
-                    backend: model.active_device_name().to_owned(),
-                    message: format!("panic during transcription: {}", format_panic_payload(p)),
-                }),
+                Ok(Ok(t)) => Ok(t),
+                Ok(Err(e)) => Err(RunError::Engine(e)),
+                Err(p) => Err(RunError::Panic(format!(
+                    "internal engine panic during transcription: {}",
+                    format_panic_payload(p)
+                ))),
             }
         };
 
@@ -578,7 +584,7 @@ impl EngineHandle {
 
         let transcript = match first_result {
             Ok(t) => t,
-            Err(EngineError::Cancelled) => {
+            Err(RunError::Engine(EngineError::Cancelled)) => {
                 state.last_error = Some(CANCELLED_ERROR.to_owned());
                 state.telemetry.cancelled_count += 1;
                 return Err(CANCELLED_ERROR.to_owned());
@@ -588,7 +594,9 @@ impl EngineHandle {
                 state.telemetry.cancelled_count += 1;
                 return Err(CANCELLED_ERROR.to_owned());
             }
-            Err(err @ EngineError::Backend { .. }) if was_gpu && state.allow_cpu_fallback => {
+            Err(RunError::Engine(err @ EngineError::Backend { .. }))
+                if was_gpu && state.allow_cpu_fallback =>
+            {
                 let reason = format!("GPU driver failure during transcription: {err}");
                 mark_gpu_wedged(reason.clone());
                 // Drop GPU model inside catch_unwind BEFORE loading CPU model to
@@ -616,28 +624,45 @@ impl EngineHandle {
                 self.update_description(format_description(&cpu_model, true));
                 state.model = Some(cpu_model);
 
+                if cancel.is_cancelled() {
+                    state.last_error = Some(CANCELLED_ERROR.to_owned());
+                    state.telemetry.cancelled_count += 1;
+                    return Err(CANCELLED_ERROR.to_owned());
+                }
+
                 match run_once(state.model.as_ref().expect("just loaded")) {
                     Ok(t) => t,
-                    Err(EngineError::Cancelled) => {
+                    Err(RunError::Engine(EngineError::Cancelled)) => {
                         state.last_error = Some(CANCELLED_ERROR.to_owned());
                         state.telemetry.cancelled_count += 1;
                         return Err(CANCELLED_ERROR.to_owned());
                     }
-                    Err(cpu_err) => {
+                    Err(RunError::Engine(cpu_err)) => {
                         let msg = format!("CPU fallback transcription failed: {cpu_err}");
                         state.last_error = Some(msg.clone());
                         return Err(msg);
                     }
+                    Err(RunError::Panic(msg)) => {
+                        let full = format!("CPU fallback {msg}");
+                        state.last_error = Some(full.clone());
+                        return Err(full);
+                    }
                 }
             }
-            Err(err @ EngineError::Backend { .. }) if was_gpu => {
+            Err(RunError::Engine(err @ EngineError::Backend { .. })) if was_gpu => {
                 let msg = format!("GPU driver failure: {err}");
                 mark_gpu_wedged(msg.clone());
                 state.last_error = Some(msg.clone());
                 return Err(msg);
             }
-            Err(err) => {
+            Err(RunError::Engine(err)) => {
                 let msg = err.to_string();
+                state.last_error = Some(msg.clone());
+                return Err(msg);
+            }
+            Err(RunError::Panic(msg)) => {
+                // Keep internal panics distinct from GPU driver failures so a logic
+                // bug never poisons GPU_WEDGED or trips ModelLifetime.DriverFailed.
                 state.last_error = Some(msg.clone());
                 return Err(msg);
             }
