@@ -214,23 +214,17 @@ function history(h: H, m: State, s: Snapshot) {
         .class('sr')
         .attr('role', 'status')
         .children(items.length + ' dictations'),
-      r && r.total > 10
+      r && (r.offset > 0 || r.total > r.history.length)
         ? h.div
             .class('row')
             .children(
-              button(
-                h,
-                'Newer',
-                request({ _tag: 'History', offset: Math.max(0, r.offset - 10) }),
-                '',
-                !r.offset,
-              ),
+              button(h, 'Newer', request({ _tag: 'History', direction: 'newer' }), '', !r.offset),
               button(
                 h,
                 'Older',
-                request({ _tag: 'History', offset: r.offset + 10 }),
+                request({ _tag: 'History', direction: 'older' }),
                 '',
-                r.offset + 10 >= r.total,
+                r.offset + Math.max(1, r.history.length) >= r.total,
               ),
             )
         : null,

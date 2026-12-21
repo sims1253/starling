@@ -118,7 +118,23 @@ test(
               activeModelId: model.id,
             })
           case 'list_history':
-            return reply({ type: 'history', takes: [take], total: 1, offset: 0 })
+            // The resident byte budget can end a page before the requested limit.
+            assert.ok(command.offset < 3)
+            return reply({
+              type: 'history',
+              total: 3,
+              offset: command.offset,
+              takes: [
+                command.offset === 0
+                  ? take
+                  : {
+                      ...take,
+                      id: String(command.offset),
+                      rawText: 'Older take ' + command.offset,
+                      versions: [],
+                    },
+              ],
+            })
           case 'reprocess_take':
             assert.deepEqual(command, {
               type: 'reprocess_take',
@@ -176,6 +192,14 @@ test(
       const page = await app.firstWindow()
       page.setDefaultTimeout(5000)
       const click = (name) => page.getByRole('button', { name, exact: true }).click()
+      await click('Older')
+      await page.locator('.transcript').filter({ hasText: 'Older take 1' }).waitFor()
+      await click('Older')
+      await page.locator('.transcript').filter({ hasText: 'Older take 2' }).waitFor()
+      await click('Newer')
+      await page.locator('.transcript').filter({ hasText: 'Older take 1' }).waitFor()
+      await click('Newer')
+      await page.locator('.transcript').filter({ hasText: 'First draft.' }).waitFor()
       await click('Process again')
       await page.locator('.transcript').filter({ hasText: 'Revised draft.' }).waitFor()
       await click('Raw')

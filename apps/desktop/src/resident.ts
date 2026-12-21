@@ -67,6 +67,8 @@ export const makeResident = Effect.fn(function* (
   let session = new AbortController()
   // The subscription orders state changes. A delayed control reply must
   // never rewind a newer event or a subsequent connection's snapshot.
+  // The byte budget can split pages early. Remember the actual boundaries.
+  const newer: number[] = []
   let historyRead = 0,
     modelRead = 0,
     dictionaryRead = 0
@@ -91,8 +93,12 @@ export const makeResident = Effect.fn(function* (
         if (dictionary === dictionaryRead) change({ words: reply.entries })
         return 'Dictionary updated.'
       case 'history':
-        if (history === historyRead)
+        if (history === historyRead) {
+          const { offset } = current()
+          if (reply.offset > offset) newer.push(offset)
+          if (reply.offset < offset) newer.pop()
           project({ history: reply.takes, total: reply.total, offset: reply.offset })
+        }
         return ''
       case 'models':
         if (models === modelRead) project({ models: reply.models })
@@ -199,6 +205,7 @@ export const makeResident = Effect.fn(function* (
           {
             ready: ({ status: s }) => {
               launchError = undefined
+              newer.length = 0
               status(s, true)
               if (s.engineBackend !== undefined) {
                 refreshHistory()
@@ -274,8 +281,12 @@ export const makeResident = Effect.fn(function* (
         return { type: intent.action, modelId: intent.modelId }
       case 'Load':
         return { type: intent.enabled ? 'load_model' : 'unload_model' }
-      case 'History':
-        return { type: 'list_history', offset: intent.offset, limit: pageSize }
+      case 'History': {
+        const { offset, history, total } = current()
+        const next = intent.direction === 'newer' ? newer.at(-1) : offset + Math.max(1, history.length)
+        if (next === undefined || (intent.direction === 'older' && next >= total)) return ''
+        return { type: 'list_history', offset: next, limit: pageSize }
+      }
       case 'Reprocess':
         return {
           type: 'reprocess_take',

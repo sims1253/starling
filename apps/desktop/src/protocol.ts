@@ -69,7 +69,7 @@ export const Intent = S.TaggedUnion({
   Register: { modelId: short, directory: S.Boolean },
   Catalog: { action: S.Literals(['select_model', 'install_model', 'delete_model']), modelId: short },
   Load: { enabled: S.Boolean },
-  History: { offset: S.Int.check(S.isGreaterThanOrEqualTo(0)) },
+  History: { direction: S.Literals(['newer', 'older']) },
   Reprocess: { captureId: short, modelId: short },
   Process: { id: short, mode: short, model: Speech },
   Edit: { value: text },
