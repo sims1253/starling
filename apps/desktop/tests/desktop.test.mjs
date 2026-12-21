@@ -8,6 +8,8 @@ test('Starling desktop', { timeout: 90000 }, async (t) => {
   const app = await _electron.launch({
     args: ['.', '--mock', '--ozone-platform=x11', '--slow-cleanup', '--use-fake-device-for-media-stream'],
   })
+  // Playwright drops the application dispatcher on close. Keep the OS handle.
+  const electron = app.process()
   const errors = []
   try {
     const page = await app.firstWindow()
@@ -229,12 +231,14 @@ test('Starling desktop', { timeout: 90000 }, async (t) => {
       )
     })
     assert.deepEqual(errors, [])
-    const exited = once(app.process(), 'exit')
+    const exited = once(electron, 'exit')
+    const closed = once(app, 'close')
     await page.close()
+    await closed
     const [code] = await exited
     assert.equal(code, 0)
   } finally {
-    if (app.process().exitCode === null) await app.close()
+    if (electron.exitCode === null) await app.close()
   }
 })
 

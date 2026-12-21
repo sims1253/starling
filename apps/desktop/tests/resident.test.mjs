@@ -76,6 +76,8 @@ test(
       args: ['.', '--ozone-platform=x11', '--user-data-dir=' + join(dir, 'electron')],
       env,
     })
+    // Playwright drops the application dispatcher on close. Keep the OS handle.
+    const electron = app.process()
     try {
       const page = await app.firstWindow()
       page.setDefaultTimeout(8000)
@@ -171,13 +173,15 @@ test(
         await button('Dictionary').click()
         await wait('star ling → Starling')
       }
-      const exited = once(app.process(), 'exit')
+      const exited = once(electron, 'exit')
+      const closed = once(app, 'close')
       await page.close()
+      await closed
       assert.equal((await exited)[0], 0)
       assert.equal(status().pid, child.pid)
       assert.equal(status().mode, 'New owner')
     } finally {
-      if (app.process().exitCode === null) await app.close()
+      if (electron.exitCode === null) await app.close()
     }
   },
 )
