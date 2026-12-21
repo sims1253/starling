@@ -13,7 +13,8 @@ import {
 } from './protocol.ts'
 type H = Html.H<Msg>
 export const heading = Html.ref('Heading', 'h1'),
-  detail = Html.ref('Detail', 'h2')
+  detail = Html.ref('Detail', 'h2'),
+  sampleControl = Html.ref('SampleControl', 'button')
 const paths = {
   History: 'M3 11a9 9 0 1 1 2 7M3 4v7h6m3-4v5l3 2',
   Scratchpad: 'M12 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-7M9 15l1-4L19 2l3 3-9 9z',
@@ -240,8 +241,8 @@ function stream(h: H, s: Snapshot, target: 'test' | 'scratch') {
             active ? 'Stop and keep' : 'Start sample',
             request(active ? { _tag: 'Stop' } : { _tag: 'Start', target }),
             'primary',
-          ),
-          active ? button(h, 'Discard', request({ _tag: 'Cancel' })) : null,
+          ).ref(sampleControl),
+          active ? button(h, 'Discard', Msg.Discard()) : null,
         ),
       h.p
         .class('tail')

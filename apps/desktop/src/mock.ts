@@ -188,15 +188,15 @@ export function makeMock(scope: Scope.Scope, publish: (snapshot: Snapshot) => vo
           )
         )
           return 'Choose a unique name and hotkey.'
-        const saved = { ...m, name: m.name.trim(), hotkey: m.hotkey.trim() }
+        const saved = { ...m, id: m.id || crypto.randomUUID(), name: m.name.trim(), hotkey: m.hotkey.trim() }
         const exists = state.modes.some((other) => other.id === m.id)
         if (m.id && !exists) return 'Unknown mode.'
         change({
           modes: exists
             ? state.modes.map((other) => (other.id === m.id ? saved : other))
-            : [...state.modes, { ...saved, id: crypto.randomUUID() }],
+            : [...state.modes, saved],
         })
-        return 'Mode saved for this session.'
+        return { notice: 'Mode saved for this session.', savedModeId: saved.id }
       }
       case 'Import': {
         try {

@@ -59,8 +59,8 @@ const lifetime = Effect.scoped(
         clipboard.writeText(intent.value)
         return { notice: 'Copied to clipboard.', data: daemon.snapshot() }
       }
-      const notice = await Effect.runPromise(daemon.send(intent))
-      return { notice, data: daemon.snapshot() }
+      const result = await Effect.runPromise(daemon.send(intent))
+      return { ...(typeof result === 'string' ? { notice: result } : result), data: daemon.snapshot() }
     })
     yield* Effect.promise(() => window.loadFile(page))
     yield* Effect.never

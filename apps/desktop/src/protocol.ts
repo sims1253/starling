@@ -78,7 +78,7 @@ export const Intent = S.TaggedUnion({
 export type Intent = typeof Intent.Type
 export interface Bridge {
   snapshot(): Promise<Snapshot>
-  send(intent: Intent): Promise<{ notice: string; data: Snapshot }>
+  send(intent: Intent): Promise<{ notice: string; data: Snapshot; savedModeId?: string }>
   subscribe(listener: (snapshot: Snapshot | null) => void): () => void
 }
 declare global {

@@ -53,8 +53,14 @@ export const Msg = UiSchema.TaggedEnum({
   Route: { model: S.String, mode: S.String },
   Form: { form: Mode },
   Json: { value: S.String },
+  Discard: {},
   Request: { intent: Intent },
-  Result: { notice: S.String, edit: S.Boolean, data: S.NullOr(Snapshot) },
+  Result: {
+    notice: S.String,
+    edit: S.Boolean,
+    data: S.NullOr(Snapshot),
+    created: S.NullOr(S.Struct({ id: S.String, name: S.String })),
+  },
   Announce: { notice: S.String },
   Playback: { time: S.Number, playing: S.Boolean },
   Control: { seek: S.NullOr(S.Number) },
@@ -103,10 +109,20 @@ export class Send extends Command.Service<Send>()('starling/Send', {
         Effect.tryPromise(() => service.send(intent)).pipe(
           Effect.timeout(5000),
           Effect.match({
-            onSuccess: ({ notice, data }) => Msg.Result({ notice, data, edit: intent._tag === 'Edit' }),
+            onSuccess: ({ notice, data, savedModeId }) =>
+              Msg.Result({
+                notice,
+                data,
+                edit: intent._tag === 'Edit',
+                created:
+                  intent._tag === 'SaveMode' && !intent.mode.id && savedModeId
+                    ? { id: savedModeId, name: intent.mode.name }
+                    : null,
+              }),
             onFailure: () =>
               Msg.Result({
                 data: null,
+                created: null,
                 notice: 'No receipt. Check the current state before retrying.',
                 edit: intent._tag === 'Edit',
               }),

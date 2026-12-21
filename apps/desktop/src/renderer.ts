@@ -2,7 +2,7 @@ import { Component, Subscription } from '@effect/ui'
 import { BrowserHost, Html, HtmlCommand, HtmlSubscription } from '@effect/ui/html'
 import { Effect, Layer, Stream } from 'effect'
 import { blank, connection, Control, microphone, Msg, projections, Send, State } from './client.ts'
-import { view, heading, detail } from './views.ts'
+import { view, heading, detail, sampleControl } from './views.ts'
 
 const DesktopApp = Html.component({ name: 'DesktopApp', model: State, message: Msg }).make({
   init: () => ({
@@ -61,14 +61,23 @@ const DesktopApp = Html.component({ name: 'DesktopApp', model: State, message: M
     Route: ($, { model, mode }) => $.evolve({ model, mode }),
     Form: ($, { form }) => $.evolve({ form, notice: '' }),
     Json: ($, { value }) => $.evolve({ json: value }),
+    Discard: ($) =>
+      $.run(HtmlCommand.focus(sampleControl, () => Component.noop)).run(
+        Send.make({ intent: { _tag: 'Cancel' } }),
+      ),
     Request: ($, { intent }) =>
       $.evolve({
         notice: intent._tag === 'Clean' ? 'Preparing draft…' : '',
         version: intent._tag === 'Process' ? -1 : $.model.version,
         ...(intent._tag === 'Edit' ? { typing: intent.value, pending: $.model.pending + 1 } : {}),
       }).run(Send.make({ intent })),
-    Result: ($, { notice, edit, data }) =>
+    Result: ($, { notice, edit, data, created }) =>
       $.evolve({
+        // Adopt the assigned ID without replacing edits made while saving.
+        form:
+          created && !$.model.form.id && $.model.form.name === created.name
+            ? { ...$.model.form, id: created.id }
+            : $.model.form,
         notice,
         data: data && data.revision >= ($.model.data?.revision ?? 0) ? data : $.model.data,
         pending: $.model.pending - Number(edit),
