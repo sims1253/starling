@@ -348,7 +348,7 @@ pub fn evaluate(facts: &Facts) -> SystemCheckReport {
 /// Probe the live OS environment (bounded, safe to run from CLI or daemon).
 pub fn gather() -> Facts {
     let inserter = starling_insertion::Inserter::for_this_session();
-    let insertion = inserter
+    let insertion: Vec<InsertionFacts> = inserter
         .availability()
         .into_iter()
         .map(|b| InsertionFacts {

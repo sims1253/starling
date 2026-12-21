@@ -509,7 +509,7 @@ fn copy_ax_element_attr(element: AXUIElementRef, attr: &str) -> Option<OwnedCf> 
 fn copy_string_attr(element: AXUIElementRef, attr: &str) -> Option<String> {
     let value = copy_ax_attr(element, attr)?;
     let cf_type_id = unsafe { CFGetTypeID(value.as_ptr()) };
-    if cf_type_id != unsafe { CFString::type_id() } {
+    if cf_type_id != CFString::type_id() {
         return None;
     }
     let cf_str = unsafe { CFString::wrap_under_get_rule(value.as_ptr() as CFStringRef) };
