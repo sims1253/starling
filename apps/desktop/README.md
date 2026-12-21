@@ -6,11 +6,17 @@ The GPUI port's reference to `apps/desktop/src/App.tsx` describes the [previous 
 
 ## Run
 
-Use Node 24.12+ and npm in this directory.
+Use Node 24.12+ and npm in this directory. Install the pinned Electron binary up front, as CI does, so the first launch can run offline.
 
 ```sh
 npm ci --allow-remote=root
+npm exec -- install-electron
 npm run dev
+```
+
+Run the checks separately after closing the app. `npm test` includes the type check and build.
+
+```sh
 npm run check
 npm run build
 npm test
