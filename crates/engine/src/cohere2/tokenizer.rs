@@ -91,6 +91,46 @@ fn sanitize_utf8_bytes(raw: &[u8]) -> String {
     out
 }
 
+/// Builds an alignment CTC vocab ID -> decoder token ID lookup table for
+/// zero-cost CTC self-speculative drafting (`-1` when unmapped).
+fn build_align_to_decoder(
+    pieces: &[String],
+    token_types: &[i32],
+    align_pieces: &[String],
+) -> Vec<i32> {
+    let mut align_to_decoder = vec![-1i32; align_pieces.len()];
+    if align_pieces.is_empty() {
+        return align_to_decoder;
+    }
+    let mut dec_exact: HashMap<&str, i32> = HashMap::with_capacity(pieces.len());
+    for (i, p) in pieces.iter().enumerate() {
+        if i < token_types.len() && token_types[i] == 3 {
+            continue; // skip control tokens
+        }
+        dec_exact.entry(p.as_str()).or_insert(i as i32);
+    }
+    let meta_space = std::str::from_utf8(META_SPACE).expect("U+2581 is valid UTF-8");
+    for (i, ap) in align_pieces.iter().enumerate() {
+        if ap.is_empty() {
+            continue;
+        }
+        if let Some(&dec_id) = dec_exact.get(ap.as_str()) {
+            align_to_decoder[i] = dec_id;
+            continue;
+        }
+        // Alignment pieces sometimes omit the leading SentencePiece '▁'.
+        if !ap.starts_with(meta_space) {
+            let mut prefixed = String::with_capacity(meta_space.len() + ap.len());
+            prefixed.push_str(meta_space);
+            prefixed.push_str(ap);
+            if let Some(&dec_id) = dec_exact.get(prefixed.as_str()) {
+                align_to_decoder[i] = dec_id;
+            }
+        }
+    }
+    align_to_decoder
+}
+
 /// Loaded Cohere2 detokenizer and optional forced-alignment BPE vocabulary.
 #[derive(Debug, Clone, Default)]
 pub struct Cohere2Tokenizer {
@@ -99,6 +139,8 @@ pub struct Cohere2Tokenizer {
     pub align_vocab: HashMap<String, i32>,
     pub align_merge_rank: HashMap<String, i32>,
     pub align_blank_id: u32,
+    /// Direct map from alignment CTC vocab ID -> decoder vocab ID (`-1` if none).
+    pub align_to_decoder: Vec<i32>,
 }
 
 impl Cohere2Tokenizer {
@@ -113,7 +155,7 @@ impl Cohere2Tokenizer {
                 pieces.len()
             )));
         }
-        let token_types = src
+        let token_types: Vec<i32> = src
             .meta_i64_array("tokenizer.ggml.token_type")
             .map(|v| v.into_iter().map(|x| x as i32).collect())
             .unwrap_or_default();
@@ -121,6 +163,9 @@ impl Cohere2Tokenizer {
         let align_pieces = src
             .meta_str_array("cohere2.align.tokens")
             .unwrap_or_default();
+        let vocab_limit = vocab_size.min(pieces.len());
+        let align_to_decoder =
+            build_align_to_decoder(&pieces[..vocab_limit], &token_types, &align_pieces);
         let mut align_vocab = HashMap::with_capacity(align_pieces.len());
         for (i, sym) in align_pieces.into_iter().enumerate() {
             align_vocab.insert(sym, i as i32);
@@ -139,6 +184,7 @@ impl Cohere2Tokenizer {
             align_vocab,
             align_merge_rank,
             align_blank_id,
+            align_to_decoder,
         })
     }
 
@@ -226,12 +272,33 @@ impl Cohere2Tokenizer {
             }
         }
 
+        let mut align_pieces: Vec<String> = Vec::new();
+        const MAX_ALIGN_VOCAB_ID: i32 = 1_000_000;
+        if !align_vocab.is_empty()
+            && let Some(max_id) = align_vocab
+                .values()
+                .copied()
+                .filter(|&id| id >= 0 && id <= MAX_ALIGN_VOCAB_ID)
+                .max()
+        {
+            align_pieces.resize(max_id as usize + 1, String::new());
+            for (sym, &id) in &align_vocab {
+                if id >= 0 && id <= MAX_ALIGN_VOCAB_ID {
+                    align_pieces[id as usize] = sym.clone();
+                }
+            }
+        }
+        let vocab_limit = vocab_size.min(pieces.len());
+        let align_to_decoder =
+            build_align_to_decoder(&pieces[..vocab_limit], &token_types, &align_pieces);
+
         Ok(Self {
             pieces,
             token_types,
             align_vocab,
             align_merge_rank,
             align_blank_id,
+            align_to_decoder,
         })
     }
 

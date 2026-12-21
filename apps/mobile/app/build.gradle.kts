@@ -15,15 +15,15 @@ fun gradleFlag(name: String): Boolean {
 val starlingExperimental = gradleFlag("starlingExperimental")
 val starlingPlayStore = gradleFlag("starlingPlayStore")
 val starlingArm64Only = gradleFlag("starlingArm64Only")
-// Optional Arm KleidiAI CPU microkernels (i8mm/SME2) for arm64-v8a; off by
-// default because upstream ggml fetches KleidiAI at CMake configure time.
-val starlingKleidiAi = gradleFlag("starlingKleidiAi")
-// CI shares native compilation through ccache; local builds keep the normal
-// compiler invocation unless a launcher is explicitly requested.
-val starlingCompilerLauncher = providers.gradleProperty("starlingCompilerLauncher").orElse("").get()
-// Builds the debug APK's native engine optimized (RelWithDebInfo), so
+// Builds the debug APK's Rust native engine in the release profile, so
 // on-device tests of the larger models finish in seconds, not minutes.
 val starlingOptimizedDebugNative = gradleFlag("starlingOptimizedDebugNative")
+// Cargo feature set for crates/engine-jni: "wgpu" (default, CubeCL Vulkan/WGPU
+// with automatic CPU SIMD fallback), "vulkan" (direct SPIR-V), or "cpu-only".
+val starlingRustFeatures = providers.gradleProperty("starlingRustFeatures").orElse("wgpu").get()
+require(starlingRustFeatures in setOf("wgpu", "vulkan", "cpu-only")) {
+    "starlingRustFeatures must be 'wgpu', 'vulkan', or 'cpu-only': $starlingRustFeatures"
+}
 val starlingVersionCode = providers.gradleProperty("starlingVersionCode").orElse("1").get().let { raw ->
     raw.toIntOrNull()?.takeIf { it > 0 }
         ?: throw GradleException("starlingVersionCode must be an integer in 1..${Int.MAX_VALUE}: $raw")
@@ -57,15 +57,15 @@ require(starlingArmExtensions.all { it in cpuFeatureNames }) {
 }
 val requiredCpuFeatures = starlingArmExtensions.map(cpuFeatureNames::getValue)
 
-// CMake build type of the native engine in every variant. AGP's default is
-// Debug for debuggable variants, which compiles ggml at -O0, yet the debug
-// APK is what on-device tests and measurements run; this matches the release
-// variant's AGP default (RelWithDebInfo) instead. `-PstarlingNativeBuildType=Debug`
-// restores an unoptimized engine for native debugging.
+// Rust Cargo profile selector of the native engine in every variant. Matching
+// the historical RelWithDebInfo default, release optimizations stay enabled
+// for debug APKs too because on-device tests run the debug APK.
+// `-PstarlingNativeBuildType=Debug` restores an unoptimized engine.
 val starlingNativeBuildType = providers.gradleProperty("starlingNativeBuildType").orElse("RelWithDebInfo").get()
 require(starlingNativeBuildType in setOf("Debug", "Release", "RelWithDebInfo", "MinSizeRel")) {
-    "starlingNativeBuildType must be a CMake build type: $starlingNativeBuildType"
+    "starlingNativeBuildType must be a build type (Debug, Release, RelWithDebInfo, MinSizeRel): $starlingNativeBuildType"
 }
+val rustUseReleaseProfile = starlingNativeBuildType != "Debug" || starlingOptimizedDebugNative
 
 // Release signing is configured only when all four variables are present, so
 // `assembleRelease` without them still works and produces an unsigned APK.
@@ -128,17 +128,156 @@ val contractAssets = tasks.register<ContractAssetsTask>("contractAssets") {
 
 // Third-party notices (licenses/README.md): every runtime Maven artifact of
 // the variant, licensed by the rules in licenses/android-dependencies.json,
-// plus the engine's C/C++ components and fonts from licenses/components.json,
+// plus the pure-Rust engine components and fonts from licenses/components.json,
 // as assets/licenses/third-party-notices.json for the Licenses screen. The
 // same schema scripts/licenses/notices.py writes for the desktop app.
 val repoRoot = layout.projectDirectory.dir("../../..")
+
+abstract class BuildRustJniTask : DefaultTask() {
+    @get:Input
+    abstract val abis: ListProperty<String>
+
+    @get:Input
+    abstract val armExtensions: ListProperty<String>
+
+    @get:Input
+    abstract val rustFeatures: Property<String>
+
+    @get:Input
+    abstract val releaseProfile: Property<Boolean>
+
+    @get:Input
+    abstract val apiLevel: Property<Int>
+
+    @get:Input
+    abstract val ndkDirPath: Property<String>
+
+    @get:Input
+    abstract val rustcVersion: Property<String>
+
+    @get:Input
+    abstract val effectiveArmRustFlags: Property<String>
+
+    @get:Input
+    abstract val effectiveX64RustFlags: Property<String>
+
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val rustSources: ConfigurableFileCollection
+
+    @get:Internal
+    abstract val manifestFile: RegularFileProperty
+
+    @get:Internal
+    abstract val cargoTargetDir: DirectoryProperty
+
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
+
+    @get:javax.inject.Inject
+    abstract val execOps: org.gradle.process.ExecOperations
+
+    @TaskAction
+    fun build() {
+        val ndkDir = File(ndkDirPath.get())
+        val hostTag = detectNdkHostTag(ndkDir)
+        val binDir = ndkDir.resolve("toolchains/llvm/prebuilt/$hostTag/bin")
+        val exeSuffix = if (System.getProperty("os.name").lowercase().contains("win")) ".cmd" else ""
+        val api = apiLevel.get()
+        val manifest = manifestFile.get().asFile
+        val targetBase = cargoTargetDir.get().asFile
+        val outBase = outputDir.get().asFile
+        outBase.deleteRecursively()
+        check(outBase.mkdirs() || outBase.isDirectory) { "Unable to create $outBase" }
+
+        val features = rustFeatures.get()
+        val useRelease = releaseProfile.get()
+        val profileDir = if (useRelease) "release" else "debug"
+        val abiToTriple = mapOf(
+            "arm64-v8a" to "aarch64-linux-android",
+            "x86_64" to "x86_64-linux-android",
+        )
+        val armRustFlags = effectiveArmRustFlags.get()
+        val x64RustFlags = effectiveX64RustFlags.get()
+
+        for (abi in abis.get()) {
+            val triple = abiToTriple[abi]
+                ?: throw GradleException("Unsupported Android ABI for Rust engine: $abi")
+            val clang = binDir.resolve("$triple$api-clang$exeSuffix").absolutePath
+            val clangxx = binDir.resolve("$triple$api-clang++$exeSuffix").absolutePath
+            val ar = binDir.resolve("llvm-ar${if (exeSuffix.isNotEmpty()) ".exe" else ""}").absolutePath
+            val tripleEnv = triple.replace('-', '_')
+            val tripleUpper = tripleEnv.uppercase()
+            val args = buildList {
+                add("cargo")
+                add("build")
+                add("--locked")
+                add("--manifest-path")
+                add(manifest.absolutePath)
+                add("--target")
+                add(triple)
+                add("--lib")
+                add("--no-default-features")
+                add("--features")
+                add(features)
+                if (useRelease) add("--release")
+            }
+            execOps.exec {
+                commandLine(args)
+                // Remove inherited flags so Cargo always honors our explicit
+                // per-target Android ISA extensions and 16 KB ELF alignment.
+                environment.remove("RUSTFLAGS")
+                environment.remove("CARGO_ENCODED_RUSTFLAGS")
+                environment("ANDROID_NDK_HOME", ndkDir.absolutePath)
+                environment("ANDROID_NDK_ROOT", ndkDir.absolutePath)
+                environment("CARGO_TARGET_DIR", targetBase.absolutePath)
+                environment("CC_$tripleEnv", clang)
+                environment("CXX_$tripleEnv", clangxx)
+                environment("AR_$tripleEnv", ar)
+                environment("CARGO_TARGET_${tripleUpper}_LINKER", clang)
+                environment(
+                    "CARGO_TARGET_${tripleUpper}_RUSTFLAGS",
+                    if (abi == "arm64-v8a") armRustFlags else x64RustFlags,
+                )
+            }
+            val builtSo = targetBase.resolve("$triple/$profileDir/libstarling_jni.so")
+            check(builtSo.isFile) { "Cargo did not produce $builtSo" }
+            val abiOut = outBase.resolve(abi)
+            check(abiOut.mkdirs() || abiOut.isDirectory) { "Unable to create $abiOut" }
+            builtSo.copyTo(abiOut.resolve("libstarling_jni.so"), overwrite = true)
+        }
+    }
+
+    private fun detectNdkHostTag(ndkDir: File): String {
+        val os = System.getProperty("os.name").lowercase()
+        val arch = System.getProperty("os.arch").lowercase()
+        val candidates = when {
+            os.contains("mac") && (arch.contains("aarch64") || arch.contains("arm")) ->
+                listOf("darwin-arm64", "darwin-x86_64")
+            os.contains("mac") -> listOf("darwin-x86_64")
+            os.contains("win") -> listOf("windows-x86_64")
+            else -> listOf("linux-x86_64")
+        }
+        return candidates.firstOrNull { ndkDir.resolve("toolchains/llvm/prebuilt/$it").isDirectory }
+            ?: throw GradleException("No supported NDK LLVM host prebuilt found under $ndkDir/toolchains/llvm/prebuilt")
+    }
+}
 
 abstract class ThirdPartyNoticesTask : DefaultTask() {
     /** group:artifact:version of every runtime module. */
     @get:Input
     abstract val modules: ListProperty<String>
 
-    /** licenses/, the repository LICENSE and the license files components.json names. */
+    @get:Input
+    abstract val rustTargets: ListProperty<String>
+
+    @get:Input
+    abstract val rustFeatures: Property<String>
+
+    @get:Input
+    abstract val rustcReleaseVersion: Property<String>
+
+    /** licenses/, the repository LICENSE, lockfiles, and font license files. */
     @get:InputFiles
     @get:PathSensitive(PathSensitivity.RELATIVE)
     abstract val licenseFiles: ConfigurableFileCollection
@@ -148,6 +287,9 @@ abstract class ThirdPartyNoticesTask : DefaultTask() {
 
     @get:OutputDirectory
     abstract val outputDir: DirectoryProperty
+
+    @get:javax.inject.Inject
+    abstract val execOps: org.gradle.process.ExecOperations
 
     @TaskAction
     fun generate() {
@@ -173,13 +315,13 @@ abstract class ThirdPartyNoticesTask : DefaultTask() {
         }
 
         @Suppress("UNCHECKED_CAST")
-        fun json(path: String) = groovy.json.JsonSlurper().parse(root.resolve(path)) as Map<String, Any?>
+        fun json(file: File) = groovy.json.JsonSlurper().parse(file) as Map<String, Any?>
         // Every field the notices carry, as a string ("" allowed): a typo in
         // the rules or components fails here, not as a null on the screen.
         fun field(entry: Map<String, Any?>, key: String, file: String): String =
             entry[key] as? String ?: throw GradleException("$file: ${entry["match"] ?: entry["name"]} has no \"$key\"")
         @Suppress("UNCHECKED_CAST")
-        val rules = json("licenses/android-dependencies.json")["rules"] as List<Map<String, Any?>>
+        val rules = json(root.resolve("licenses/android-dependencies.json"))["rules"] as List<Map<String, Any?>>
         val components = mutableListOf<Map<String, Any?>>()
         for (module in modules.get()) {
             val (group, name, version) = module.split(":")
@@ -198,13 +340,55 @@ abstract class ThirdPartyNoticesTask : DefaultTask() {
                 "url" to field(rule, "url", rulesFile), "texts" to keys,
             )
         }
+        // Enumerate the shipped pure-Rust crate dependency graph via notices.py.
+        val rustOut = temporaryDir.resolve("rust-crates.json")
+        val pyArgs = buildList {
+            add("python3")
+            add(root.resolve("scripts/licenses/notices.py").absolutePath)
+            add("--workspace")
+            add(root.resolve("crates/engine-jni").absolutePath)
+            add("--root-crate")
+            add("starling-engine-jni")
+            add("--no-default-features")
+            add("--features")
+            add(rustFeatures.get())
+            add("--crates-only")
+            for (target in rustTargets.get()) {
+                add("--target")
+                add(target)
+            }
+            add("--out")
+            add(rustOut.absolutePath)
+        }
+        execOps.exec { commandLine(pyArgs) }
+        val rustNotices = json(rustOut)
         @Suppress("UNCHECKED_CAST")
-        for (component in json("licenses/components.json")["components"] as List<Map<String, Any?>>) {
+        for ((k, v) in rustNotices["texts"] as Map<String, String>) {
+            texts.putIfAbsent(k, v)
+        }
+        @Suppress("UNCHECKED_CAST")
+        for (crate in rustNotices["components"] as List<Map<String, Any?>>) {
+            components += crate
+        }
+        val actualRustVer = rustcReleaseVersion.get()
+        @Suppress("UNCHECKED_CAST")
+        for (component in json(root.resolve("licenses/components.json"))["components"] as List<Map<String, Any?>>) {
             if ("android" !in (component["apps"] as List<*>)) continue
             @Suppress("UNCHECKED_CAST")
             val keys = (component["texts"] as List<String>).mapNotNull { text(it, component["name"] as String) }
-            components += listOf("name", "version", "license", "url")
-                .associateWith { field(component, it, "licenses/components.json") } + ("texts" to keys)
+            val name = field(component, "name", "licenses/components.json")
+            val version = if (name == "Rust standard library" && actualRustVer.isNotBlank()) {
+                actualRustVer
+            } else {
+                field(component, "version", "licenses/components.json")
+            }
+            components += mapOf(
+                "name" to name,
+                "version" to version,
+                "license" to field(component, "license", "licenses/components.json"),
+                "url" to field(component, "url", "licenses/components.json"),
+                "texts" to keys,
+            )
         }
         if (missing.isNotEmpty()) {
             throw GradleException("Third-party notices are incomplete:\n  " + missing.joinToString("\n  "))
@@ -240,16 +424,73 @@ fun runtimeModules(root: org.gradle.api.artifacts.result.ResolvedComponentResult
     return modules.toList()
 }
 
+val enabledAbis = if (starlingArm64Only) listOf("arm64-v8a") else listOf("arm64-v8a", "x86_64")
+val enabledRustTargets = enabledAbis.map { abi ->
+    when (abi) {
+        "arm64-v8a" -> "aarch64-linux-android"
+        "x86_64" -> "x86_64-linux-android"
+        else -> throw GradleException("Unsupported Android ABI: $abi")
+    }
+}
+val rustcVerboseProvider = providers.exec {
+    commandLine("rustc", "--version", "--verbose")
+    isIgnoreExitValue = true
+}.standardOutput.asText.map { it.trim() }
+val rustcReleaseProvider = rustcVerboseProvider.map { verbose ->
+    Regex("""^release:\s*(\S+)""", RegexOption.MULTILINE).find(verbose)?.groupValues?.get(1).orEmpty()
+}
+val armExtFlags = starlingArmExtensions.map { "+$it" }
+val effectiveArmRustFlagsValue = buildList {
+    if (armExtFlags.isNotEmpty()) {
+        add("-C target-feature=${armExtFlags.joinToString(",")}")
+    }
+    add("-C link-arg=-Wl,-z,max-page-size=16384")
+}.joinToString(" ")
+val effectiveX64RustFlagsValue = "-C link-arg=-Wl,-z,max-page-size=16384"
+
+val rustCargoTargetDir = providers.environmentVariable("CARGO_TARGET_DIR")
+    .map { layout.dir(providers.provider { file(it) }).get() }
+    .orElse(repoRoot.dir("crates/engine-jni/target"))
+
+val buildRustJni = tasks.register<BuildRustJniTask>("buildRustJni") {
+    abis.set(enabledAbis)
+    armExtensions.set(starlingArmExtensions)
+    rustFeatures.set(starlingRustFeatures)
+    releaseProfile.set(rustUseReleaseProfile)
+    apiLevel.set(26)
+    ndkDirPath.set(androidComponents.sdkComponents.ndkDirectory.map { it.asFile.absolutePath })
+    rustcVersion.set(rustcVerboseProvider)
+    effectiveArmRustFlags.set(effectiveArmRustFlagsValue)
+    effectiveX64RustFlags.set(effectiveX64RustFlagsValue)
+    manifestFile.set(repoRoot.file("crates/engine-jni/Cargo.toml"))
+    cargoTargetDir.set(rustCargoTargetDir)
+    rustSources.from(
+        repoRoot.dir("crates/engine/src").asFileTree,
+        repoRoot.file("crates/engine/Cargo.toml"),
+        repoRoot.file("crates/engine/Cargo.lock"),
+        repoRoot.dir("crates/engine-jni/src").asFileTree,
+        repoRoot.file("crates/engine-jni/Cargo.toml"),
+        repoRoot.file("crates/engine-jni/Cargo.lock"),
+    )
+}
+
 androidComponents {
     onVariants { variant ->
         variant.sources.assets?.addGeneratedSourceDirectory(contractAssets, ContractAssetsTask::outputDir)
+        variant.sources.jniLibs?.addGeneratedSourceDirectory(buildRustJni, BuildRustJniTask::outputDir)
         val notices = tasks.register<ThirdPartyNoticesTask>("${variant.name}ThirdPartyNotices") {
             modules.set(variant.runtimeConfiguration.incoming.resolutionResult.rootComponent.map(::runtimeModules))
+            rustTargets.set(enabledRustTargets)
+            rustFeatures.set(starlingRustFeatures)
+            rustcReleaseVersion.set(rustcReleaseProvider)
             root.set(repoRoot)
             licenseFiles.from(
                 repoRoot.dir("licenses"),
                 repoRoot.file("LICENSE"),
-                repoRoot.file("third_party/ggml/LICENSE"),
+                repoRoot.file("scripts/licenses/notices.py"),
+                repoRoot.file("crates/engine-jni/Cargo.toml"),
+                repoRoot.file("crates/engine-jni/Cargo.lock"),
+                repoRoot.file("crates/engine/Cargo.toml"),
                 repoRoot.dir("apps/desktop-gpui/crates/app/assets/fonts").asFileTree.matching { include("*.txt") },
             )
         }
@@ -281,33 +522,13 @@ android {
             "ARM64_REQUIRED_CPU_FEATURES",
             requiredCpuFeatures.joinToString(prefix = "{", postfix = "}") { "\"$it\"" },
         )
-        externalNativeBuild {
-            cmake {
-                arguments += "-DSTARLING_ANDROID_ARM_ARCH=$starlingArmArch"
-                if (starlingKleidiAi) {
-                    arguments += "-DSTARLING_ANDROID_KLEIDIAI=ON"
-                }
-                arguments += "-DCMAKE_BUILD_TYPE=$starlingNativeBuildType"
-                if (starlingCompilerLauncher.isNotBlank()) {
-                    arguments += "-DCMAKE_C_COMPILER_LAUNCHER=$starlingCompilerLauncher"
-                    arguments += "-DCMAKE_CXX_COMPILER_LAUNCHER=$starlingCompilerLauncher"
-                }
-            }
-        }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
-            abiFilters += if (starlingArm64Only) listOf("arm64-v8a") else listOf("arm64-v8a", "x86_64")
+            abiFilters += enabledAbis
         }
     }
 
     ndkVersion = "28.2.13676358"
-
-    externalNativeBuild {
-        cmake {
-            path = file("src/main/cpp/CMakeLists.txt")
-            version = "3.31.1"
-        }
-    }
 
     signingConfigs {
         if (releaseSigning != null) {
@@ -341,9 +562,6 @@ android {
         debug {
             applicationIdSuffix = ".debug"
             buildConfigField("String", "GIT_SHA", "\"$starlingGitSha\"")
-            if (starlingOptimizedDebugNative) {
-                externalNativeBuild { cmake { arguments += "-DCMAKE_BUILD_TYPE=RelWithDebInfo" } }
-            }
         }
         release {
             if (starlingExperimental) {

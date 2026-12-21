@@ -1,0 +1,22 @@
+[package]
+name = "starling-engine-jni"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+description = "Pure-Rust Android JNI bridge for starling-engine (zero GGML, zero C++)"
+
+[lib]
+name = "starling_jni"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["wgpu"]
+wgpu = ["starling-engine/wgpu"]
+vulkan = ["starling-engine/vulkan"]
+cpu-only = []
+
+[dependencies]
+jni = "0.21.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+starling-engine = { path = "../engine", default-features = false }

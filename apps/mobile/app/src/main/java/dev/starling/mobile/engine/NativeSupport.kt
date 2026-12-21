@@ -23,6 +23,8 @@ object NativeSupport {
 
     private const val THREADS_ENV = "STARLING_GGML_THREADS"
 
+    private const val RAYON_THREADS_ENV = "RAYON_NUM_THREADS"
+
     private const val ENGINE_ENV = "STARLING_ENGINE"
 
     private const val FAST_CACHE_ENV = "STARLING_FAST_CACHE_DIR"
@@ -90,20 +92,27 @@ object NativeSupport {
      */
     fun applyThreadDefault() {
         if (threadsApplied) return
-        if (!System.getenv(THREADS_ENV).isNullOrEmpty()) {
+        val existingGgml = System.getenv(THREADS_ENV)?.takeIf { it.isNotEmpty() }
+        val existingRayon = System.getenv(RAYON_THREADS_ENV)?.takeIf { it.isNotEmpty() }
+        if (existingGgml != null && existingRayon != null) {
             threadsApplied = true
             return
         }
-        val maxFrequencies = (0 until Runtime.getRuntime().availableProcessors()).mapNotNull { cpu ->
-            runCatching {
-                File("/sys/devices/system/cpu/cpu$cpu/cpufreq/cpuinfo_max_freq").readText().trim().toLong()
-            }.getOrNull()
+        val threads = existingGgml ?: run {
+            val maxFrequencies = (0 until Runtime.getRuntime().availableProcessors()).mapNotNull { cpu ->
+                runCatching {
+                    File("/sys/devices/system/cpu/cpu$cpu/cpufreq/cpuinfo_max_freq").readText().trim().toLong()
+                }.getOrNull()
+            }
+            performanceCores(maxFrequencies, Runtime.getRuntime().availableProcessors()).toString()
         }
-        val threads = performanceCores(maxFrequencies, Runtime.getRuntime().availableProcessors())
-        // Marked applied only once the variable is really set, so a failed
-        // setenv is retried before the next load instead of skipped forever.
-        runCatching { Os.setenv(THREADS_ENV, threads.toString(), false) }
-            .onSuccess { threadsApplied = true }
+        // Marked applied only once both variables are set, so a failed setenv
+        // is retried before the next load instead of skipped forever.
+        val ggmlOk = existingGgml != null || runCatching { Os.setenv(THREADS_ENV, threads, false) }.isSuccess
+        val rayonOk = existingRayon != null || runCatching { Os.setenv(RAYON_THREADS_ENV, existingRayon ?: threads, false) }.isSuccess
+        if (ggmlOk && rayonOk) {
+            threadsApplied = true
+        }
     }
 
     /**

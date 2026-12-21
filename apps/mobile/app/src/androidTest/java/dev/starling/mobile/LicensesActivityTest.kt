@@ -27,7 +27,7 @@ class LicensesActivityTest {
         )
         assertTrue(notices.starlingLicense.startsWith("MIT License"))
         val names = notices.components.map { it.name }
-        for (expected in listOf("androidx.core:core", "com.squareup.okhttp3:okhttp", "ggml")) {
+        for (expected in listOf("androidx.core:core", "com.squareup.okhttp3:okhttp", "Rust standard library", "jni", "rayon")) {
             assertTrue("$expected listed in $names", expected in names)
         }
         for (component in notices.components) {
@@ -40,13 +40,13 @@ class LicensesActivityTest {
         ActivityScenario.launch(LicensesActivity::class.java).use { scenario ->
             scenario.onActivity { activity ->
                 val row = rows(activity.window.decorView).first {
-                    it.contentDescription?.startsWith("ggml,") == true
+                    it.contentDescription?.startsWith("Rust standard library,") == true
                 }
                 val body = row.getChildAt(2) as TextView
                 assertEquals(View.GONE, body.visibility)
                 row.performClick()
                 assertEquals(View.VISIBLE, body.visibility)
-                assertTrue(body.text.contains("The ggml authors"))
+                assertTrue(body.text.contains("The Rust Project Contributors"))
                 row.performClick()
                 assertEquals(View.GONE, body.visibility)
             }

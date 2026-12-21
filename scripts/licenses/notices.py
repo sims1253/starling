@@ -86,14 +86,27 @@ class Notices:
         return self.add_text(read_text(path))
 
 
-def shipped_crates(target: str) -> list[dict]:
+def shipped_crates(
+    target: str,
+    workspace: Path = WORKSPACE,
+    root_crate: str = ROOT_CRATE,
+    no_default_features: bool = False,
+    features: str | None = None,
+) -> list[dict]:
+    cmd = [
+        "cargo", "metadata", "--locked", "--format-version", "1",
+        "--filter-platform", target,
+    ]
+    if no_default_features:
+        cmd.append("--no-default-features")
+    if features:
+        cmd.extend(["--features", features])
     meta = json.loads(subprocess.run(
-        ["cargo", "metadata", "--locked", "--format-version", "1", "--filter-platform", target],
-        cwd=WORKSPACE, check=True, capture_output=True, text=True).stdout)
+        cmd, cwd=workspace, check=True, capture_output=True, text=True).stdout)
     packages = {p["id"]: p for p in meta["packages"]}
     nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
     members = set(meta["workspace_members"])
-    root = next(p["id"] for p in meta["packages"] if p["name"] == ROOT_CRATE and p["id"] in members)
+    root = next(p["id"] for p in meta["packages"] if p["name"] == root_crate and p["id"] in members)
     seen, stack = set(), [root]
     while stack:
         pid = stack.pop()
@@ -135,6 +148,11 @@ def crate_texts(pkg: dict, notices: Notices) -> list[str]:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--target", action="append", help="Rust target triple (repeatable; default: host)")
+    ap.add_argument("--workspace", type=Path, default=WORKSPACE, help="Cargo workspace/crate directory")
+    ap.add_argument("--root-crate", default=ROOT_CRATE, help="Root crate package name")
+    ap.add_argument("--no-default-features", action="store_true", help="Pass --no-default-features to cargo metadata")
+    ap.add_argument("--features", default=None, help="Comma-separated features for cargo metadata")
+    ap.add_argument("--crates-only", action="store_true", help="Emit only shipped Rust crates + texts JSON fragment")
     ap.add_argument("--out", type=Path, default=WORKSPACE / "crates" / "app" / "notices" / "third-party-notices.json")
     args = ap.parse_args()
     targets = args.target or [host_target()]
@@ -142,7 +160,13 @@ def main() -> int:
     notices = Notices()
     crates: dict[tuple[str, str], dict] = {}
     for target in targets:
-        for pkg in shipped_crates(target):
+        for pkg in shipped_crates(
+            target,
+            workspace=args.workspace,
+            root_crate=args.root_crate,
+            no_default_features=args.no_default_features,
+            features=args.features,
+        ):
             crates.setdefault((pkg["name"], pkg["version"]), pkg)
 
     components = []
@@ -154,6 +178,15 @@ def main() -> int:
             "url": pkg.get("repository") or pkg.get("homepage") or f"https://crates.io/crates/{pkg['name']}",
             "texts": crate_texts(pkg, notices),
         })
+    if args.crates_only:
+        if notices.missing:
+            print("third-party notices are incomplete:", *notices.missing, sep="\n  ", file=sys.stderr)
+            return 1
+        components.sort(key=lambda c: (c["name"].lower(), c["version"]))
+        out = {"components": components, "texts": dict(sorted(notices.texts.items()))}
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps(out, indent=None, separators=(",", ":"), ensure_ascii=False) + "\n")
+        return 0
     for comp in json.loads((ROOT / "licenses" / "components.json").read_text())["components"]:
         if "desktop" not in comp["apps"]:
             continue

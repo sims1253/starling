@@ -6,7 +6,7 @@
       "version": "1.0.0",
       "license": "MIT",
       "url": "https://github.com/ggml-org/ggml",
-      "apps": ["android", "desktop"],
+      "apps": ["desktop"],
       "texts": ["third_party/ggml/LICENSE"]
     },
     {
@@ -14,7 +14,7 @@
       "version": "0.14.6",
       "license": "Unlicense OR MIT-0",
       "url": "https://github.com/mackron/dr_libs",
-      "apps": ["android", "desktop"],
+      "apps": ["desktop"],
       "texts": ["licenses/texts/dr_wav.txt"]
     },
     {
@@ -38,7 +38,7 @@
       "version": "",
       "license": "Apache-2.0",
       "url": "https://github.com/google-ai-edge/LiteRT",
-      "apps": ["android"],
+      "apps": [],
       "texts": ["licenses/texts/litert.txt", "spdx:Apache-2.0"]
     },
     {
@@ -78,7 +78,7 @@
       "version": "1.99.0",
       "license": "MIT OR Apache-2.0",
       "url": "https://github.com/rust-lang/rust",
-      "apps": ["desktop"],
+      "apps": ["android", "desktop"],
       "texts": ["licenses/texts/rust-std-mit.txt", "spdx:Apache-2.0"]
     }
   ]
