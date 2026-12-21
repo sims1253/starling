@@ -59,5 +59,14 @@ object ModelFiles {
      * model, ...) is rejected here, before it can replace the active model.
      */
     fun validateStaged(file: File): String? =
-        (inspect(file) as? ModelKind.Detection.Unsupported)?.reason
+        when (val detection = inspect(file)) {
+            is ModelKind.Detection.Unsupported -> detection.reason
+            is ModelKind.Detection.Supported ->
+                if (detection.kind in ModelKind.SUPPORTED_KINDS) {
+                    null
+                } else {
+                    "${detection.displayName} is not yet supported by the pure-Rust on-device engine. " +
+                        "Import Cohere Transcribe 2 instead."
+                }
+        }
 }

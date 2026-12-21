@@ -25,6 +25,22 @@ object MemoryGate {
     }
 
     /**
+     * Pure-Rust Cohere2 memory footprint estimate matching
+     * `crates/engine-jni/src/session.rs` (`recommended_memory_bytes_for_mode`):
+     * unlike legacy GGML mmap, `starling-engine` holds owned repacked weights
+     * in host RAM and (on GPU) uploads an additional device-resident copy plus
+     * staging buffers on unified mobile memory.
+     */
+    fun cohere2RequiredBytes(modelBytes: Long, useGpu: Boolean = true): Long {
+        val base = modelBytes.coerceAtLeast(0L)
+        return if (useGpu) {
+            base * 3L + COHERE2_GPU_WORKING_SET_BYTES
+        } else {
+            base * 2L + COHERE2_CPU_WORKING_SET_BYTES
+        }
+    }
+
+    /**
      * Evaluates whether [modelBytes] of [kind] may be loaded given Android's
      * `ActivityManager.MemoryInfo` snapshot.
      */
@@ -35,8 +51,13 @@ object MemoryGate {
         totalMem: Long,
         threshold: Long,
         lowMemory: Boolean,
+        useGpu: Boolean = true,
     ): Result {
-        val fullRequired = kind.requiredMemoryBytes(modelBytes)
+        val fullRequired = if (kind == ModelKind.COHERE2) {
+            cohere2RequiredBytes(modelBytes, useGpu)
+        } else {
+            kind.requiredMemoryBytes(modelBytes)
+        }
         // Hard physical cap: never try to load a model whose estimated
         // footprint exceeds 75% of the device's total RAM.
         if (totalMem > 0L && fullRequired > (totalMem * 3L) / 4L) {
@@ -47,12 +68,18 @@ object MemoryGate {
         if (lowMemory) {
             return Result.Refused(fullRequired, availMem)
         }
+        // For pure-Rust Cohere2 (owned repacked weights, NOT reclaimable mmap),
+        // require a higher working floor even on high-RAM phones.
+        val floor = if (kind == ModelKind.COHERE2) {
+            maxOf(threshold, if (useGpu) COHERE2_GPU_WORKING_SET_BYTES else COHERE2_CPU_WORKING_SET_BYTES)
+        } else {
+            maxOf(threshold, minOf(kind.workingSetBytes, HIGH_RAM_WORKING_FLOOR_BYTES))
+        }
         // On devices with ample total RAM (>= 3x the model's full footprint),
-        // lmkd can reclaim cached background apps for the mmap'd weights; only
-        // enforce enough immediately available memory for the active working
-        // set / headroom above Android's low-memory threshold.
+        // lmkd can reclaim cached background apps; enforce enough immediately
+        // available memory for the active working set above Android's threshold.
         val effectiveFloor = if (totalMem > 0L && totalMem >= fullRequired * 3L) {
-            minOf(fullRequired, maxOf(threshold, minOf(kind.workingSetBytes, HIGH_RAM_WORKING_FLOOR_BYTES)))
+            minOf(fullRequired, floor)
         } else {
             fullRequired
         }
@@ -62,6 +89,9 @@ object MemoryGate {
             Result.Refused(effectiveFloor, availMem)
         }
     }
+
+    const val COHERE2_CPU_WORKING_SET_BYTES = 512L * 1024 * 1024
+    const val COHERE2_GPU_WORKING_SET_BYTES = 768L * 1024 * 1024
 
     /**
      * Immediate `availMem` floor on high-RAM devices (where total RAM is at

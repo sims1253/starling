@@ -94,6 +94,22 @@ jobs:
           distribution: temurin
           java-version: 17
           cache: gradle
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: '1.98.1'
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: crates/engine-jni
+          shared-key: android-rust-jni
+          save-if: ${{ github.ref_type == 'tag' }}
+      - name: Ensure Android NDK 28.2.13676358 is installed
+        run: |
+          if [ ! -d "$ANDROID_HOME/ndk/28.2.13676358" ]; then
+            SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+            { yes || true; } | "$SDKMANAGER" "ndk;28.2.13676358" > /dev/null
+            test -d "$ANDROID_HOME/ndk/28.2.13676358"
+          fi
 
       - name: Derive version from the tag
         id: version
@@ -195,15 +211,19 @@ jobs:
           export STARLING_ANDROID_KEY_ALIAS="$KEY_ALIAS"
           export STARLING_ANDROID_KEY_PASSWORD="$KEY_PASSWORD"
 
-          apksigner="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)/apksigner"
+          build_tools="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
+          apksigner="$build_tools/apksigner"
+          zipalign="$build_tools/zipalign"
+          test -x "$zipalign" || { echo "::error::no zipalign in $build_tools; cannot verify 16 KB APK alignment"; exit 1; }
           built=apps/mobile/app/build/outputs/apk/release/app-release.apk
           mkdir -p dist
-          # suffix|arm64 target|expected smmla presence; each target rebuilds
-          # the native engine.
-          variants=("|armv8.2-a+dotprod+fp16|no" "-i8mm|armv8.2-a+dotprod+fp16+i8mm|yes")
+          # Build the verified standard armv8.2-a+dotprod+fp16 variant. The
+          # separate -i8mm variant is paused until crates/engine's pure-Rust SIMD
+          # backend emits SMMLA instructions (so we never ship an ineffective APK).
+          variants=("|armv8.2-a+dotprod+fp16|no")
           properties=()
           if [ "$EXPERIMENTAL" = true ]; then
-            variants=("-i8mm|armv8.2-a+dotprod+fp16+i8mm|yes")
+            variants=("|armv8.2-a+dotprod+fp16|no")
             properties=(-PstarlingExperimental=true -PstarlingArm64Only=true)
           fi
           for variant in "${variants[@]}"; do
@@ -217,25 +237,45 @@ jobs:
               -PstarlingArmArch="$arch" "${properties[@]}")
             test -f "$built" || { echo "::error::$built missing (unsigned builds are named app-release-unsigned.apk)"; exit 1; }
             "$apksigner" verify --verbose --print-certs "$built"
-            # Prove the arm64 engine was built for this variant's target.
+            "$zipalign" -c -P 16 4 "$built" || { echo "::error::APK is not 16 KB page aligned"; exit 1; }
+            # Verify every packaged native library is 16 KB aligned and check
+            # arm64 ISA expectations on libstarling_jni.so.
             unpacked="$RUNNER_TEMP/apk$suffix"
             rm -rf "$unpacked"
-            unzip -q "$built" 'lib/arm64-v8a/libggml-cpu.so' -d "$unpacked"
+            unzip -q "$built" 'lib/*/*.so' -d "$unpacked"
+            readelf="$(find "$ANDROID_HOME/ndk" -path '*/bin/llvm-readelf' | sort -V | tail -1)"
+            test -x "$readelf" || { echo "::error::no llvm-readelf in the NDK; cannot verify 16 KB PT_LOAD alignment"; exit 1; }
             objdump="$(find "$ANDROID_HOME/ndk" -path '*/bin/llvm-objdump' | sort -V | tail -1)"
             test -x "$objdump" || { echo "::error::no llvm-objdump in the NDK; cannot verify the variant"; exit 1; }
-            # Disassemble to a file first so a failing objdump fails the step
-            # instead of reading as "zero instructions" (grep -c exits 1 on 0).
-            "$objdump" -d "$unpacked/lib/arm64-v8a/libggml-cpu.so" > "$unpacked/libggml-cpu.dis"
-            # Count mnemonics (tab-delimited instruction column), not symbol
-            # names or other text that merely contains the letters.
-            sdot="$(grep -cP '\tsdot\s' "$unpacked/libggml-cpu.dis" || true)"
-            smmla="$(grep -cP '\tsmmla\s' "$unpacked/libggml-cpu.dis" || true)"
-            echo "variant '${suffix:-standard}' ($arch): $sdot sdot, $smmla smmla instructions"
-            # Every variant targets dotprod; only the i8mm one may use SMMLA.
-            if [ "$sdot" -eq 0 ] \
+            shopt -s nullglob
+            sos=("$unpacked"/lib/*/*.so)
+            shopt -u nullglob
+            if [ "${#sos[@]}" -eq 0 ]; then
+              echo "::error::APK contains no native libraries"
+              exit 1
+            fi
+            for so in "${sos[@]}"; do
+              bad_align=$("$readelf" -lW "$so" | awk '$1 == "LOAD" { a = $NF; if (strtonum(a) < 16384) print $0 }')
+              if [ -n "$bad_align" ]; then
+                echo "::error::$so has PT_LOAD segment(s) with alignment < 16384:"
+                echo "$bad_align"
+                exit 1
+              fi
+            done
+            test -f "$unpacked/lib/arm64-v8a/libstarling_jni.so"
+            "$objdump" -d "$unpacked/lib/arm64-v8a/libstarling_jni.so" > "$unpacked/libstarling_jni.dis"
+            fmla="$(grep -cP '\tfmla\s' "$unpacked/libstarling_jni.dis" || true)"
+            sdot="$(grep -cP '\tsdot\s' "$unpacked/libstarling_jni.dis" || true)"
+            smmla="$(grep -cP '\tsmmla\s' "$unpacked/libstarling_jni.dis" || true)"
+            echo "variant '${suffix:-standard}' ($arch): $fmla fmla, $sdot sdot, $smmla smmla instructions"
+            # Pure-Rust aarch64 kernels emit NEON FMA (`fmla`), not `sdot`
+            # (which came from ggml's hand-written int8 dot-product kernels).
+            # Verify NEON vectorization is present and `smmla` stays absent
+            # unless the variant explicitly enables +i8mm.
+            if [ "$fmla" -eq 0 ] \
                 || { [ "$want_smmla" = yes ] && [ "$smmla" -eq 0 ]; } \
                 || { [ "$want_smmla" = no ] && [ "$smmla" -ne 0 ]; }; then
-              echo "::error::variant '${suffix:-standard}' was not built for $arch"
+              echo "::error::variant '${suffix:-standard}' failed ISA verification for $arch (fmla=$fmla, sdot=$sdot, smmla=$smmla)"
               exit 1
             fi
             mv "$built" "dist/starling-mobile-${VERSION_NAME}${suffix}.apk"

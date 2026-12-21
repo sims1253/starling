@@ -1,5 +1,6 @@
 package dev.starling.mobile.engine
 
+import android.os.Build
 import android.system.Os
 import dev.starling.mobile.BuildConfig
 import java.io.File
@@ -22,6 +23,8 @@ object NativeSupport {
     private val REQUIRED_ARM64_FEATURES = BuildConfig.ARM64_REQUIRED_CPU_FEATURES.toList()
 
     private const val THREADS_ENV = "STARLING_GGML_THREADS"
+
+    private const val RAYON_THREADS_ENV = "RAYON_NUM_THREADS"
 
     private const val ENGINE_ENV = "STARLING_ENGINE"
 
@@ -90,20 +93,27 @@ object NativeSupport {
      */
     fun applyThreadDefault() {
         if (threadsApplied) return
-        if (!System.getenv(THREADS_ENV).isNullOrEmpty()) {
+        val existingGgml = System.getenv(THREADS_ENV)?.takeIf { it.isNotEmpty() }
+        val existingRayon = System.getenv(RAYON_THREADS_ENV)?.takeIf { it.isNotEmpty() }
+        if (existingGgml != null && existingRayon != null) {
             threadsApplied = true
             return
         }
-        val maxFrequencies = (0 until Runtime.getRuntime().availableProcessors()).mapNotNull { cpu ->
-            runCatching {
-                File("/sys/devices/system/cpu/cpu$cpu/cpufreq/cpuinfo_max_freq").readText().trim().toLong()
-            }.getOrNull()
+        val threads = existingGgml ?: run {
+            val maxFrequencies = (0 until Runtime.getRuntime().availableProcessors()).mapNotNull { cpu ->
+                runCatching {
+                    File("/sys/devices/system/cpu/cpu$cpu/cpufreq/cpuinfo_max_freq").readText().trim().toLong()
+                }.getOrNull()
+            }
+            performanceCores(maxFrequencies, Runtime.getRuntime().availableProcessors()).toString()
         }
-        val threads = performanceCores(maxFrequencies, Runtime.getRuntime().availableProcessors())
-        // Marked applied only once the variable is really set, so a failed
-        // setenv is retried before the next load instead of skipped forever.
-        runCatching { Os.setenv(THREADS_ENV, threads.toString(), false) }
-            .onSuccess { threadsApplied = true }
+        // Marked applied only once both variables are set, so a failed setenv
+        // is retried before the next load instead of skipped forever.
+        val ggmlOk = existingGgml != null || runCatching { Os.setenv(THREADS_ENV, threads, false) }.isSuccess
+        val rayonOk = existingRayon != null || runCatching { Os.setenv(RAYON_THREADS_ENV, existingRayon ?: threads, false) }.isSuccess
+        if (ggmlOk && rayonOk) {
+            threadsApplied = true
+        }
     }
 
     /**
@@ -136,13 +146,37 @@ object NativeSupport {
             .joinToString(":").ifEmpty { null }
 
     /**
-     * Applies the user's GPU-acceleration preference (`auto` when enabled,
-     * `ggml` CPU-only when disabled). An explicit `STARLING_ENGINE` set in
-     * the process environment before the app started still wins.
+     * Returns true on virtual Android emulators where Vulkan is typically
+     * backed by SwiftShader software emulation (orders of magnitude slower
+     * than pure-Rust CPU SIMD for compute shaders).
+     */
+    fun isSoftwareVulkanEmulator(): Boolean = isSoftwareVulkanEmulator(
+        hardware = runCatching { Build.HARDWARE }.getOrNull(),
+        fingerprint = runCatching { Build.FINGERPRINT }.getOrNull(),
+    )
+
+    internal fun isSoftwareVulkanEmulator(hardware: String?, fingerprint: String?): Boolean {
+        val hw = hardware?.lowercase().orEmpty()
+        val fp = fingerprint?.lowercase().orEmpty()
+        return hw == "ranchu" ||
+            hw == "goldfish" ||
+            fp.contains("emu64") ||
+            fp.contains("sdk_gphone") ||
+            fp.startsWith("generic/")
+    }
+
+    /** Whether GPU acceleration should actually be used for this device. */
+    fun effectiveUseGpu(useGpu: Boolean): Boolean = useGpu && !isSoftwareVulkanEmulator()
+
+    /**
+     * Applies the user's GPU-acceleration preference (`auto` when enabled on
+     * hardware GPUs, `ggml` CPU-only when disabled or on software-Vulkan
+     * emulators). An explicit `STARLING_ENGINE` set in the process environment
+     * before the app started still wins.
      */
     fun applyEnginePreference(useGpu: Boolean) {
         if (externalEngineOverride) return
-        val value = if (useGpu) "auto" else "ggml"
+        val value = if (effectiveUseGpu(useGpu)) "auto" else "ggml"
         runCatching { Os.setenv(ENGINE_ENV, value, true) }
     }
 

@@ -76,4 +76,35 @@ class MemoryGateTest {
         )
         assertTrue(result is MemoryGate.Result.Refused)
     }
+
+    @Test
+    fun cohere2UsesOwnedAndGpuMemoryFootprint() {
+        val modelBytes = 600L * mib
+        assertEquals(1712L * mib, MemoryGate.cohere2RequiredBytes(modelBytes, useGpu = false))
+        assertEquals(2568L * mib, MemoryGate.cohere2RequiredBytes(modelBytes, useGpu = true))
+        // 12 GB phone with only 500 MiB available: GPU Cohere2 requires 768 MiB floor.
+        assertTrue(
+            MemoryGate.evaluate(
+                modelBytes = modelBytes,
+                kind = ModelKind.COHERE2,
+                availMem = 500L * mib,
+                totalMem = 12L * gib,
+                threshold = 216L * mib,
+                lowMemory = false,
+                useGpu = true,
+            ) is MemoryGate.Result.Refused,
+        )
+        // 3 GB phone refuses GPU Cohere2 (2568 MiB > 75% of 3 GiB).
+        assertTrue(
+            MemoryGate.evaluate(
+                modelBytes = modelBytes,
+                kind = ModelKind.COHERE2,
+                availMem = 2600L * mib,
+                totalMem = 3L * gib,
+                threshold = 180L * mib,
+                lowMemory = false,
+                useGpu = true,
+            ) is MemoryGate.Result.Refused,
+        )
+    }
 }

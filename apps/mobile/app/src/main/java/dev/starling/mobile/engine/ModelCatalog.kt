@@ -31,6 +31,20 @@ data class ModelDownload(
 
 object ModelCatalog {
     /**
+     * The recommended on-device model for the pure-Rust `starling-engine`:
+     * Cohere Transcribe 2.0 Nano quantized with
+     * `quants/recipes/cohere2-nano-q4pw-q8.recipe` (371 MB).
+     */
+    val RECOMMENDED_COHERE2_NANO = ModelDownload(
+        url = "https://huggingface.co/scholzmx/cohere-transcribe-2.0-nano-gguf/resolve/" +
+            "b905fd1bb513a8b8951c99b597c8cdf9cac30f7a/cohere2-nano-q4pw-q8.gguf",
+        sizeBytes = 388_675_104L,
+        sha256 = "8a785d0d35a7bce69b765dbe2653b75d104657df04fd4d8f85bef5b8f91fca13",
+        label = "Cohere Transcribe 2.0 Nano",
+        kind = ModelKind.COHERE2,
+    )
+
+    /**
      * The recommended on-device model: Parakeet TDT 0.6B v3 with every linear,
      * including the pointwise convolutions, at Q4_0 and the joint/LSTM at Q8_0
      * (364 MB; quants/recipes/parakeet-q4pw-fullimx.recipe). Against the
@@ -170,23 +184,13 @@ object ModelCatalog {
     )
 
     /**
-     * Every catalog model, the recommended one first; their file names are
-     * reserved for verified downloads (an import never takes one). Every
-     * entry pins a repository revision with its size and SHA-256 (see
-     * ModelCatalogTest). ARK-ASR-3B stays import-only: it throttles past
-     * real time on a phone CPU.
+     * Models offered for download by the pure-Rust on-device engine.
+     * Legacy GGML-only catalog entries stay defined above for filename
+     * awareness / future engine ports, while [ALL] exposes only models
+     * `crates/engine-jni` can load today.
      */
     val ALL = listOf(
-        RECOMMENDED_PARAKEET,
-        BARK_3_PRO,
-        BARK_3_CLEAN,
-        BARK_3_PLUS,
-        BARK_3,
-        QWEN3_ASR_06B,
-        ARK_ASR_06B,
-        GRANITE_SPEECH_2B,
-        QWEN3_ASR_17B,
-        MOSS_TRANSCRIBE_2B,
+        RECOMMENDED_COHERE2_NANO,
     )
 
     /** The catalog entry installed as [fileName], if any. */

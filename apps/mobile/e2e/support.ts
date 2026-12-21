@@ -8,9 +8,9 @@ export const packageId = 'dev.starling.mobile.debug';
 export const artifacts = resolve(import.meta.dirname, 'artifacts');
 export const fixture = resolve(import.meta.dirname, '../../../tests/fixtures/2086-149220-0033.wav');
 export const model = {
-  name: 'parakeet-tdt-0.6b-v3-q4pw-fullimx.gguf',
-  url: 'https://huggingface.co/scholzmx/parakeet-tdt-0.6b-v3-gguf/resolve/07008403b0ae5e49632e5d65df264933d494a281/parakeet-tdt-0.6b-v3-q4pw-fullimx.gguf',
-  sha256: '6975b243883552a41abac56fd4021aef8ec57489de8fb8854c464fb41a551e26',
+  name: 'cohere2-nano-q4pw-q8.gguf',
+  url: 'https://huggingface.co/scholzmx/cohere-transcribe-2.0-nano-gguf/resolve/b905fd1bb513a8b8951c99b597c8cdf9cac30f7a/cohere2-nano-q4pw-q8.gguf',
+  sha256: '8a785d0d35a7bce69b765dbe2653b75d104657df04fd4d8f85bef5b8f91fca13',
 };
 export const reference = "Well, I don't wish to see it any more, observed Phoebe, turning away her eyes. It is certainly very like the old portrait.";
 

@@ -25,8 +25,11 @@ class ModelCatalogTest {
     }
 
     @Test
-    fun theRecommendedModelComesFirst() {
-        assertEquals(ModelCatalog.RECOMMENDED_PARAKEET, ModelCatalog.ALL.first())
-        for (spec in ModelCatalog.ALL) assertEquals(spec, ModelCatalog.forFileName(spec.fileName))
+    fun theRecommendedModelComesFirstAndIsSupportedByRustEngine() {
+        assertEquals(ModelCatalog.RECOMMENDED_COHERE2_NANO, ModelCatalog.ALL.first())
+        for (spec in ModelCatalog.ALL) {
+            assertEquals(spec, ModelCatalog.forFileName(spec.fileName))
+            assertTrue("unsupported kind in catalog: ${spec.kind}", spec.kind in ModelKind.SUPPORTED_KINDS)
+        }
     }
 }

@@ -5,10 +5,12 @@ on:
     branches: [master, main]
     paths:
       - 'crates/engine/**'
+      - 'crates/engine-jni/**'
       - '.github/workflows/engine-rust.yml'
   pull_request:
     paths:
       - 'crates/engine/**'
+      - 'crates/engine-jni/**'
       - '.github/workflows/engine-rust.yml'
   workflow_dispatch:
 
@@ -41,3 +43,7 @@ jobs:
         run: cargo test --manifest-path crates/engine/Cargo.toml --no-default-features --no-fail-fast
       - name: Check Vulkan feature build
         run: cargo check --manifest-path crates/engine/Cargo.toml --no-default-features --features vulkan
+      - name: Check engine-jni formatting
+        run: cargo fmt --manifest-path crates/engine-jni/Cargo.toml --check
+      - name: Test engine-jni host unit tests
+        run: cargo test --manifest-path crates/engine-jni/Cargo.toml --no-default-features --features cpu-only --no-fail-fast

@@ -112,4 +112,13 @@ class NativeSupportTest {
         assertEquals(1, NativeSupport.performanceCores(emptyList(), 1))
         assertEquals(4, NativeSupport.performanceCores(listOf(3_000_000L), 8))
     }
+
+    @Test
+    fun detectsSoftwareVulkanEmulatorsWithoutFlaggingRealPhones() {
+        assertTrue(NativeSupport.isSoftwareVulkanEmulator("ranchu", "google/sdk_gphone64_x86_64/emu64xa:15/AP3A"))
+        assertTrue(NativeSupport.isSoftwareVulkanEmulator("goldfish", "generic/sdk/generic:15"))
+        assertTrue(!NativeSupport.isSoftwareVulkanEmulator("tensor", "google/mustang/mustang:16/BP2A"))
+        assertTrue(!NativeSupport.isSoftwareVulkanEmulator("qcom", "samsung/pa3qxxx/pa3q:15/AP3A"))
+        assertTrue(!NativeSupport.isSoftwareVulkanEmulator(null, null))
+    }
 }

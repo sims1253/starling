@@ -45,7 +45,7 @@ class OnDeviceTranscriptionE2ETest {
         )
         val context = instrumentation.targetContext
         val engine = OnDeviceEngine(File(context.filesDir, "e2e-model"))
-        val spec = ModelCatalog.RECOMMENDED_PARAKEET
+        val spec = ModelCatalog.RECOMMENDED_COHERE2_NANO
 
         if (!engine.hasModel()) {
             val result = ModelDownloader().download(spec, engine.downloadFile(spec)) { _, _, _ -> }

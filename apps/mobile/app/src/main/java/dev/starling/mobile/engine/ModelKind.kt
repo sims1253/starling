@@ -56,6 +56,9 @@ enum class ModelKind(
     }
 
     companion object {
+        /** Model kinds currently implemented by the pure-Rust `starling-engine` JNI bridge. */
+        val SUPPORTED_KINDS: Set<ModelKind> = setOf(COHERE2)
+
         /** u32 metadata values [detect] reads to tell model sizes apart (retained by [GgufMetadata]). */
         const val ARK_HIDDEN_SIZE_KEY = "ark.llm.hidden_size"
         const val QWEN3_HIDDEN_SIZE_KEY = "qwen3.llm.hidden_size"

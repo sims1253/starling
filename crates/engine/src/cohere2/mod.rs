@@ -5,6 +5,7 @@
 //! BatchNorm1d into depthwise Conv1d and repacking weights at load time.
 
 pub mod alignment;
+pub mod ctc_draft;
 pub mod decoder;
 pub mod tokenizer;
 
@@ -22,7 +23,10 @@ use crate::backend::{
     BackendKind, BackendPreference, ComputeBackend, GpuQuantPolicy, resolve_backend,
 };
 use crate::cohere2::alignment::{AlignmentConfig, align_chunk_words};
-use crate::cohere2::decoder::{Cohere2Decoder, DecoderConfig, DecoderLayer};
+use crate::cohere2::ctc_draft::{
+    CtcCopyDrafter, collapse_ctc_to_decoder_ids, ctc_argmax_ids_from_logits,
+};
+use crate::cohere2::decoder::{Cohere2Decoder, DecoderConfig, DecoderLayer, SpeculativeOptions};
 use crate::cohere2::tokenizer::Cohere2Tokenizer;
 use crate::conformer::{
     ConformerConvModule, ConvSubsampler, FastConformerConfig, FastConformerEncoder,
@@ -1294,6 +1298,8 @@ impl Cohere2Model {
         mel: &MelFeatures,
         t_enc: usize,
         tapped: &[(usize, Vec<f32>)],
+        want_ctc: bool,
+        want_boundary: bool,
         cancel: &CancelToken,
     ) -> Result<(Option<Vec<f32>>, Option<Vec<f32>>)> {
         // Run host-resident alignment heads on CPU SIMD to avoid wasteful per-op
@@ -1303,12 +1309,12 @@ impl Cohere2Model {
         let mut boundary_logits = None;
         if let Some(ref heads) = self.alignment {
             for (layer_idx, hidden) in tapped {
-                if *layer_idx == self.config.align.word_timestamp_layer {
+                if want_ctc && *layer_idx == self.config.align.word_timestamp_layer {
                     let mut ctc = vec![0.0f32; t_enc * heads.ctc.out_features()];
                     cpu.linear(hidden, t_enc, &heads.ctc, &mut ctc)?;
                     ctc_logits = Some(ctc);
                 }
-                if *layer_idx == self.config.align.word_boundary_layer {
+                if want_boundary && *layer_idx == self.config.align.word_boundary_layer {
                     boundary_logits = Some(heads.boundary.forward(
                         &cpu,
                         &self.config.align,
@@ -1335,15 +1341,30 @@ impl Cohere2Model {
         want_alignment: bool,
         cancel: &CancelToken,
     ) -> Result<(Vec<f32>, usize, usize, Option<Vec<f32>>, Option<Vec<f32>>)> {
-        let do_align = want_alignment && self.alignment.is_some();
-        let taps = if do_align {
-            vec![
-                self.config.align.word_timestamp_layer,
-                self.config.align.word_boundary_layer,
-            ]
-        } else {
-            Vec::new()
-        };
+        self.run_encoder_with_heads(mel, want_alignment, want_alignment, cancel)
+    }
+
+    /// Runs encoder + multimodal projector with independent toggles for the CTC
+    /// head (`word_timestamp_layer`) and the dilated word-boundary head
+    /// (`word_boundary_layer`), so CTC self-speculative drafting skips the
+    /// expensive boundary head when word timestamps are not requested.
+    #[allow(clippy::type_complexity)]
+    pub fn run_encoder_with_heads(
+        &self,
+        mel: &MelFeatures,
+        want_ctc: bool,
+        want_boundary: bool,
+        cancel: &CancelToken,
+    ) -> Result<(Vec<f32>, usize, usize, Option<Vec<f32>>, Option<Vec<f32>>)> {
+        let do_ctc = want_ctc && self.alignment.is_some();
+        let do_boundary = want_boundary && self.alignment.is_some();
+        let mut taps = Vec::with_capacity(2);
+        if do_ctc {
+            taps.push(self.config.align.word_timestamp_layer);
+        }
+        if do_boundary {
+            taps.push(self.config.align.word_boundary_layer);
+        }
         #[cfg(any(
             feature = "wgpu",
             feature = "vulkan",
@@ -1363,8 +1384,8 @@ impl Cohere2Model {
             let (enc_proj_h, tapped) =
                 gpu.run_encoder_from_handle(sub_h, t_enc, valid_enc, &taps, cancel)?;
             let proj = gpu.read_f32(enc_proj_h, t_enc * self.projector.out_features())?;
-            let (ctc_logits, boundary_logits) = if do_align {
-                self.run_alignment_heads(mel, t_enc, &tapped, cancel)?
+            let (ctc_logits, boundary_logits) = if do_ctc || do_boundary {
+                self.run_alignment_heads(mel, t_enc, &tapped, do_ctc, do_boundary, cancel)?
             } else {
                 (None, None)
             };
@@ -1384,14 +1405,16 @@ impl Cohere2Model {
 
         let mut ctc_logits = None;
         let mut boundary_logits = None;
-        if do_align && let Some(ref heads) = self.alignment {
+        if (do_ctc || do_boundary)
+            && let Some(ref heads) = self.alignment
+        {
             for (layer_idx, hidden) in &enc.tapped {
-                if *layer_idx == self.config.align.word_timestamp_layer {
+                if do_ctc && *layer_idx == self.config.align.word_timestamp_layer {
                     let mut ctc = vec![0.0f32; enc.n_frames * heads.ctc.out_features()];
                     cpu.linear(hidden, enc.n_frames, &heads.ctc, &mut ctc)?;
                     ctc_logits = Some(ctc);
                 }
-                if *layer_idx == self.config.align.word_boundary_layer {
+                if do_boundary && *layer_idx == self.config.align.word_boundary_layer {
                     boundary_logits = Some(heads.boundary.forward(
                         &cpu,
                         &self.config.align,
@@ -1451,6 +1474,27 @@ impl AsrProvider for Cohere2Model {
         let mut full_text = String::new();
         let mut all_words: Vec<WordSpan> = Vec::new();
         let mut alignment_ok = options.word_timestamps && self.alignment.is_some();
+        let spec_max_k: Option<usize> =
+            if self.alignment.is_some() && !self.tokenizer.align_to_decoder.is_empty() {
+                std::env::var("STARLING_COHERE2_SPECULATIVE")
+                    .ok()
+                    .and_then(|v| {
+                        let t = v.trim().to_ascii_lowercase();
+                        if t.is_empty() || matches!(t.as_str(), "0" | "false" | "no") {
+                            None
+                        } else {
+                            let k = std::env::var("STARLING_COHERE2_SPECULATIVE_K")
+                                .ok()
+                                .and_then(|kv| kv.trim().parse::<usize>().ok())
+                                .filter(|&kv| (1..=16).contains(&kv))
+                                .unwrap_or(6);
+                            Some(k)
+                        }
+                    })
+            } else {
+                None
+            };
+        let want_ctc = alignment_ok || spec_max_k.is_some();
 
         let _profile = std::env::var("STARLING_PROFILE")
             .map(|v| {
@@ -1523,12 +1567,17 @@ impl AsrProvider for Cohere2Model {
                     let dec_ms = tp.elapsed().as_secs_f64() * 1000.0;
                     let tp = std::time::Instant::now();
                     let (ctc, bnd) = if alignment_ok {
-                        self.run_alignment_heads(&mel, t_enc, &tapped, cancel)?
+                        self.run_alignment_heads(&mel, t_enc, &tapped, true, true, cancel)?
                     } else {
                         (None, None)
                     };
                     let aln_ms = tp.elapsed().as_secs_f64() * 1000.0;
                     if _profile {
+                        if spec_max_k.is_some() {
+                            eprintln!(
+                                "  [PROFILE GPU] STARLING_COHERE2_SPECULATIVE is CPU-decoder only; resident GPU path uses greedy decode_greedy_dev"
+                            );
+                        }
                         eprintln!(
                             "  [PROFILE GPU t_enc={t_enc} n_tok={}] mel={_mel_ms:.1}ms sub={sub_ms:.1}ms enc={enc_ms:.1}ms dec={dec_ms:.1}ms align={aln_ms:.1}ms",
                             tokens.len()
@@ -1538,20 +1587,63 @@ impl AsrProvider for Cohere2Model {
                 } else {
                     let tp = std::time::Instant::now();
                     let (enc_proj, t_enc, valid_enc, ctc_logits, boundary_logits) =
-                        self.run_encoder(&mel, alignment_ok, cancel)?;
+                        self.run_encoder_with_heads(&mel, want_ctc, alignment_ok, cancel)?;
                     let enc_ms = tp.elapsed().as_secs_f64() * 1000.0;
                     cancel.check()?;
                     let tp = std::time::Instant::now();
-                    let (tokens, _) = self.decoder.decode_greedy(
-                        self.backend.as_ref(),
-                        &enc_proj,
-                        t_enc,
-                        valid_enc,
-                        &prompt_ids,
-                        self.config.tokens.eos_id as i32,
-                        false,
-                        cancel,
-                    )?;
+                    let tokens = if let (Some(max_k), Some(ctc)) =
+                        (spec_max_k, ctc_logits.as_deref())
+                    {
+                        let ctc_vocab = self
+                            .alignment
+                            .as_ref()
+                            .map_or(self.config.align.vocab_size, |a| a.ctc.out_features());
+                        let argmax = ctc_argmax_ids_from_logits(ctc, valid_enc, ctc_vocab);
+                        let draft_src = collapse_ctc_to_decoder_ids(
+                            &argmax,
+                            self.config.align.blank_id as i32,
+                            &self.tokenizer.align_to_decoder,
+                        );
+                        let mut drafter = CtcCopyDrafter::new(draft_src, max_k, 16);
+                        let mut propose = |prefix: &[i32], cap: usize| drafter.propose(prefix, cap);
+                        let mut spec = SpeculativeOptions {
+                            max_draft: max_k,
+                            propose: &mut propose,
+                        };
+                        let (toks, stats) = self.decoder.decode_speculative(
+                            self.backend.as_ref(),
+                            &enc_proj,
+                            t_enc,
+                            valid_enc,
+                            &prompt_ids,
+                            self.config.tokens.eos_id as i32,
+                            &mut spec,
+                            cancel,
+                        )?;
+                        if _profile {
+                            eprintln!(
+                                "  [PROFILE SPEC] proposed={} accepted={} verify_steps={} single_steps={}",
+                                stats.proposed,
+                                stats.accepted,
+                                stats.verify_steps,
+                                stats.single_steps
+                            );
+                        }
+                        toks
+                    } else {
+                        self.decoder
+                            .decode_greedy(
+                                self.backend.as_ref(),
+                                &enc_proj,
+                                t_enc,
+                                valid_enc,
+                                &prompt_ids,
+                                self.config.tokens.eos_id as i32,
+                                false,
+                                cancel,
+                            )?
+                            .0
+                    };
                     let dec_ms = tp.elapsed().as_secs_f64() * 1000.0;
                     if _profile {
                         eprintln!(
@@ -1571,18 +1663,53 @@ impl AsrProvider for Cohere2Model {
                 )))]
                 {
                     let (enc_proj, t_enc, valid_enc, ctc_logits, boundary_logits) =
-                        self.run_encoder(&mel, alignment_ok, cancel)?;
+                        self.run_encoder_with_heads(&mel, want_ctc, alignment_ok, cancel)?;
                     cancel.check()?;
-                    let (tokens, _) = self.decoder.decode_greedy(
-                        self.backend.as_ref(),
-                        &enc_proj,
-                        t_enc,
-                        valid_enc,
-                        &prompt_ids,
-                        self.config.tokens.eos_id as i32,
-                        false,
-                        cancel,
-                    )?;
+                    let tokens = if let (Some(max_k), Some(ctc)) =
+                        (spec_max_k, ctc_logits.as_deref())
+                    {
+                        let ctc_vocab = self
+                            .alignment
+                            .as_ref()
+                            .map_or(self.config.align.vocab_size, |a| a.ctc.out_features());
+                        let argmax = ctc_argmax_ids_from_logits(ctc, valid_enc, ctc_vocab);
+                        let draft_src = collapse_ctc_to_decoder_ids(
+                            &argmax,
+                            self.config.align.blank_id as i32,
+                            &self.tokenizer.align_to_decoder,
+                        );
+                        let mut drafter = CtcCopyDrafter::new(draft_src, max_k, 16);
+                        let mut propose = |prefix: &[i32], cap: usize| drafter.propose(prefix, cap);
+                        let mut spec = SpeculativeOptions {
+                            max_draft: max_k,
+                            propose: &mut propose,
+                        };
+                        self.decoder
+                            .decode_speculative(
+                                self.backend.as_ref(),
+                                &enc_proj,
+                                t_enc,
+                                valid_enc,
+                                &prompt_ids,
+                                self.config.tokens.eos_id as i32,
+                                &mut spec,
+                                cancel,
+                            )?
+                            .0
+                    } else {
+                        self.decoder
+                            .decode_greedy(
+                                self.backend.as_ref(),
+                                &enc_proj,
+                                t_enc,
+                                valid_enc,
+                                &prompt_ids,
+                                self.config.tokens.eos_id as i32,
+                                false,
+                                cancel,
+                            )?
+                            .0
+                    };
                     (tokens, t_enc, valid_enc, ctc_logits, boundary_logits)
                 }
             };

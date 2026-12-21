@@ -9,13 +9,10 @@ on:
     branches: [main, master]
     paths:
       - apps/mobile/**
-      - cpp/**
-      - third_party/**
+      - crates/engine/**
+      - crates/engine-jni/**
       - packages/contracts/**
       - tests/fixtures/**
-      - CMakeLists.txt
-      - CMakePresets.json
-      - scripts/apply_ggml_patches.sh
       # The Licenses screen's notices (app/build.gradle.kts) and its test.
       - licenses/**
       - LICENSE
@@ -24,13 +21,10 @@ on:
   pull_request:
     paths:
       - apps/mobile/**
-      - cpp/**
-      - third_party/**
+      - crates/engine/**
+      - crates/engine-jni/**
       - packages/contracts/**
       - tests/fixtures/**
-      - CMakeLists.txt
-      - CMakePresets.json
-      - scripts/apply_ggml_patches.sh
       # The Licenses screen's notices (app/build.gradle.kts) and its test.
       - licenses/**
       - LICENSE
@@ -52,24 +46,28 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          submodules: recursive
           persist-credentials: false
-      - name: Read the native dependency revision
-        id: ggml
-        run: echo "sha=$(git rev-parse HEAD:third_party/ggml)" >> "$GITHUB_OUTPUT"
-      - uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2.28
-        with:
-          # Shared with apps.yml. ccache also hashes the compiler, ABI and
-          # flags for each object, so both Android ABIs remain covered.
-          key: android-ndk28.2.13676358-cmake3.31.1-${{ steps.ggml.outputs.sha }}-${{ hashFiles('third_party/ggml-patches/**', 'apps/mobile/app/build.gradle.kts') }}
-          restore-keys: android-ndk28.2.13676358-cmake3.31.1
-          max-size: 1G
-          save: ${{ github.event_name == 'push' }}
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
         with:
           distribution: temurin
           java-version: 17
           cache: gradle
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: '1.98.1'
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: crates/engine-jni
+          shared-key: android-rust-jni
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Ensure Android NDK 28.2.13676358 is installed
+        run: |
+          if [ ! -d "$ANDROID_HOME/ndk/28.2.13676358" ]; then
+            SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+            { yes || true; } | "$SDKMANAGER" "ndk;28.2.13676358" > /dev/null
+            test -d "$ANDROID_HOME/ndk/28.2.13676358"
+          fi
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24.8.0
@@ -95,7 +93,7 @@ jobs:
       - name: Build the app and test APKs
         working-directory: apps/mobile
         shell: bash
-        run: ./gradlew --no-daemon -PstarlingCompilerLauncher=ccache assembleDebug assembleDebugAndroidTest
+        run: ./gradlew --no-daemon assembleDebug assembleDebugAndroidTest
       - name: Run instrumented and acceptance tests
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         with:
@@ -107,7 +105,7 @@ jobs:
           disable-animations: true
           working-directory: apps/mobile
           script: |
-            ./gradlew --no-daemon -PstarlingCompilerLauncher=ccache connectedDebugAndroidTest
+            ./gradlew --no-daemon connectedDebugAndroidTest
             cd e2e && npm test
       - name: Upload test reports
         if: always()

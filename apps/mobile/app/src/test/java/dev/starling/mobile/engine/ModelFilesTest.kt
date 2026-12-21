@@ -97,8 +97,10 @@ class ModelFilesTest {
     }
 
     @Test
-    fun `accepts every speech model kind and reports what it found`() {
-        assertNull(ModelFiles.validateStaged(stagedOf(ModelKindTest.gguf("parakeet.preprocessor.normalize" to "per_feature"))))
+    fun `detects every speech model kind and accepts only rust-supported kinds in validateStaged`() {
+        val parakeet = stagedOf(ModelKindTest.gguf("parakeet.preprocessor.normalize" to "per_feature"))
+        assertEquals(ModelKind.Detection.Supported(ModelKind.PARAKEET, ModelKind.PARAKEET.label), ModelFiles.inspect(parakeet))
+        assertTrue(ModelFiles.validateStaged(parakeet)!!.contains("pure-Rust"))
         for ((architecture, kind) in listOf(
             "moss_transcribe" to ModelKind.MOSS,
             "ark" to ModelKind.ARK,
@@ -107,11 +109,15 @@ class ModelFilesTest {
             "cohere2" to ModelKind.COHERE2,
         )) {
             val staged = stagedOf(ModelKindTest.gguf("general.architecture" to architecture))
-            assertNull(architecture, ModelFiles.validateStaged(staged))
             assertEquals(
                 ModelKind.Detection.Supported(kind, kind.label),
                 ModelFiles.inspect(staged),
             )
+            if (kind in ModelKind.SUPPORTED_KINDS) {
+                assertNull(architecture, ModelFiles.validateStaged(staged))
+            } else {
+                assertTrue(architecture, ModelFiles.validateStaged(staged)!!.contains("pure-Rust"))
+            }
         }
     }
 
