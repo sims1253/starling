@@ -8,10 +8,11 @@ test('Starling desktop', { timeout: 90000 }, async (t) => {
   const app = await _electron.launch({
     args: ['.', '--mock', '--ozone-platform=x11', '--slow-cleanup', '--use-fake-device-for-media-stream'],
   })
+  // Playwright drops the application dispatcher on close. Keep the OS handle.
+  const electron = app.process()
   const errors = []
   try {
     const page = await app.firstWindow()
-    page.setDefaultTimeout(5000)
     page.on('pageerror', (e) => errors.push(e.message))
     const key = (key) => page.keyboard.press(key)
     const button = (name) => page.getByRole('button', { name, exact: true })
@@ -20,7 +21,9 @@ test('Starling desktop', { timeout: 90000 }, async (t) => {
       await page.getByRole('heading', { name, level: 1 }).waitFor()
     }
     const wait = (text) => page.getByText(text, { exact: true }).first().waitFor()
+    // Give the cold Electron renderer its normal startup budget.
     await button('Play').waitFor()
+    page.setDefaultTimeout(5000)
     await page.evaluate(axe.source)
     await t.test('sandboxed preload and validated requests', async () => {
       assert.equal(await page.evaluate(() => Notification.permission), 'denied')
@@ -229,12 +232,14 @@ test('Starling desktop', { timeout: 90000 }, async (t) => {
       )
     })
     assert.deepEqual(errors, [])
-    const exited = once(app.process(), 'exit')
+    const exited = once(electron, 'exit')
+    const closed = once(app, 'close')
     await page.close()
+    await closed
     const [code] = await exited
     assert.equal(code, 0)
   } finally {
-    if (app.process().exitCode === null) await app.close()
+    if (electron.exitCode === null) await app.close()
   }
 })
 

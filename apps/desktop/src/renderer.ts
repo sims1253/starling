@@ -51,7 +51,9 @@ const DesktopApp = Html.component({ name: 'DesktopApp', model: State, message: M
         mic: false,
         permission: $.model.mic ? 'Check stopped' : $.model.permission,
       }).run(HtmlCommand.focus(heading, () => Component.noop))
-      return $.model.page === 'Scratchpad' || $.model.page === 'Quick setup'
+      if (page === 'Diagnostics' && $.model.data?.resident?.status)
+        return step.run(Send.make({ intent: { _tag: 'Check' } }))
+      return !$.model.data?.resident && ($.model.page === 'Scratchpad' || $.model.page === 'Quick setup')
         ? step.run(Send.make({ intent: { _tag: 'Cancel' } }))
         : step
     },
@@ -71,7 +73,7 @@ const DesktopApp = Html.component({ name: 'DesktopApp', model: State, message: M
       $.evolve({
         notice: intent._tag === 'Clean' ? 'Preparing draft…' : '',
         noticeId: $.model.noticeId + 1,
-        version: intent._tag === 'Process' ? -1 : $.model.version,
+        version: intent._tag === 'Process' || intent._tag === 'Reprocess' ? -1 : $.model.version,
         ...(intent._tag === 'Edit' ? { typing: intent.value, pending: $.model.pending + 1 } : {}),
       }).run(Send.make({ intent })),
     Result: ($, { notice, edit, data, created }) =>

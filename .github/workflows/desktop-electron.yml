@@ -8,6 +8,8 @@ on:
       - assets/branding/starling-logo.webp
       - tests/fixtures/2086-149220-0033.wav
       - packages/contracts/runtime-protocol/**
+      - packages/contracts/resident-ipc/**
+      - apps/desktop-gpui/crates/resident/**
       - .github/workflows/desktop-electron.yml
   push:
     branches: [main, master]
@@ -17,6 +19,8 @@ on:
       - assets/branding/starling-logo.webp
       - tests/fixtures/2086-149220-0033.wav
       - packages/contracts/runtime-protocol/**
+      - packages/contracts/resident-ipc/**
+      - apps/desktop-gpui/crates/resident/**
       - .github/workflows/desktop-electron.yml
   workflow_dispatch:
 
@@ -30,7 +34,7 @@ concurrency:
 jobs:
   desktop:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 35
     defaults:
       run:
         working-directory: apps/desktop
@@ -43,6 +47,16 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: apps/desktop/package-lock.json
+      - name: Install resident build dependencies
+        working-directory: apps/desktop-gpui
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev
+          rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: apps/desktop-gpui
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Install dependencies and the pinned Electron binary
         run: |
           npm ci --allow-remote=root

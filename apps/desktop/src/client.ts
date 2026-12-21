@@ -110,11 +110,11 @@ export class Send extends Command.Service<Send>()('starling/Send', {
       const service = yield* Desktop
       return ({ intent }) =>
         Effect.tryPromise(() => service.send(intent)).pipe(
-          Effect.timeout(5000),
+          Effect.timeout(['Register', 'Catalog', 'Load', 'Reprocess'].includes(intent._tag) ? 300000 : 5000),
           Effect.match({
-            onSuccess: ({ notice, data, savedModeId }) =>
+            onSuccess: ({ notice, data, savedModeId, error }) =>
               Msg.Result({
-                notice,
+                notice: error ? error.code + ' · ' + error.message : notice,
                 data,
                 edit: intent._tag === 'Edit',
                 created:
