@@ -34,6 +34,14 @@
       "texts": ["licenses/texts/vulkan-headers.txt", "spdx:Apache-2.0"]
     },
     {
+      "name": "LiteRT (Google Tensor dispatch glue)",
+      "version": "",
+      "license": "Apache-2.0",
+      "url": "https://github.com/google-ai-edge/LiteRT",
+      "apps": [],
+      "texts": ["licenses/texts/litert.txt", "spdx:Apache-2.0"]
+    },
+    {
       "name": "Atkinson Hyperlegible Next",
       "version": "",
       "license": "OFL-1.1",

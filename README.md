@@ -50,13 +50,14 @@ cd apps/desktop-gpui
 cargo run -p starling-gpui --release
 ```
 
-## Prebuilt experimental downloads
+## Nightly builds
 
-[Experimental releases](https://github.com/sims1253/starling/releases?q=experimental&expanded=true)
-publish Linux and Windows desktop archives, CPU/Vulkan/CUDA `starling-serve`
-binaries, and an Android APK after each successful `master` build. Read the
-[experimental install guide](docs/experimental-releases.md) for downloads and
-setup steps.
+[Nightly releases](https://github.com/sims1253/starling/releases?q=nightly&expanded=true)
+publish portable desktop archives (Linux x64, Windows x64, macOS arm64 — each
+bundling the Electron UI, `starlingd`, the floating pill, and `starling` CLI),
+the signed arm64 Android APK, and an unsigned iOS Simulator app whenever
+`master` changes. Read the [nightly install guide](docs/experimental-releases.md)
+for downloads and setup steps.
 
 ## Android and iOS
 
@@ -134,7 +135,7 @@ GGUF converters). The retired Python/CUDA research backend lives at the git tag
 [Architecture and platform status](docs/monorepo.md) · [Models](docs/models.md) ·
 [API](docs/api.md) · [Native serving](docs/native-serving.md) ·
 [Runtime prerequisites](docs/release-runtime.md) ·
-[Experimental builds](docs/experimental-releases.md) ·
+[Nightly builds](docs/experimental-releases.md) ·
 [Quantization tools](quants/README.md) · [Quantization notes](docs/quantization.md) ·
 [Benchmarks](docs/benchmarks.md) · [GGML engine notes](docs/ggml-engine.md) ·
 [Fast Vulkan engines](docs/fast-engine.md) ·

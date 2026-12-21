@@ -825,22 +825,16 @@ class OnDeviceEngine(
         // mirroring starling-serve's warmup.
         if (StarlingNative.transcribe(handle, FloatArray(Warmup.SAMPLES), Warmup.SAMPLE_RATE) == null) {
             val error = StarlingNative.lastError(handle)
-            // The same discrimination as ModelLifetime: an allocation that
-            // did not fit (another model, or more free memory, may work) or
-            // a preflight refusal is recoverable, so the warmup leaves the
-            // model resident for the first real request to report; only a
-            // lost/wedged device is fatal to the handle.
+            // Any GPU driver failure during warmup wedges the GPU latch in
+            // crates/engine-jni; unload the handle immediately so the caller
+            // sees the failure (and ModelLifetime stops speculative preloads).
             if (error != null && ModelLifetime.isDriverFailure(error)) {
-                // #325: a GPU driver that fails the warmup fails every request
-                // after it. Report it instead of serving from a broken handle;
-                // the caller decides whether a retry is wanted (speculative
-                // preloads never retry it, see ModelLifetime).
                 unload()
                 loadError = error
                 return "The on-device engine failed its warmup: $error"
             }
             // Any other warmup failure is left to the first real request,
-            // which reports its own error (the pre-#229 behavior).
+            // which reports its own error.
         }
         observer.loaded(modelFile.name, acceleratorLocked())
         return null

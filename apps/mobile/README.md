@@ -99,10 +99,10 @@ other apps. The **⌨** key returns to your previous keyboard.
 
 ## Release builds and signing
 
-[Experimental releases](https://github.com/sims1253/starling/releases?q=experimental&expanded=true)
-publish an arm64 APK (**Starling Experimental**,
-`dev.starling.mobile.experimental`) after each `master` build. Tagged `v*` or
-`android-v*` releases publish signed APKs via
+[Nightly releases](https://github.com/sims1253/starling/releases?q=nightly&expanded=true)
+publish a signed arm64 APK (`starling-mobile-arm64.apk`, installed as
+**Starling Experimental**, `dev.starling.mobile.experimental`) whenever
+`master` changes. Tagged `v*` or `android-v*` releases publish signed APKs via
 `.github/workflows/release-android.yml`.
 
 Release signing reads four secrets (`STARLING_ANDROID_KEYSTORE_BASE64`,

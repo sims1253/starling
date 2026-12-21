@@ -5,9 +5,9 @@ daemon (`starlingd`), the native floating pill (`starling-pill`), platform and
 text-insertion crates, and the existing GPUI desktop app (`starling-gpui`).
 
 The on-demand Electron + Effect UI lives in [`apps/desktop/`](../desktop/README.md)
-and talks to `starlingd` over Resident IPC v1. `starling-gpui` remains the
-currently packaged desktop app in experimental releases while the Electron +
-`starlingd` transition completes.
+and talks to `starlingd` over Resident IPC v1. Nightly desktop releases package
+`apps/desktop` together with `starlingd` and `starling`; `starling-gpui` remains
+available to build from source here.
 
 ## Workspace layout
 
@@ -46,16 +46,13 @@ PipeWire/PulseAudio microphone source. If your shell has `rustup` shim path
 issues, add `~/.rustup/toolchains/1.100.1-x86_64-unknown-linux-gnu/bin` to
 `PATH` first.
 
-## Packaging (`starling-gpui`)
+## Packaging
 
-[Experimental releases](https://github.com/sims1253/starling/releases?q=experimental&expanded=true)
-publish unsigned Linux and Windows `starling-gpui` archives from
-`.github/workflows/package-desktop.yml`. Those archives bundle CPU and Vulkan
-`starling-serve` binaries in `engines/`.
-
+Nightly desktop builds (`.github/workflows/package-desktop.yml`) package the
+Electron UI (`apps/desktop/`) with `starlingd` and `starling` for Linux,
+Windows, and macOS. For local macOS `starling-gpui` packaging,
 `scripts/package-macos.sh` builds a universal (`aarch64` + `x86_64`)
-`Starling.app` bundle and `target/package/Starling-macOS-universal.dmg` on
-macOS pushes (`desktop-gpui-rust.yml`).
+`Starling.app` bundle and `target/package/Starling-macOS-universal.dmg`.
 
 ### Built-in engine for `starling-gpui`
 

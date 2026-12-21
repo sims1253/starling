@@ -54,11 +54,11 @@ remains archived at git tag `python-research-final`.
 
 | Target | Active runtime | Notes |
 | --- | --- | --- |
-| Linux desktop | `starlingd` + `apps/desktop` (Electron) and `starling-gpui` | Experimental releases currently package `starling-gpui`; Electron + `starlingd` is tested in `desktop-electron.yml` |
-| Windows desktop | `starlingd` + `apps/desktop` (Electron) and `starling-gpui` | Experimental releases package unsigned `starling-gpui` zip archives; named-pipe host tests run on Windows CI |
-| macOS desktop | `starling-gpui` (universal DMG) and `starlingd` + `apps/desktop` | CI compiles and packages unsigned universal `Starling.app` DMG; notarization is separate |
-| Android | Pure-Rust `libstarling_jni.so` (Cohere 2.0-nano) | Recorder, voice keyboard, and system speech recognizer run offline; tested on emulator CI |
-| iOS / iPadOS | SwiftUI recorder -> `starling-serve` | Standalone recorder with share/copy (no keyboard extension or on-device engine) |
+| Linux desktop | `starlingd` + `apps/desktop` (Electron) | Packaged in nightly releases (`starling-desktop-linux-x64.tar.gz`); `starling-gpui` builds from source |
+| Windows desktop | `starlingd` + `apps/desktop` (Electron) | Packaged in nightly releases (`starling-desktop-windows-x64.zip`, unsigned); named-pipe host tests run on Windows CI |
+| macOS desktop | `starlingd` + `apps/desktop` (Electron) | Packaged in nightly releases (`starling-desktop-macos-arm64.zip`, not notarized) |
+| Android | Pure-Rust `libstarling_jni.so` (Cohere 2.0-nano) | Recorder, voice keyboard, and system speech recognizer run offline; signed arm64 APK in nightly releases |
+| iOS / iPadOS | SwiftUI recorder -> `starling-serve` | Standalone recorder with share/copy (unsigned Simulator zip in nightly releases; no keyboard extension or on-device engine) |
 
 ## Durability and fidelity rules
 

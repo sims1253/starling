@@ -1,104 +1,87 @@
-# Try the current master build
+# Try the nightly master build
 
-Open [Experimental releases](https://github.com/sims1253/starling/releases?q=experimental&expanded=true)
-and pick the highest build number marked **Pre-release**. Download the file for
-your machine from **Assets**. No GitHub account or compiler is needed.
+Open [Nightly releases](https://github.com/sims1253/starling/releases?q=nightly&expanded=true)
+and pick the latest **Pre-release** entry. Download the archive for your
+machine and its matching `.sha256` file from **Assets**. No GitHub account or
+compiler is needed.
 
-Every push to `master` starts a build. A passing build publishes all packages
-together; a failing build leaves earlier downloads intact. Builds can finish
-out of order, so check the build number for the newest one.
+The nightly workflow (`.github/workflows/nightly.yml`) runs daily at 03:23 UTC
+and builds only when `master` has moved since the last published nightly. It
+publishes all five packages together before removing older nightlies; failed
+runs leave the previous nightly intact. Tagged stable releases keep GitHub's
+**Latest** label.
 
-## Choose your download
+## Downloads
 
-| Machine | Download |
+| Platform | Asset |
 | --- | --- |
-| Linux desktop (CPU or Vulkan GPU) | `starling-gpui-linux-x64.tar.gz` |
-| Windows desktop (CPU or Vulkan GPU) | `starling-gpui-windows-x64.zip` |
-| NVIDIA RTX 5090 (CUDA) | Desktop archive + `starling-serve-<platform>-cuda` archive |
-| Headless or scripted server | `starling-serve-<platform>-<backend>` (CPU, Vulkan, CUDA) |
-| Android (arm64) | `starling-mobile-*.apk` |
+| Linux desktop (x64) | `starling-desktop-linux-x64.tar.gz` |
+| Windows desktop (x64) | `starling-desktop-windows-x64.zip` |
+| macOS desktop (Apple Silicon) | `starling-desktop-macos-arm64.zip` |
+| Android (arm64) | `starling-mobile-arm64.apk` |
+| iOS Simulator (unsigned) | `starling-ios-simulator.zip` |
 
-Desktop archives ship CPU and Vulkan `starling-serve` binaries in `engines/`
-and launch one as a local sidecar (Vulkan first when a Vulkan driver is
-present, otherwise CPU). Experimental CUDA binaries target SM 120 (RTX 5090)
-and stay a separate download; connect to them using **Manual server mode**.
-Tagged stable releases keep wider CUDA targets.
+Every desktop archive bundles the on-demand Electron + Effect UI, the resident
+Rust daemon (`starlingd`) with the floating recording pill, the pure-Rust
+CubeCL/SIMD speech engine, and the `starling` CLI (placed next to `starlingd`
+under `resources/`, or `Contents/Resources` on macOS).
 
-## Linux desktop
+## Desktop (Linux, Windows, macOS)
 
-Built on Ubuntu 24.04 (requires Ubuntu 24.04 or newer with Wayland or X11 and
-a working PipeWire/PulseAudio microphone). Install the runtime libraries:
+1. Verify the checksum (`sha256sum -c starling-desktop-linux-x64.tar.gz.sha256`
+   on Linux, `shasum -a 256 -c` on macOS).
+2. Extract the archive and launch Starling. Electron starts `starlingd`
+   automatically; closing the last window exits Electron while dictation and
+   the floating pill continue in `starlingd`.
+3. Open **Models** to download or register **Cohere Transcribe 2.0-nano**
+   (450M) or **Cohere Transcribe 2.0** (2B), then test capture in
+   **Quick setup** or **Scratchpad**.
+
+Linux requires Ubuntu 24.04 or a compatible distro with Wayland or X11,
+PipeWire/PulseAudio, and these system libraries:
 
 ```bash
 sudo apt install libasound2t64 libxcb1 libxkbcommon0 libxkbcommon-x11-0 \
   libwayland-client0 libvulkan1 libfontconfig1
 ```
 
-1. Extract the archive and run `./starling-gpui`.
-2. Pick a model in Settings. Downloads are verified and stored in
-   `~/.local/share/starling-gpui/models/`.
-3. Record a short take and use **Copy** to paste the transcript.
-
-The bundled engines' prerequisites are listed in `engines/RUNTIME.md`.
-
-## Windows desktop
-
-1. Install the [Microsoft Visual C++ x64 Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist).
-2. Extract the zip and run `starling-gpui.exe` (unsigned, so Windows may show a
-   SmartScreen warning).
-3. Pick a model in Settings (stored in `%APPDATA%\starling-gpui\models\`).
-
-## Advanced: run your own server
-
-To compare backends, run headless, or use CUDA, download a
-`starling-serve-<platform>-<backend>` archive, install the prerequisites in its
-`RUNTIME.md`, fetch a GGUF model from [`docs/models.md`](https://github.com/sims1253/starling/blob/master/docs/models.md),
-and start the server:
-
-```bash
-./starling-serve-linux-vulkan --model cohere2 --gguf /path/to/model.gguf --port 8181
-```
-
-In the desktop app, open Settings → **Manual server mode** and point it at
-`http://127.0.0.1:8181`. GPU drivers and CUDA runtime libraries are never
-bundled.
+Windows and macOS nightlies are unsigned and not notarized, so the OS may show
+a security prompt on first launch.
 
 ## Android
 
-Download and open the experimental APK on an arm64 Android phone (Android 8.0+
-with ARMv8.2 dotprod/FP16). Allow installs from your browser or file manager
-when prompted.
+Download and open `starling-mobile-arm64.apk` on an arm64 Android phone
+(Android 8.0+ with ARMv8.2 dotprod/FP16). Allow installs from your browser or
+file manager when prompted.
 
 It installs as **Starling Experimental** (`dev.starling.mobile.experimental`)
-beside the regular app, with its own settings and history. Future experimental
+beside the regular app, with its own settings and recordings. Future nightly
 APKs update in place using the repository's persistent signing key.
 
 Open the app and tap **Download recommended model** to fetch **Cohere
 Transcribe 2.0 Nano** (371 MB). Transcription runs offline on the pure-Rust
-engine (Vulkan/WGPU GPU with automatic NEON CPU fallback). Tap **Keep models
-across reinstalls** to store models in `Starling/models` on shared storage.
-To dictate into other apps, enable **Starling Experimental Voice Input** in
-Android keyboard settings. See [`apps/mobile/README.md`](https://github.com/sims1253/starling/blob/master/apps/mobile/README.md)
-for voice-keyboard and system-recognizer details.
+engine (CubeCL Vulkan/WGPU GPU with automatic NEON CPU fallback). Tap **Keep
+models across reinstalls** to store models in `Starling/models` on shared
+storage. To dictate into other apps, enable **Starling Experimental Voice
+Input** in Android keyboard settings. See [`apps/mobile/README.md`](../apps/mobile/README.md)
+for details.
 
-## Updates and bug reports
+## iOS Simulator
 
-Updates are manual: close the old desktop binary and extract the new archive
-(data locations stay the same, so back up recordings before testing changes
-you may roll back). On Android, installing an older version code requires
-uninstalling first.
+`starling-ios-simulator.zip` contains an unsigned Simulator build of the
+standalone SwiftUI recorder (`apps/ios/`). A physical-device IPA requires Apple
+signing and provisioning. The iOS recorder connects to a standalone
+`starling-serve` server over HTTP/WebSocket.
 
-Every release carries `SHA256SUMS.txt` and `build-info.json` (commit, version,
-build URL). Include the commit, OS, backend, model, and reproduction steps in
-bug reports. CI verifies builds, unit tests, checksums, and server startup, not
-GPU inference or microphone capture on your hardware.
+## Standalone server (`starling-serve`)
 
-## How publication works
+Tagged releases publish standalone `starling-serve-<platform>-<backend>`
+archives (CPU, Vulkan, CUDA, ROCm, Metal). See [`docs/native-serving.md`](native-serving.md)
+and [`docs/release-runtime.md`](release-runtime.md) for downloads and driver
+prerequisites.
 
-`.github/workflows/release-experimental.yml` invokes the server, desktop
-packaging, and Android workflows on the triggering commit and tags each run
-`experimental-<run-number>-<commit>` (`--latest=false`). Desktop jobs bundle
-the CPU and Vulkan server binaries from the same run. Android version codes use
-seconds since 2020 UTC and require the four `STARLING_ANDROID_*` signing
-secrets. To keep CI costs down, experimental releases skip macOS and ROCm,
-build CUDA for SM 120 only, and publish one arm64 Android APK.
+## Bug reports
+
+Each nightly release notes the exact `master` commit SHA it was built from.
+Include that SHA, your OS, active backend (GPU or CPU), model, and steps to
+reproduce when filing an issue.
