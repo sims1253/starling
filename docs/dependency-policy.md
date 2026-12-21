@@ -46,6 +46,5 @@ No Starling CMake file uses `FetchContent`, `ExternalProject`, or
 
 | Exception | Reason | Removal condition |
 | --- | --- | --- |
-| Vendored `xattr 0.2.3` patch (`apps/desktop-gpui/vendor/xattr/`) | `zed-async-tar` requires `xattr ^0.2`, whose `ENOATTR` alias broke on `libc >= 0.2.190` | Remove once the archive dependency accepts a maintained `xattr` release |
 | Floating `>=` ranges in root `pyproject.toml` | Dev/conversion tooling only, off the runtime path; `uv.lock` pins exact versions | Pin if a tool requires bounds tighter than `uv.lock` |
 | No Gradle lockfile in `apps/mobile` | Direct versions are pinned in `build.gradle.kts`; transitive locking is pending | Enable Gradle `dependencyLocking` in a dedicated PR |

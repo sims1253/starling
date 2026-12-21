@@ -311,10 +311,7 @@ fn profiles_documents_parse_and_pass_the_processing_rules() {
 #[test]
 fn the_shipped_mode_documents_pass_every_rule() {
     let apps = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    for path in [
-        apps.join("desktop-gpui/crates/app/modes/desktop-profiles.json"),
-        apps.join("mobile/app/src/main/assets/modes/android-profiles.json"),
-    ] {
+    for path in [apps.join("mobile/app/src/main/assets/modes/android-profiles.json")] {
         let name = path.display().to_string();
         let doc: ProfilesDocument = serde_json::from_str(&std::fs::read_to_string(&path).unwrap())
             .unwrap_or_else(|err| panic!("{name}: {err}"));

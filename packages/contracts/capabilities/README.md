@@ -41,7 +41,7 @@ models and show server limits.
 
 | Client | Current source |
 | --- | --- |
-| Desktop (gpui, Rust) | `apps/desktop-gpui/crates/dictation/src/client.rs` and `apps/desktop-gpui/crates/app/src/live_stream.rs` |
+| Desktop (Rust) | `apps/desktop-gpui/crates/dictation/src/client.rs` |
 | Android | `apps/mobile/app/src/main/java/dev/starling/mobile/network/InferenceClient.kt` and `StreamClient.kt` |
 | iOS | `apps/ios/Sources/Core/StarlingClient.swift` |
 

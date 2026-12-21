@@ -484,7 +484,7 @@ androidComponents {
                 repoRoot.file("crates/engine-jni/Cargo.toml"),
                 repoRoot.file("crates/engine-jni/Cargo.lock"),
                 repoRoot.file("crates/engine/Cargo.toml"),
-                repoRoot.dir("apps/desktop-gpui/crates/app/assets/fonts").asFileTree.matching { include("*.txt") },
+                repoRoot.dir("assets/fonts").asFileTree.matching { include("*.txt") },
             )
         }
         variant.sources.assets?.addGeneratedSourceDirectory(notices, ThirdPartyNoticesTask::outputDir)

@@ -13,14 +13,16 @@ use crate::state::{format_elapsed, pill_dimensions, PillPhase, PillState, WAVEFO
 use crate::theme::{PillColor, PillPalette, PillThemeMode, PillTokens};
 
 const UI_REGULAR: &[u8] =
-    include_bytes!("../../app/assets/fonts/AtkinsonHyperlegibleNext-Regular.ttf");
+    include_bytes!("../../../../../assets/fonts/AtkinsonHyperlegibleNext-Regular.ttf");
 const UI_SEMIBOLD: &[u8] =
-    include_bytes!("../../app/assets/fonts/AtkinsonHyperlegibleNext-SemiBold.ttf");
+    include_bytes!("../../../../../assets/fonts/AtkinsonHyperlegibleNext-SemiBold.ttf");
 const MONO_REGULAR: &[u8] =
-    include_bytes!("../../app/assets/fonts/AtkinsonHyperlegibleMono-Regular.ttf");
-const LITERATA_REGULAR: &[u8] = include_bytes!("../../app/assets/fonts/Literata-Regular.ttf");
+    include_bytes!("../../../../../assets/fonts/AtkinsonHyperlegibleMono-Regular.ttf");
+const LITERATA_REGULAR: &[u8] =
+    include_bytes!("../../../../../assets/fonts/Literata-Regular.ttf");
 
-const LITERATA_ITALIC: &[u8] = include_bytes!("../../app/assets/fonts/Literata-Italic.ttf");
+const LITERATA_ITALIC: &[u8] =
+    include_bytes!("../../../../../assets/fonts/Literata-Italic.ttf");
 
 const UI_FAMILY: &str = "Atkinson Hyperlegible Next";
 const MONO_FAMILY: &str = "Atkinson Hyperlegible Mono";
