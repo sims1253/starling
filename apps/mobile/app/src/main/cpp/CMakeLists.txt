@@ -43,8 +43,12 @@ set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
 # Gradle passes STARLING_ANDROID_ARM_ARCH (see app/build.gradle.kts), e.g.
 # the +i8mm variant whose 2-row SMMLA kernels speed up Q4_K/Q6_K/Q8_0.
 set(STARLING_ANDROID_ARM_ARCH "armv8.2-a+dotprod+fp16" CACHE STRING "arm64 -march for ggml")
+option(STARLING_ANDROID_KLEIDIAI "Enable Arm KleidiAI CPU microkernels on arm64-v8a" OFF)
 if(ANDROID_ABI STREQUAL "arm64-v8a")
     set(GGML_CPU_ARM_ARCH "${STARLING_ANDROID_ARM_ARCH}" CACHE STRING "" FORCE)
+    if(STARLING_ANDROID_KLEIDIAI)
+        set(STARLING_GGML_KLEIDIAI ON CACHE BOOL "" FORCE)
+    endif()
 endif()
 
 # Model-specialized Vulkan fast engine (cpp/fast): selected automatically at

@@ -21,9 +21,14 @@ struct EncoderOutput {
     std::vector<float> word_boundary_logits;   // [T_mel, 2]
     int align_vocab = 0;
     int mel_frames = 0;
+
+    // Per-frame CTC argmax IDs [valid_frames], populated when either
+    // want_alignment or want_ctc_draft is true and model.has_alignment_heads.
+    std::vector<int32_t> ctc_argmax_ids;
 };
 
 bool run_encoder(const Cohere2Model& model, const MelFeatures& mel,
-                 bool want_alignment, EncoderOutput& out, std::string& err);
+                 bool want_alignment, EncoderOutput& out, std::string& err,
+                 bool want_ctc_draft = false);
 
 }  // namespace starling::ggml::cohere2

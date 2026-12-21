@@ -61,75 +61,142 @@ object ChunkedTranscription {
         return committed.joinToString(" ")
     }
 
+    // Overlap alignment scores (issue #357; kStitch* in cpp/serve/stream_session.cpp).
+    // The empty alignment scores 0; two matched words at the very edges score 4,
+    // three matches around four unmatched committed words score 2 (rejected).
+    private const val STITCH_MATCH = 2
+    private const val STITCH_MISMATCH = -1
+    private const val STITCH_GAP = -1
+    private const val STITCH_MIN_SCORE = 3
+
     /**
      * Appends [newWords] to [committedWords], deduplicating the words their
-     * overlapping regions share. Port of the serving layer's stitch_words:
-     * the longest common word run between the tail and the head (compared
-     * normalized; punctuation and case do not block a match) is kept once,
-     * taken from the earlier window. Without a run of at least [minMatch]
-     * words the two are simply concatenated — a duplicated word reads better
-     * than a dropped one for dictation.
+     * overlapping regions share. Port of the serving layer's `stitch_words`
+     * (issue #357 in `cpp/serve/stream_session.cpp`): semi-global alignment of
+     * a suffix of `committedWords.takeLast(maxOverlap)` against a prefix of
+     * `newWords.take(maxHead)` so repeated phrases far from the boundary or
+     * spanning it never splice across the interior and delete spoken words.
      *
-     * Word-only alignment limitation, same as the serving layer: matching
-     * uses decoded words without timestamps, so disagreeing window
-     * boundaries can still miss or duplicate a word. The empty-key guard
-     * below removes one systematic dropper; it does not make stitching
-     * omission-free.
+     * Normalized keys ignore punctuation and case; empty keys (pure
+     * punctuation) never match (issue #118). Without a boundary alignment
+     * scoring at least [STITCH_MIN_SCORE] the two sides are concatenated — a
+     * duplicated word reads better than a dropped one for dictation.
      */
     fun stitchWords(
         committedWords: List<String>,
         newWords: List<String>,
         maxOverlap: Int = 24,
-        minMatch: Int = 2,
+        maxHead: Int = -1,
+        expectedOverlap: Double = -1.0,
     ): List<String> {
-        if (committedWords.isEmpty()) return newWords
-        if (newWords.isEmpty()) return committedWords
-        val tail = committedWords.takeLast(maxOverlap)
-        val head = newWords.take(maxOverlap)
-        // Empty keys (words that normalize to "", e.g. pure punctuation)
-        // never participate in a match: runs of empty keys would satisfy
-        // minMatch with no shared lexical word and splice unrelated halves
-        // together, dropping words on both sides (issue #118 defense in
-        // depth; port of the Python sentinels in python-research-final:src/starling/stream_chunk.py,
-        // kept in lockstep with the C++ empty-skip in
-        // cpp/serve/stream_session.cpp). The sentinels are unique per side
-        // and position and cannot collide with a real key — normalizeWord
-        // strips \u0000 along with other non-word characters.
-        val tailKeys = tail.mapIndexed { index, word -> normalizeWord(word).ifEmpty { "\u0000tail-$index" } }
-        val headKeys = head.mapIndexed { index, word -> normalizeWord(word).ifEmpty { "\u0000head-$index" } }
-        val run = longestCommonRun(tailKeys, headKeys)
-            ?: return committedWords + newWords
-        if (run.length < minMatch) return committedWords + newWords
-        // Keep committed up to the end of the shared run; take new after it.
-        val keep = committedWords.size - tail.size + run.startInTail + run.length
-        val startInNew = run.startInHead + run.length
-        return committedWords.take(keep) + newWords.drop(startInNew)
+        val (keep, skip) = stitchCut(committedWords, newWords, maxOverlap, maxHead, expectedOverlap)
+        return committedWords.take(keep) + newWords.drop(skip)
     }
 
-    private data class Run(val startInTail: Int, val startInHead: Int, val length: Int)
-
     /**
-     * Longest contiguous run of equal words between [tail] and [head]; the
-     * first such run wins (earliest in tail, then earliest in head), matching
-     * difflib's find_longest_match tie-breaking used by the Python original.
+     * Returns `(keep, skip)`: keep `committedWords.take(keep)` and append
+     * `newWords.drop(skip)`. Faithful port of `stitch_cut` in
+     * `cpp/serve/stream_session.cpp`.
      */
-    private fun longestCommonRun(tail: List<String>, head: List<String>): Run? {
-        var best: Run? = null
-        var previous = IntArray(head.size)
-        for (i in tail.indices) {
-            val current = IntArray(head.size)
-            for (j in head.indices) {
-                if (tail[i] == head[j]) {
-                    current[j] = (if (j > 0) previous[j - 1] else 0) + 1
-                    val length = current[j]
-                    if (best == null || length > best.length) {
-                        best = Run(i - length + 1, j - length + 1, length)
+    fun stitchCut(
+        committedWords: List<String>,
+        newWords: List<String>,
+        maxOverlap: Int = 24,
+        maxHead: Int = -1,
+        expectedOverlap: Double = -1.0,
+    ): Pair<Int, Int> {
+        val concatenated = committedWords.size
+        if (committedWords.isEmpty() || newWords.isEmpty()) return concatenated to 0
+
+        val tailStart = maxOf(0, committedWords.size - maxOverlap)
+        val headEnd = minOf(if (maxHead < 0) maxOverlap else maxHead, newWords.size)
+        val a = Array(committedWords.size - tailStart) { i -> normalizeWord(committedWords[tailStart + i]) }
+        val b = Array(headEnd) { i -> normalizeWord(newWords[i]) }
+        val n = a.size
+        val m = b.size
+        fun same(i: Int, j: Int): Boolean = a[i].isNotEmpty() && a[i] == b[j]
+
+        // d[i][j]: best score of aligning a[i0, i) (any i0 <= i) with b[0, j).
+        val d = Array(n + 1) { IntArray(m + 1) }
+        for (j in 1..m) d[0][j] = d[0][j - 1] + STITCH_GAP
+        for (i in 1..n) {
+            for (j in 1..m) {
+                val diag = d[i - 1][j - 1] + if (same(i - 1, j - 1)) STITCH_MATCH else STITCH_MISMATCH
+                d[i][j] = maxOf(diag, d[i - 1][j] + STITCH_GAP, d[i][j - 1] + STITCH_GAP)
+            }
+        }
+
+        // The suffix runs to the end of the tail; the prefix may end anywhere
+        // (the smallest end column wins a tie).
+        var bestJ = 0
+        var best = 0
+        for (j in 1..m) {
+            if (d[n][j] > best) {
+                best = d[n][j]
+                bestJ = j
+            }
+        }
+        if (best < STITCH_MIN_SCORE) return concatenated to 0
+
+        var pairs = ArrayList<Pair<Int, Int>>()
+        var i = n
+        var j = bestJ
+        while (i > 0 && j > 0) {
+            val eq = same(i - 1, j - 1)
+            val diagScore = d[i - 1][j - 1] + if (eq) STITCH_MATCH else STITCH_MISMATCH
+            if (d[i][j] == diagScore) {
+                if (eq) pairs.add((i - 1) to (j - 1))
+                i--
+                j--
+            } else if (d[i][j] == d[i - 1][j] + STITCH_GAP) {
+                i--
+            } else {
+                j--
+            }
+        }
+        pairs.reverse()
+        if (pairs.isEmpty()) return concatenated to 0
+
+        // The alignment covers tail rows i..n-1.
+        val length = n - i
+        if (expectedOverlap >= 0.0 && length > expectedOverlap) {
+            // Over committed words with a period, every matched pair also
+            // matches one period further on: shift by k periods so the
+            // overlap length stays closest to the estimate while keeping at
+            // least one matched pair (smallest k on a tie).
+            var period = 0
+            for (p in 1..(length / 2)) {
+                var periodic = true
+                for (k in 0 until (length - p)) {
+                    if (a[i + k] != a[i + k + p]) {
+                        periodic = false
+                        break
                     }
                 }
+                if (periodic) {
+                    period = p
+                    break
+                }
             }
-            previous = current
+            if (period > 0) {
+                var bestK = 0
+                for (k in 1..((length - 1) / period)) {
+                    if (pairs[0].first + k * period < n &&
+                        kotlin.math.abs(length - k * period - expectedOverlap) <
+                        kotlin.math.abs(length - bestK * period - expectedOverlap)
+                    ) {
+                        bestK = k
+                    }
+                }
+                val moved = ArrayList<Pair<Int, Int>>(pairs.size)
+                for ((r, c) in pairs) {
+                    if (r + bestK * period < n) moved.add((r + bestK * period) to c)
+                }
+                pairs = moved
+            }
         }
-        return best
+        val (ci, cj) = pairs[(pairs.size - 1) / 2]
+        return (tailStart + ci + 1) to (cj + 1)
     }
 
     /** Lowercase, punctuation stripped — for overlap matching only. */

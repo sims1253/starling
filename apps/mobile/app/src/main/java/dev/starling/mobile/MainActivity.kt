@@ -12,7 +12,9 @@ import android.os.Bundle
 import android.provider.OpenableColumns
 import android.util.Log
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.LayoutInflater
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.AdapterView
@@ -24,13 +26,9 @@ import android.widget.Spinner
 import android.widget.TextView
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
-import dev.starling.mobile.audio.WavWriter
 import dev.starling.mobile.data.Recording
 import dev.starling.mobile.data.RecordingStatus
 import dev.starling.mobile.data.RetentionClass
-import dev.starling.mobile.data.TranscriptRevision
-import dev.starling.mobile.data.TranscriptSource
-import dev.starling.mobile.data.TranscriptionProvenance
 import dev.starling.mobile.engine.ModelCatalog
 import dev.starling.mobile.engine.ModelDownload
 import dev.starling.mobile.engine.ModelLifetime
@@ -42,6 +40,7 @@ import dev.starling.mobile.storage.HoldReason
 import dev.starling.mobile.storage.StorageSettings
 import dev.starling.mobile.transcription.StreamEvent
 import dev.starling.mobile.transcription.TakeRecorder
+import dev.starling.mobile.ui.PushToTalkController
 import java.text.DateFormat
 import java.util.Date
 import kotlin.concurrent.thread
@@ -71,6 +70,7 @@ class MainActivity : Activity() {
 
     private val recorder by lazy { TakeRecorder(this, application.recordings, application.transcription) }
     private val application by lazy { starlingApplication() }
+    private val pushToTalk = PushToTalkController()
     private var activeTake: TakeRecorder.Take? = null
     private var shownTake: TakeRecorder.Take? = null
     private var awaitingPermission = false
@@ -149,8 +149,41 @@ class MainActivity : Activity() {
         }
         downloadOtherModelButton = findViewById(R.id.download_other_model_button)
         downloadOtherModelButton.setOnClickListener { chooseDownload() }
+        // Hold to talk (push-to-talk), with quick-tap hands-free toggle fallback.
+        // Click listener stays wired for accessibility / programmatic clicks.
         recordButton.setOnClickListener {
             if (activeTake == null) requestOrStartRecording() else stopAndQueueRecording()
+        }
+        recordButton.setOnTouchListener { v, event ->
+            val action = when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> PushToTalkController.Action.DOWN
+                MotionEvent.ACTION_UP -> PushToTalkController.Action.UP
+                MotionEvent.ACTION_CANCEL -> PushToTalkController.Action.CANCEL
+                else -> return@setOnTouchListener false
+            }
+            if (action == PushToTalkController.Action.DOWN) {
+                v.isPressed = true
+                v.parent?.requestDisallowInterceptTouchEvent(true)
+            } else {
+                v.isPressed = false
+                v.parent?.requestDisallowInterceptTouchEvent(false)
+            }
+            pushToTalk.onTouch(
+                action = action,
+                eventTimeMs = event.eventTime,
+                isRecording = activeTake != null,
+                onStart = {
+                    val started = requestOrStartRecording()
+                    if (started) v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                    started
+                },
+                onStop = {
+                    v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY_RELEASE)
+                    stopAndQueueRecording()
+                },
+                onHoldChanged = { updateRecordButtonLabel() },
+            )
+            true
         }
         findViewById<Button>(R.id.open_keyboard_button).setOnClickListener {
             startActivity(Intent("android.settings.INPUT_METHOD_SETTINGS"))
@@ -662,22 +695,22 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun requestOrStartRecording() {
+    private fun requestOrStartRecording(): Boolean {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             awaitingPermission = true
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_RECORD_AUDIO)
-            return
+            return false
         }
-        beginCapture()
+        return beginCapture()
     }
 
-    private fun beginCapture() {
+    private fun beginCapture(): Boolean {
         awaitingPermission = false
         // Free space first (#342): no take starts that the disk cannot hold.
         val disk = application.diskBeforeTake()
         if (disk?.level == DiskLevel.CRITICAL) {
             showMessage(getString(R.string.disk_full_refused, mb(disk.availableBytes)))
-            return
+            return false
         }
         val recorded = when (val started = recorder.start(
             diskWarned = application.diskWarnedAtStart(disk),
@@ -694,12 +727,12 @@ class MainActivity : Activity() {
             is TakeRecorder.Start.Failed -> {
                 showMessage(if (started.storage) getString(R.string.recording_storage_error) else started.message)
                 refreshRecordings()
-                return
+                return false
             }
         }
         activeTake = recorded
         shownTake = recorded
-        recordButton.setText(R.string.stop_and_transcribe)
+        updateRecordButtonLabel()
         // Rose while it stops a take (the button's color state list).
         recordButton.isActivated = true
         liveTranscript.visibility = View.GONE
@@ -709,10 +742,22 @@ class MainActivity : Activity() {
             getString(
                 when {
                     !recorded.live -> R.string.recording_now
+                    application.isOnDeviceModelFailed() -> R.string.recording_model_failed
                     application.isOnDeviceModelLoading() -> R.string.streaming_loading
                     else -> R.string.streaming_connecting
                 },
             ),
+        )
+        return true
+    }
+
+    private fun updateRecordButtonLabel() {
+        recordButton.setText(
+            when {
+                activeTake != null && pushToTalk.isHolding -> R.string.release_to_stop
+                activeTake != null -> R.string.stop_and_transcribe
+                else -> R.string.start_recording
+            },
         )
     }
 
@@ -754,8 +799,9 @@ class MainActivity : Activity() {
     private fun stopAndQueueRecording() {
         val recorded = activeTake ?: return
         activeTake = null
+        pushToTalk.reset()
         diskNotice = null
-        recordButton.setText(R.string.start_recording)
+        updateRecordButtonLabel()
         recordButton.isActivated = false
         var notice: String? = null
         recorded.stop(
@@ -803,7 +849,12 @@ class MainActivity : Activity() {
         } else {
             // Keep the last partial visible: it is the only text the user
             // has while the recording waits for a retry.
-            getString(R.string.transcription_failed_retry)
+            val reason = completed.errorMessage?.takeIf(String::isNotBlank)
+            if (reason != null) {
+                getString(R.string.transcription_failed_retry_reason, reason)
+            } else {
+                getString(R.string.transcription_failed_retry)
+            }
         }
         showMessage(listOfNotNull(outcome, notice).joinToString("\n"))
         refreshRecordings()
@@ -841,6 +892,20 @@ class MainActivity : Activity() {
         }
     }
 
+    private val recordingRowBinder by lazy {
+        RecordingRowBinder(
+            activity = this,
+            application = application,
+            playingId = { playingId },
+            onTogglePlayback = ::togglePlayback,
+            onStopPlayback = ::stopPlayback,
+            onExport = ::exportRecording,
+            onRetry = ::chooseRetryTarget,
+            onChanged = ::refreshRecordings,
+            onMessage = ::showMessage,
+        )
+    }
+
     private fun refreshRecordings() {
         if (!::recordingsContainer.isInitialized) return
         recordingsContainer.removeAllViews()
@@ -855,176 +920,27 @@ class MainActivity : Activity() {
             return
         }
         val inflater = LayoutInflater.from(this)
-        recordings.forEach { recording ->
-            val row = inflater.inflate(R.layout.recording_row, recordingsContainer, false)
-            bindRecordingRow(row, recording)
-            recordingsContainer.addView(row)
-        }
-    }
+        val latest = recordings.first()
+        val row = inflater.inflate(R.layout.recording_row, recordingsContainer, false)
+        recordingRowBinder.bind(row, latest)
+        recordingsContainer.addView(row)
 
-    private fun bindRecordingRow(row: View, recording: Recording) {
-        val title = row.findViewById<TextView>(R.id.recording_title)
-        val status = row.findViewById<TextView>(R.id.recording_status)
-        val recoveryView = row.findViewById<TextView>(R.id.recording_recovery)
-        val removedView = row.findViewById<TextView>(R.id.recording_audio_removed)
-        val archive = row.findViewById<Button>(R.id.archive_recording_button)
-        val transcript = row.findViewById<TextView>(R.id.recording_transcript)
-        val revisionsView = row.findViewById<TextView>(R.id.recording_revisions)
-        val play = row.findViewById<Button>(R.id.play_recording_button)
-        val export = row.findViewById<Button>(R.id.export_recording_button)
-        val retry = row.findViewById<Button>(R.id.retry_recording_button)
-        val delete = row.findViewById<Button>(R.id.delete_recording_button)
-
-        title.text = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT)
-            .format(Date(recording.createdAtMillis))
-        status.text = when (recording.status) {
-            // Live only while a capture of this process holds its WAV; one
-            // whose settlement failed (say, the disk was full) says so.
-            RecordingStatus.RECORDING -> getString(
-                if (WavWriter.isOpen(application.recordings.partialFile(recording))) {
-                    R.string.status_recording
-                } else {
-                    R.string.status_unsettled
-                },
-            )
-            RecordingStatus.PENDING -> getString(R.string.status_pending)
-            RecordingStatus.TRANSCRIBING -> getString(R.string.status_transcribing)
-            RecordingStatus.TRANSCRIBED -> getString(
-                if (recording.provenance == TranscriptionProvenance.LIVE_STREAM) {
-                    R.string.status_transcribed_streamed
-                } else {
-                    R.string.status_transcribed
-                },
-            )
-            RecordingStatus.FAILED -> getString(R.string.status_failed)
-        }
-        val latest = recording.revisions.lastOrNull()
-        if (recording.status == RecordingStatus.TRANSCRIBED && latest != null) {
-            status.append(" · ")
-            status.append(revisionSource(latest))
-        }
-        if (recording.retentionClass == RetentionClass.ARCHIVAL) {
-            status.append(" · ")
-            status.append(getString(R.string.archived_mark))
-        }
-        recording.errorMessage?.let {
-            status.append(" — ")
-            status.append(it)
-        }
-        // A recovered take is never presented as a complete one.
-        val recovery = recording.recovery
-        recoveryView.visibility = if (recovery == null) View.GONE else View.VISIBLE
-        recoveryView.text = recovery?.let {
-            getString(R.string.recovery_note, clock(it.recoveredSeconds), clock(it.confirmedSeconds), it.reason)
-        }
-        if (recording.rawTranscript != null) {
-            transcript.visibility = View.VISIBLE
-            // The exact recognized text is shown and retained. There is no cleanup
-            // pass that could remove words such as "not", "like", or "auth".
-            transcript.text = recording.rawTranscript
-        } else {
-            transcript.visibility = View.GONE
-        }
-        // Retries add results; the earlier ones stay with the recording.
-        // Text inserted in an adjusted form (#341) is listed beside them;
-        // the transcript above stays as recognized.
-        val earlier = recording.revisions.dropLast(1)
-        val time = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)
-        val sections = listOfNotNull(
-            earlier.takeIf { it.isNotEmpty() }?.reversed()?.joinToString(
-                separator = "\n",
-                prefix = getString(R.string.revisions_heading) + "\n",
-            ) { revision ->
-                getString(
-                    R.string.revision_line,
-                    time.format(Date(revision.createdAtMillis)),
-                    revisionSource(revision),
-                    revision.text,
-                )
-            },
-            recording.derived.takeIf { it.isNotEmpty() }?.reversed()?.joinToString(
-                separator = "\n",
-                prefix = getString(R.string.derived_heading) + "\n",
-            ) { derived ->
-                getString(
-                    R.string.derived_line,
-                    time.format(Date(derived.createdAtMillis)),
-                    derived.changes.joinToString(", ") { change ->
-                        when (change) {
-                            "leading_space" -> getString(R.string.derived_leading_space)
-                            "first_letter_case" -> getString(R.string.derived_first_letter_case)
-                            else -> change
-                        }
-                    },
-                    derived.text,
-                )
-            },
-        )
-        revisionsView.visibility = if (sections.isEmpty()) View.GONE else View.VISIBLE
-        revisionsView.text = sections.joinToString("\n")
-
-        // Only the audio goes when the retention policy removes it (#342).
-        val removal = recording.audioRemoved
-        removedView.visibility = if (removal == null) View.GONE else View.VISIBLE
-        removedView.text = removal?.let {
-            getString(R.string.audio_removed_note, DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(it.atMillis)))
-        }
-        archive.visibility = if (removal == null && recording.status != RecordingStatus.RECORDING) View.VISIBLE else View.GONE
-        archive.setText(
-            if (recording.retentionClass == RetentionClass.ARCHIVAL) R.string.unarchive_recording else R.string.archive_recording,
-        )
-        archive.setOnClickListener {
-            val target = if (recording.retentionClass == RetentionClass.ARCHIVAL) RetentionClass.STANDARD else RetentionClass.ARCHIVAL
-            runCatching { application.recordings.setRetentionClass(recording.id, target) }
-            application.audioUpkeep.schedule()
-            refreshRecordings()
-        }
-
-        val hasAudio = recording.status != RecordingStatus.RECORDING && removal == null &&
-            application.recordings.audioFile(recording).isFile
-        play.visibility = if (hasAudio) View.VISIBLE else View.GONE
-        play.setText(if (playingId == recording.id) R.string.stop_playback else R.string.play_recording)
-        play.setOnClickListener { togglePlayback(recording) }
-        export.visibility = if (hasAudio) View.VISIBLE else View.GONE
-        export.setOnClickListener { exportRecording(recording) }
-
-        // Retry is hidden while a transcription for this recording is still
-        // in flight, so a double tap cannot queue a second request. A
-        // TRANSCRIBING row without an active request (for example after a
-        // process restart) still offers Retry to recover it. A transcribed
-        // recording can be transcribed again (another model, say); that adds
-        // a result instead of replacing the current one.
-        retry.visibility = if (recording.status != RecordingStatus.RECORDING &&
-            hasAudio &&
-            !application.transcription.isActive(recording.id)
-        ) View.VISIBLE else View.GONE
-        retry.setText(
-            if (recording.status == RecordingStatus.TRANSCRIBED) R.string.retranscribe_recording else R.string.retry_recording,
-        )
-        retry.setOnClickListener { chooseRetryTarget(recording) }
-        delete.setOnClickListener {
-            AlertDialog.Builder(this)
-                .setTitle(R.string.delete_recording_title)
-                .setMessage(R.string.delete_recording_message)
-                .setNegativeButton(android.R.string.cancel, null)
-                .setPositiveButton(R.string.delete_recording) { _, _ ->
-                    if (playingId == recording.id) stopPlayback()
-                    runCatching { application.recordings.delete(recording.id) }
-                        .onSuccess { refreshRecordings() }
-                        .onFailure { showMessage(getString(R.string.delete_recording_error)) }
+        val olderCount = recordings.size - 1
+        if (olderCount > 0) {
+            val more = Button(this).apply {
+                text = getString(R.string.more_recordings_button, olderCount)
+                setOnClickListener {
+                    startActivity(Intent(this@MainActivity, RecordingsHistoryActivity::class.java))
                 }
-                .show()
+            }
+            val lp = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = (12 * resources.displayMetrics.density).toInt()
+            }
+            recordingsContainer.addView(more, lp)
         }
-    }
-
-    private fun revisionSource(revision: TranscriptRevision): String {
-        val where = when (revision.source) {
-            TranscriptSource.ON_DEVICE -> getString(R.string.revision_source_on_device)
-            TranscriptSource.SERVER -> getString(R.string.revision_source_server)
-            null -> null
-        }
-        return listOfNotNull(where, revision.model).joinToString(": ")
-            .ifEmpty { getString(R.string.revision_source_unknown) }
     }
 
     /**
