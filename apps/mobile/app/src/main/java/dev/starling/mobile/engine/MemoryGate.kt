@@ -65,7 +65,7 @@ object MemoryGate {
 
     /**
      * Immediate `availMem` floor on high-RAM devices (where total RAM is at
-     * least 2× the model's full footprint): 384 MiB covers Parakeet's 128 MiB
+     * least 3× the model's full footprint): 384 MiB covers Parakeet's 128 MiB
      * working set and leaves comfortable headroom for 0.6B–1.7B LLM decoders
      * while letting Android reclaim cached background apps for mmap'd weights.
      */

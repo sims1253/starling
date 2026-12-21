@@ -65,6 +65,7 @@ class ChunkStreamer(
     private val advance: Int
     private val min: Int
     private val maxOverlapWords: Int
+    private val expectedOverlapWords: Double
     private var committed: List<String> = emptyList()
     // Exclusive end of the last successful commit. The next window starts
     // earlier (boundary) so it can use the overlap as context.
@@ -104,6 +105,8 @@ class ChunkStreamer(
         advance = maxOf(1, chunk - overlap)
         min = (minSeconds * sampleRate).toInt()
         maxOverlapWords = maxOf(8, (overlapSeconds * 6).toInt() + 6)
+        // Typical speech rate (~3 words/s) for the #357 periodic-repeat clamp.
+        expectedOverlapWords = overlapSeconds * 3.0
     }
 
     /**
@@ -129,7 +132,7 @@ class ChunkStreamer(
         // Only a successful preview starts the throttle interval.
         lastEmit = now
         lastTail = Tail(boundary, tailLength, text)
-        return join(ChunkedTranscription.stitchWords(committed, split(text), maxOverlapWords))
+        return join(ChunkedTranscription.stitchWords(committed, split(text), maxOverlapWords, expectedOverlap = expectedOverlapWords))
     }
 
     /**
@@ -161,7 +164,7 @@ class ChunkStreamer(
         val reuse = lastTail?.takeIf { reuseTail && it.start == boundary && it.length == tailLength }
         flushReusedTail = reuse != null
         val text = reuse?.text ?: tx.transcribe(samples, boundary, tailLength, CallKind.FLUSH_TAIL) ?: return null
-        committed = ChunkedTranscription.stitchWords(committed, split(text), maxOverlapWords)
+        committed = ChunkedTranscription.stitchWords(committed, split(text), maxOverlapWords, expectedOverlap = expectedOverlapWords)
         boundary = size
         coveredEnd = size
         return join(committed)
@@ -181,7 +184,7 @@ class ChunkStreamer(
         var did = false
         while (size - boundary >= chunk) {
             val text = tx.transcribe(samples, boundary, chunk, kind) ?: break
-            committed = ChunkedTranscription.stitchWords(committed, split(text), maxOverlapWords)
+            committed = ChunkedTranscription.stitchWords(committed, split(text), maxOverlapWords, expectedOverlap = expectedOverlapWords)
             coveredEnd = boundary + chunk
             boundary += advance
             lastTail = null

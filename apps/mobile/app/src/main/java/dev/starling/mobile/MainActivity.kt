@@ -968,15 +968,14 @@ class MainActivity : Activity() {
             // The Activity may have been destroyed (for example by a
             // rotation) while the request was in flight.
             if (isDestroyed || isFinishing) return@transcribe
-            showMessage(
-                getString(
-                    if (it.status == RecordingStatus.TRANSCRIBED) {
-                        R.string.transcription_saved
-                    } else {
-                        R.string.transcription_failed_retry
-                    },
-                ),
-            )
+            val msg = if (it.status == RecordingStatus.TRANSCRIBED) {
+                getString(R.string.transcription_saved)
+            } else {
+                val reason = it.errorMessage?.takeIf(String::isNotBlank)
+                if (reason != null) getString(R.string.transcription_failed_retry_reason, reason)
+                else getString(R.string.transcription_failed_retry)
+            }
+            showMessage(msg)
             refreshRecordings()
         }
         if (queued) showMessage(getString(R.string.sending_recording))
