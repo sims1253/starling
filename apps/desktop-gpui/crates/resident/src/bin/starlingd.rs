@@ -48,7 +48,7 @@ USAGE:
               [--theme <dark|light|high-contrast>] [--mode <name>]
               [--hotkey <spec>] [--no-hotkeys] [--idle-evict-secs <secs>]
               [--allow-unverified] [--preview-lifecycle]
-              [--export-schema] [--help] [--version]",
+              [--probe-gpu] [--export-schema] [--help] [--version]",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -66,6 +66,7 @@ fn main() {
     let mut idle_evict_secs: u64 = 5 * 60;
     let mut allow_unverified = false;
     let mut preview_lifecycle = false;
+    let mut probe_gpu = false;
     let mut export_schema = false;
 
     let mut args = std::env::args().skip(1);
@@ -123,6 +124,7 @@ fn main() {
             }
             "--allow-unverified" => allow_unverified = true,
             "--preview-lifecycle" => preview_lifecycle = true,
+            "--probe-gpu" => probe_gpu = true,
             "--export-schema" => export_schema = true,
             "--help" | "-h" => {
                 print_help();
@@ -137,6 +139,15 @@ fn main() {
                 std::process::exit(2);
             }
         }
+    }
+
+    if probe_gpu {
+        let report = starling_resident::gpu_probe::run_in_process_probe();
+        println!(
+            "{}",
+            serde_json::to_string(&report).expect("valid gpu probe json")
+        );
+        return;
     }
 
     if export_schema {

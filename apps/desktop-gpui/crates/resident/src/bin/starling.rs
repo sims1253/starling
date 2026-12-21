@@ -28,6 +28,7 @@ USAGE:
     starling [--socket <path>] get-take <capture-id> [--json]
     starling [--socket <path>] delete-take <capture-id>
     starling [--socket <path>] dictionary [--json]
+    starling suggest-vocab [path] [--limit N] [--json]
     starling [--socket <path>] reprocess <capture-id> [--model <id>] [--mode <name>] [--tier <raw|polish|enhanced>] [--json]
     starling [--socket <path>] schema
     starling [--socket <path>] shutdown",
@@ -191,6 +192,46 @@ fn main() {
                 }
             }
             Some("dictionary") => ResidentCommand::GetDictionary,
+            Some("suggest-vocab") => {
+                let target = positional
+                    .get(1)
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("."));
+                let opts = starling_dictation::vocab_miner::VocabMineOptions {
+                    max_suggestions: opt_limit,
+                    ..Default::default()
+                };
+                match starling_dictation::vocab_miner::mine_repo_vocab(&target, &opts) {
+                    Ok(report) => {
+                        if json_out {
+                            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                        } else {
+                            println!(
+                                "Scanned {} files ({} skipped) in {} — opt-in suggestions only (dictionary not modified):",
+                                report.files_scanned,
+                                report.files_skipped,
+                                report.root.display()
+                            );
+                            for s in &report.suggestions {
+                                println!(
+                                    "  {:<32} [{:?}] ({} files, {} hits)  hint: \"{}\" -> \"{}\"",
+                                    s.term,
+                                    s.kind,
+                                    s.file_count,
+                                    s.occurrences,
+                                    s.hint.word,
+                                    s.hint.replacement
+                                );
+                            }
+                        }
+                        return;
+                    }
+                    Err(err) => {
+                        eprintln!("starling: suggest-vocab: {err}");
+                        std::process::exit(1);
+                    }
+                }
+            }
             Some("reprocess") => {
                 let capture_id = positional.get(1).unwrap_or_else(|| die("`reprocess` requires a capture id"));
                 ResidentCommand::ReprocessTake {

@@ -1,6 +1,7 @@
 //! Compute backend abstraction uniting CubeCL GPU kernels and pure-Rust SIMD CPU fallback.
 
 pub mod cpu;
+pub mod weight_cache;
 #[cfg(any(
     feature = "wgpu",
     feature = "vulkan",

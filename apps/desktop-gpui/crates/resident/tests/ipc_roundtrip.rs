@@ -664,14 +664,30 @@ fn quiet_audio_still_transcribes_and_cancel_aborts_delivery() {
     let typed_before = fake_backend.insertions().len();
     cli.send(ResidentCommand::Start).unwrap();
     cli.send(ResidentCommand::Cancel).unwrap();
-    std::thread::sleep(Duration::from_millis(120));
+    let idle_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match cli.send(ResidentCommand::Status).unwrap() {
+            ResidentReply::Status { status }
+                if status.phase == DaemonPhase::Idle && status.active_take.is_none() =>
+            {
+                break;
+            }
+            _ if Instant::now() < idle_deadline => std::thread::sleep(Duration::from_millis(10)),
+            other => panic!("daemon did not return to Idle after Cancel: {other:?}"),
+        }
+    }
     assert_eq!(fake_backend.insertions().len(), typed_before);
 
     // StartStaged(Scratch) must persist to store_v2 with ZERO delivery.
-    cli.send(ResidentCommand::StartStaged {
-        target: StagedTarget::Scratch,
-    })
-    .unwrap();
+    match cli
+        .send(ResidentCommand::StartStaged {
+            target: StagedTarget::Scratch,
+        })
+        .unwrap()
+    {
+        ResidentReply::Status { .. } => {}
+        other => panic!("StartStaged(Scratch) failed after Cancel settled: {other:?}"),
+    }
     std::thread::sleep(Duration::from_millis(120));
     cli.send(ResidentCommand::Stop).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);

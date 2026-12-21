@@ -54,9 +54,19 @@ impl CubeclAsrLoader {
             let name = b.device_name().to_string();
             return Ok((b, name));
         }
-        // `starling_engine::backend::default_backend()` returns `CpuSimdBackend`,
-        // which outperforms per-call GPU H2D/D2H transfers until device-resident
-        // sessions land. Users can opt into CubeCL GPU backends explicitly.
+        // `default_backend()` prefers a device-resident CubeCL GPU backend with
+        // automatic CPU SIMD fallback. Probe in a short-lived child process first
+        // so a flaky Vulkan/CUDA/Metal driver can never crash or wedge `starlingd`.
+        let probe = crate::gpu_probe::cached_gpu_probe();
+        if !probe.available {
+            if let Some(reason) = &probe.error {
+                log::warn!("GPU probe failed ({reason}); falling back to CPU SIMD");
+            }
+            let b: Arc<dyn ComputeBackend> =
+                Arc::new(starling_engine::backend::CpuSimdBackend::new());
+            let name = b.device_name().to_string();
+            return Ok((b, name));
+        }
         let backend = default_backend();
         let name = backend.device_name().to_string();
         Ok((backend, name))
