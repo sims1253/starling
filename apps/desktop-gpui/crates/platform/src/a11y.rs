@@ -467,7 +467,8 @@ impl AnnouncementSink for NativeAnnouncer {
     }
 
     fn announce(&self, _event: &Announcement) -> Result<(), String> {
-        use windows_sys::Win32::System::LibraryLoader::{FreeLibrary, GetProcAddress, LoadLibraryW};
+        use windows_sys::Win32::Foundation::FreeLibrary;
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
         let dll: Vec<u16> = "UIAutomationCore.dll\0".encode_utf16().collect();
         let has_api = unsafe {
             let module = LoadLibraryW(dll.as_ptr());
