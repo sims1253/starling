@@ -114,6 +114,13 @@ jobs:
           workspaces: crates/engine-jni
           shared-key: android-rust-jni
           save-if: ${{ github.event_name == 'push' }}
+      - name: Ensure Android NDK 28.2.13676358 is installed
+        run: |
+          if [ ! -d "$ANDROID_HOME/ndk/28.2.13676358" ]; then
+            SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+            { yes || true; } | "$SDKMANAGER" "ndk;28.2.13676358" > /dev/null
+            test -d "$ANDROID_HOME/ndk/28.2.13676358"
+          fi
       - name: Build and test Android
         working-directory: apps/mobile
         run: ./gradlew --no-daemon testDebugUnitTest lintDebug assembleDebug
