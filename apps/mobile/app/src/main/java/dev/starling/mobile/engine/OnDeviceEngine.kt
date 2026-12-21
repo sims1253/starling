@@ -606,7 +606,16 @@ class OnDeviceEngine(
             val model = when (val detection = ModelFiles.inspect(staged)) {
                 is ModelKind.Detection.Unsupported ->
                     return ImportResult.Rejected(detection.reason, ImportStage.VALIDATE)
-                is ModelKind.Detection.Supported -> detection.displayName
+                is ModelKind.Detection.Supported -> {
+                    if (detection.kind !in ModelKind.SUPPORTED_KINDS) {
+                        return ImportResult.Rejected(
+                            "${detection.displayName} is not yet supported by the pure-Rust on-device engine. " +
+                                "Import Cohere Transcribe 2 instead.",
+                            ImportStage.VALIDATE,
+                        )
+                    }
+                    detection.displayName
+                }
             }
 
             // The name is chosen and taken under the folder lock, so another

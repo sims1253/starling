@@ -84,6 +84,10 @@ class OnDeviceEngineImportTest {
         }
 
     private fun parakeetPayload() = ggufBytes(
+        "general.architecture" to "cohere2",
+    )
+
+    private fun unsupportedParakeetPayload() = ggufBytes(
         "general.architecture" to "parakeet",
         "parakeet.preprocessor.normalize" to "per_feature",
     )
@@ -427,7 +431,7 @@ class OnDeviceEngineImportTest {
         val privateDir = tempDir()
         val sharedDir = tempDir()
         try {
-            val spec = ModelCatalog.RECOMMENDED_PARAKEET
+            val spec = ModelCatalog.RECOMMENDED_COHERE2_NANO
             val debug = OnDeviceEngine({ sharedDir }, privateDir, partialTag = "dev.starling.mobile.debug")
             val release = OnDeviceEngine({ sharedDir }, tempDir(), partialTag = "dev.starling.mobile")
 
@@ -481,7 +485,7 @@ class OnDeviceEngineImportTest {
             val replacement = sparseModelFile(
                 directory,
                 "replacement.gguf.source",
-                ggufBytes("general.architecture" to "parakeet", "parakeet.vocab_size" to "8193"),
+                ggufBytes("general.architecture" to "cohere2", "cohere2.dec.vocab_size" to "16384"),
             )
             val result = engine.importModel(replacement.inputStream()) { _, _ -> false }
 
@@ -568,7 +572,7 @@ class OnDeviceEngineImportTest {
             val replacement = sparseModelFile(
                 directory,
                 "replacement.gguf.source",
-                ggufBytes("general.architecture" to "parakeet", "parakeet.vocab_size" to "8193"),
+                ggufBytes("general.architecture" to "cohere2", "cohere2.dec.vocab_size" to "16384"),
             )
             directory.setWritable(false)
             val canaryFails = !probe.renameTo(File(directory, "probe2.tmp"))
@@ -604,9 +608,8 @@ class OnDeviceEngineImportTest {
                 directory,
                 "second.gguf.source",
                 ggufBytes(
-                    "general.architecture" to "parakeet",
-                    "parakeet.preprocessor.normalize" to "per_feature",
-                    "parakeet.encoder.conv_norm_type" to "batch_norm",
+                    "general.architecture" to "cohere2",
+                    "cohere2.frontend.sample_rate" to "16000",
                 ),
             )
 
@@ -720,7 +723,7 @@ class OnDeviceEngineImportTest {
             val replacement = sparseModelFile(
                 directory,
                 "replacement.gguf.source",
-                ggufBytes("general.architecture" to "parakeet", "parakeet.vocab_size" to "8193"),
+                ggufBytes("general.architecture" to "cohere2", "cohere2.dec.vocab_size" to "16384"),
             )
 
             val thrown = runCatching {
@@ -808,7 +811,7 @@ class OnDeviceEngineImportTest {
             engine.importModel(source.inputStream(), "first.gguf")
             val result = engine.importModel(source.inputStream(), "second.gguf")
 
-            assertEquals(OnDeviceEngine.ImportResult.Imported(source.length(), "second.gguf", "Parakeet"), result)
+            assertEquals(OnDeviceEngine.ImportResult.Imported(source.length(), "second.gguf", "Cohere Transcribe 2"), result)
             assertEquals(listOf("first.gguf", "second.gguf"), engine.installedModels().map { it.name })
             assertEquals("second.gguf", engine.activeModelName())
         } finally {
@@ -838,20 +841,31 @@ class OnDeviceEngineImportTest {
     }
 
     @Test
-    fun everySpeechModelKindImportsAndAnS1TextModelDoesNot() {
+    fun onlyRustSupportedSpeechModelKindsImportAndLegacyOrS1ModelsDoNot() {
         val directory = tempDir()
         try {
             val engine = OnDeviceEngine(directory)
+            val cohere = sparseModelFile(directory, "source.part", ggufBytes("general.architecture" to "cohere2"))
+            assertEquals(
+                OnDeviceEngine.ImportResult.Imported(cohere.length(), "cohere2.gguf", "Cohere Transcribe 2"),
+                engine.importModel(cohere.inputStream(), "cohere2.gguf"),
+            )
             for ((architecture, label) in listOf(
                 "moss_transcribe" to "MOSS-Transcribe",
                 "ark" to "ARK-ASR",
                 "granite" to "Granite Speech",
-                "cohere2" to "Cohere Transcribe 2",
                 "qwen3" to "Qwen3-ASR",
             )) {
                 val source = sparseModelFile(directory, "source.part", ggufBytes("general.architecture" to architecture))
                 val result = engine.importModel(source.inputStream(), "$architecture.gguf")
-                assertEquals(OnDeviceEngine.ImportResult.Imported(source.length(), "$architecture.gguf", label), result)
+                assertEquals(
+                    OnDeviceEngine.ImportResult.Rejected(
+                        "$label is not yet supported by the pure-Rust on-device engine. Import Cohere Transcribe 2 instead.",
+                        OnDeviceEngine.ImportStage.VALIDATE,
+                    ),
+                    result,
+                )
+                assertFalse(File(directory, "$architecture.gguf").exists())
             }
             val s1 = sparseModelFile(directory, "source.part", ggufBytes("general.architecture" to "s1"))
 
@@ -864,7 +878,7 @@ class OnDeviceEngineImportTest {
                 ),
                 result,
             )
-            assertEquals("qwen3.gguf", engine.activeModelName())
+            assertEquals("cohere2.gguf", engine.activeModelName())
             assertFalse(File(directory, "s1.gguf").exists())
         } finally {
             directory.deleteRecursively()
@@ -934,7 +948,7 @@ class OnDeviceEngineImportTest {
             engine.importModel(source.inputStream(), "model.gguf")
             val second = engine.importModel(source.inputStream(), "model.gguf")
 
-            assertEquals(OnDeviceEngine.ImportResult.Imported(source.length(), "model-2.gguf", "Parakeet"), second)
+            assertEquals(OnDeviceEngine.ImportResult.Imported(source.length(), "model-2.gguf", "Cohere Transcribe 2"), second)
             assertEquals(listOf("model-2.gguf", "model.gguf"), engine.installedModels().map { it.name })
             assertEquals("model-2.gguf", engine.activeModelName())
         } finally {
@@ -948,11 +962,11 @@ class OnDeviceEngineImportTest {
         try {
             val engine = OnDeviceEngine(directory)
             val source = sparseModelFile(directory, "source.part", parakeetPayload())
-            val catalogName = ModelCatalog.RECOMMENDED_PARAKEET.fileName
+            val catalogName = ModelCatalog.RECOMMENDED_COHERE2_NANO.fileName
 
             val result = engine.importModel(source.inputStream(), catalogName)
 
-            assertEquals(OnDeviceEngine.ImportResult.Imported(source.length(), "imported-$catalogName", "Parakeet"), result)
+            assertEquals(OnDeviceEngine.ImportResult.Imported(source.length(), "imported-$catalogName", "Cohere Transcribe 2"), result)
         } finally {
             directory.deleteRecursively()
         }
@@ -1003,9 +1017,25 @@ class OnDeviceEngineImportTest {
             val engine = OnDeviceEngine(directory)
             val download = sparseModelFile(directory, "download-test.part", parakeetPayload())
 
-            engine.adoptDownloaded(download, ModelCatalog.RECOMMENDED_PARAKEET.fileName)
+            engine.adoptDownloaded(download, ModelCatalog.RECOMMENDED_COHERE2_NANO.fileName)
 
-            assertEquals(ModelCatalog.RECOMMENDED_PARAKEET.fileName, engine.activeModelName())
+            assertEquals(ModelCatalog.RECOMMENDED_COHERE2_NANO.fileName, engine.activeModelName())
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun unsupportedParakeetGgufIsRejectedBeforePromotion() {
+        val directory = tempDir()
+        try {
+            val engine = OnDeviceEngine(directory)
+            val source = sparseModelFile(directory, "legacy-parakeet.gguf.source", unsupportedParakeetPayload())
+            val result = engine.importModel(source.inputStream(), "legacy-parakeet.gguf")
+            val rejected = result as OnDeviceEngine.ImportResult.Rejected
+            assertEquals(OnDeviceEngine.ImportStage.VALIDATE, rejected.stage)
+            assertTrue(rejected.reason.contains("pure-Rust"))
+            assertFalse(File(directory, "legacy-parakeet.gguf").exists())
         } finally {
             directory.deleteRecursively()
         }

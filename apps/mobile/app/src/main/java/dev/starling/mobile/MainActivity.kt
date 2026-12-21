@@ -309,7 +309,7 @@ class MainActivity : Activity() {
      */
     private fun downloadTarget(): ModelDownload {
         val downloads = application.modelDownloads
-        return downloads.spec?.takeIf { downloads.resumableBytes(it) > 0 } ?: ModelCatalog.RECOMMENDED_PARAKEET
+        return downloads.spec?.takeIf { downloads.resumableBytes(it) > 0 } ?: ModelCatalog.RECOMMENDED_COHERE2_NANO
     }
 
     /** Lists every catalog model (installed ones marked) and downloads the chosen one. */
@@ -598,7 +598,7 @@ class MainActivity : Activity() {
 
     /** Catalog file names are reserved for verified downloads (imports never take them). */
     private fun isRecommended(model: OnDeviceEngine.InstalledModel): Boolean =
-        model.name == ModelCatalog.RECOMMENDED_PARAKEET.fileName
+        model.name == ModelCatalog.RECOMMENDED_COHERE2_NANO.fileName
 
     /** Catalog models by their label (the recommended one marked); anything else by its file name. */
     private fun modelDisplayName(model: OnDeviceEngine.InstalledModel): String {
