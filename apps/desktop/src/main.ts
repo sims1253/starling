@@ -28,10 +28,19 @@ const lifetime = Effect.scoped(
     const contents = window.webContents
     contents.setWindowOpenHandler(() => ({ action: 'deny' }))
     contents.on('will-navigate', (event) => event.preventDefault())
+    session.defaultSession.setPermissionCheckHandler(
+      (source, permission, _origin, details) =>
+        source === contents &&
+        source.getURL() === url &&
+        details.isMainFrame &&
+        permission === 'media' &&
+        details.mediaType === 'audio',
+    )
     session.defaultSession.setPermissionRequestHandler((source, permission, done, details) => {
       done(
         source === contents &&
           source.getURL() === url &&
+          details.isMainFrame &&
           permission === 'media' &&
           'mediaTypes' in details &&
           details.mediaTypes?.join() === 'audio',

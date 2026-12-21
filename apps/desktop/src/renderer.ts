@@ -16,6 +16,8 @@ const DesktopApp = Html.component({ name: 'DesktopApp', model: State, message: M
     form: blank,
     json: '',
     notice: '',
+    noticeId: 0,
+    refresh: 0,
     pending: 0,
     typing: '',
     time: 0,
@@ -27,10 +29,10 @@ const DesktopApp = Html.component({ name: 'DesktopApp', model: State, message: M
     focused: document.hasFocus(),
   }),
   subscriptions: ({ model }) => [
-    Subscription.make('snapshot', projections),
+    Subscription.make('snapshot', model.refresh, () => projections),
     model.notice !== '' &&
-      Subscription.make('clear', model.notice, () =>
-        Stream.fromEffect(Effect.sleep(5000).pipe(Effect.as(Msg.Announce({ notice: '' })))),
+      Subscription.make('clear', model.noticeId, (id) =>
+        Stream.fromEffect(Effect.sleep(5000).pipe(Effect.as(Msg.Expired({ id })))),
       ),
     model.mic && Subscription.make('mic', microphone),
     HtmlSubscription.onWindow('focus', Msg.Focus({ focused: true })),
@@ -68,6 +70,7 @@ const DesktopApp = Html.component({ name: 'DesktopApp', model: State, message: M
     Request: ($, { intent }) =>
       $.evolve({
         notice: intent._tag === 'Clean' ? 'Preparing draft…' : '',
+        noticeId: $.model.noticeId + 1,
         version: intent._tag === 'Process' ? -1 : $.model.version,
         ...(intent._tag === 'Edit' ? { typing: intent.value, pending: $.model.pending + 1 } : {}),
       }).run(Send.make({ intent })),
@@ -79,10 +82,15 @@ const DesktopApp = Html.component({ name: 'DesktopApp', model: State, message: M
             ? { ...$.model.form, id: created.id }
             : $.model.form,
         notice,
+        noticeId: $.model.noticeId + 1,
+        // A missing receipt leaves the outcome unknown. Restart the read
+        // subscription for a fresh snapshot without resending the mutation.
+        refresh: data === null ? $.model.refresh + 1 : $.model.refresh,
         data: data && data.revision >= ($.model.data?.revision ?? 0) ? data : $.model.data,
         pending: $.model.pending - Number(edit),
       }),
-    Announce: ($, { notice }) => $.evolve({ notice }),
+    Announce: ($, { notice }) => $.evolve({ notice, noticeId: $.model.noticeId + 1 }),
+    Expired: ($, { id }) => (id === $.model.noticeId ? $.evolve({ notice: '' }) : $.model),
     Playback: ($, { time, playing }) => $.evolve({ time, playing }),
     Control: ($, { seek }) => $.run(Control.make({ seek })),
     Mic: ($) =>

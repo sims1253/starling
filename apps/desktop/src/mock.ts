@@ -90,6 +90,9 @@ export function makeMock(scope: Scope.Scope, publish: (snapshot: Snapshot) => vo
   let live: Fiber.Fiber<void> | undefined
   function change(patch: Partial<Snapshot>) {
     state = { ...state, ...patch, undo: !!past.length, redo: !!future.length, revision: state.revision + 1 }
+    // Push commits independently of receipts, including ones that arrive
+    // after a disconnected client has already refreshed its snapshot.
+    publish(state)
   }
   function revise(draft: Draft, patch: Partial<Snapshot> = {}) {
     past.push(state.draft)
@@ -141,15 +144,7 @@ export function makeMock(scope: Scope.Scope, publish: (snapshot: Snapshot) => vo
           : ['um', 'um the river', 'um the river is quiet', 'um the river is quiet this morning']
         live = yield* Effect.forEach(
           phrases,
-          (partial) =>
-            Effect.sleep(550).pipe(
-              Effect.tap(() =>
-                Effect.sync(() => {
-                  change({ tail: partial })
-                  publish(state)
-                }),
-              ),
-            ),
+          (partial) => Effect.sleep(550).pipe(Effect.tap(() => Effect.sync(() => change({ tail: partial })))),
           { discard: true },
         ).pipe(Effect.forkIn(scope))
         return 'Streaming a sample. Stop to keep it.'

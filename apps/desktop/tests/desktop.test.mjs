@@ -23,6 +23,7 @@ test('Starling desktop', { timeout: 90000 }, async (t) => {
     await button('Play').waitFor()
     await page.evaluate(axe.source)
     await t.test('sandboxed preload and validated requests', async () => {
+      assert.equal(await page.evaluate(() => Notification.permission), 'denied')
       assert.deepEqual(
         await page.evaluate(() => [
           typeof window.require,
@@ -147,7 +148,7 @@ test('Starling desktop', { timeout: 90000 }, async (t) => {
       await page.getByRole('combobox', { name: 'Model', exact: true }).selectOption('phonon')
       await page.getByLabel('App ID').fill('app.example')
       await button('Save mode').click()
-      await button('Writing').waitFor()
+      await wait('Mode saved for this session.')
       assert.equal(await button('Writing').getAttribute('aria-pressed'), 'true')
       await page.getByLabel('Window title').fill('Notebook')
       await button('Save mode').click()
@@ -202,6 +203,30 @@ test('Starling desktop', { timeout: 90000 }, async (t) => {
       await wait('Reconnecting')
       await wait('Mock daemon')
       assert.deepEqual(await page.evaluate(() => window.starling.snapshot()), before)
+    })
+    await t.test('recover a committed edit when its receipt is lost', async () => {
+      await open('Scratchpad')
+      const before = await page.evaluate(() => window.starling.snapshot())
+      // Simulate a host that commits the edit, then loses the reply. A retry
+      // would increment the revision twice.
+      await app.evaluate(({ ipcMain }, snapshot) => {
+        ipcMain.removeHandler('desktop:snapshot')
+        ipcMain.removeHandler('desktop:send')
+        ipcMain.handle('desktop:snapshot', () => snapshot)
+        ipcMain.handle('desktop:send', (_, intent) => {
+          snapshot.revision++
+          snapshot.draft = { value: intent.value, raw: intent.value, tier: 'Raw' }
+          return new Promise(() => {})
+        })
+      }, before)
+      const input = page.getByLabel('Stable draft')
+      await input.fill('recover me')
+      await page.locator('.notice').filter({ hasText: 'No receipt' }).waitFor({ timeout: 10000 })
+      await page.waitForFunction(() => document.querySelector('.draft')?.value === 'recover me')
+      assert.equal(
+        await page.evaluate(async () => (await window.starling.snapshot()).revision),
+        before.revision + 1,
+      )
     })
     assert.deepEqual(errors, [])
     const exited = once(app.process(), 'exit')
