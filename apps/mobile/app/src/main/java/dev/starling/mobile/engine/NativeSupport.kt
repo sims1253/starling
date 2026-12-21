@@ -10,7 +10,7 @@ import java.io.File
  * before libstarling_jni is ever loaded.
  *
  * The arm64 build targets armv8.2-a with the dot-product and FP16 vector
- * extensions by default (apps/mobile/app/src/main/cpp/CMakeLists.txt): the
+ * extensions by default (apps/mobile/app/build.gradle.kts): the
  * quantized matmuls are several times faster with them, and every mainstream
  * arm64 phone core since 2018 (Cortex-A55/A75 and newer) has both. The i8mm
  * APK variant additionally requires the int8 matrix-multiply extension.
@@ -22,15 +22,9 @@ object NativeSupport {
     /** CPU features (as named in /proc/cpuinfo) this build's arm64 library requires. */
     private val REQUIRED_ARM64_FEATURES = BuildConfig.ARM64_REQUIRED_CPU_FEATURES.toList()
 
-    private const val THREADS_ENV = "STARLING_GGML_THREADS"
-
     private const val RAYON_THREADS_ENV = "RAYON_NUM_THREADS"
 
     private const val ENGINE_ENV = "STARLING_ENGINE"
-
-    private const val FAST_CACHE_ENV = "STARLING_FAST_CACHE_DIR"
-
-    private const val NPU_DIR_ENV = "STARLING_NPU_DIR"
 
     @Volatile
     private var threadsApplied = false
@@ -86,64 +80,28 @@ object NativeSupport {
     }
 
     /**
-     * Sets the engine's CPU thread count to the number of performance cores
-     * unless [THREADS_ENV] is already set. The engine's own default counts
+     * Sets the engine's Rayon CPU thread count to the number of performance
+     * cores unless [RAYON_THREADS_ENV] is already set. The default counts
      * every core, and on big.LITTLE phones the efficiency cores then gate
      * each parallel step. Must run before the first model load.
      */
     fun applyThreadDefault() {
         if (threadsApplied) return
-        val existingGgml = System.getenv(THREADS_ENV)?.takeIf { it.isNotEmpty() }
-        val existingRayon = System.getenv(RAYON_THREADS_ENV)?.takeIf { it.isNotEmpty() }
-        if (existingGgml != null && existingRayon != null) {
+        val existing = System.getenv(RAYON_THREADS_ENV)?.takeIf { it.isNotEmpty() }
+        if (existing != null) {
             threadsApplied = true
             return
         }
-        val threads = existingGgml ?: run {
-            val maxFrequencies = (0 until Runtime.getRuntime().availableProcessors()).mapNotNull { cpu ->
-                runCatching {
-                    File("/sys/devices/system/cpu/cpu$cpu/cpufreq/cpuinfo_max_freq").readText().trim().toLong()
-                }.getOrNull()
-            }
-            performanceCores(maxFrequencies, Runtime.getRuntime().availableProcessors()).toString()
+        val maxFrequencies = (0 until Runtime.getRuntime().availableProcessors()).mapNotNull { cpu ->
+            runCatching {
+                File("/sys/devices/system/cpu/cpu$cpu/cpufreq/cpuinfo_max_freq").readText().trim().toLong()
+            }.getOrNull()
         }
-        // Marked applied only once both variables are set, so a failed setenv
-        // is retried before the next load instead of skipped forever.
-        val ggmlOk = existingGgml != null || runCatching { Os.setenv(THREADS_ENV, threads, false) }.isSuccess
-        val rayonOk = existingRayon != null || runCatching { Os.setenv(RAYON_THREADS_ENV, existingRayon ?: threads, false) }.isSuccess
-        if (ggmlOk && rayonOk) {
+        val threads = performanceCores(maxFrequencies, Runtime.getRuntime().availableProcessors()).toString()
+        if (runCatching { Os.setenv(RAYON_THREADS_ENV, threads, false) }.isSuccess) {
             threadsApplied = true
         }
     }
-
-    /**
-     * Points the fast (Vulkan) engine's pipeline cache at app-private storage
-     * so driver shader compilation is paid once, not on every process start.
-     * Must run before the first model load; an explicit environment wins.
-     */
-    fun applyFastEngineDefaults(cacheDir: File?, npuDirs: List<File> = emptyList()) {
-        if (cacheDir != null && System.getenv(FAST_CACHE_ENV).isNullOrEmpty()) {
-            // The engine writes there but never creates it (a reinstall that
-            // finds its models in shared storage has no private model folder).
-            cacheDir.mkdirs()
-            runCatching { Os.setenv(FAST_CACHE_ENV, cacheDir.absolutePath, false) }
-        }
-        // The engine reports what it needs (status-*.txt) only into existing
-        // directories, and npu_compile_all.sh reads those reports.
-        npuDirs.forEach { runCatching { it.mkdirs() } }
-        npuDirValue(npuDirs)?.let { dirs ->
-            if (System.getenv(NPU_DIR_ENV).isNullOrEmpty()) runCatching { Os.setenv(NPU_DIR_ENV, dirs, false) }
-        }
-    }
-
-    /**
-     * Where the engine looks for Pixel TPU encoder artifacts (compiled over
-     * adb by scripts/npu/npu_compile.sh; the app only loads them):
-     * colon-separated, first match wins. Null when there is nothing to set.
-     */
-    internal fun npuDirValue(npuDirs: List<File>): String? =
-        npuDirs.map { it.absolutePath }.filter { it.isNotEmpty() && ':' !in it }.distinct()
-            .joinToString(":").ifEmpty { null }
 
     /**
      * Returns true on virtual Android emulators where Vulkan is typically

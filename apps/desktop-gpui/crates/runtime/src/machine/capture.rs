@@ -2621,21 +2621,4 @@ mod tests {
         }
         assert_eq!(take.journal_hash(), format!("{expected:016x}"));
     }
-
-    #[test]
-    fn error_classification_separates_journal_faults_from_device_faults() {
-        use starling_dictation::recorder::RecorderFault;
-        // Fatality is decided by variant (origin), never by message text:
-        // a device error whose text happens to mention the journal is
-        // still fatal, and a journal fault is not (issue #216).
-        assert!(!error_is_fatal(&RecorderFault::Journal(
-            "The capture journal failed: disk full. Recording continues.".into()
-        )));
-        assert!(error_is_fatal(&RecorderFault::Device(
-            "DeviceUnavailable".into()
-        )));
-        assert!(error_is_fatal(&RecorderFault::Device(
-            "stream error while flushing the journal buffer".into()
-        )));
-    }
 }

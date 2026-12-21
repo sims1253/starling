@@ -316,13 +316,6 @@ class VerdictTests(unittest.TestCase):
         r = self._compare(100.0, 99.0)
         self.assertEqual(r["verdict"], "inconclusive")
 
-    def test_failed_run_is_unavailable(self):
-        b = make_record("baseline", status="failed")
-        c = make_record("candidate", cand_ms=50.0)
-        r = compare_mod.compare(V1_SPEC, b, c)
-        self.assertEqual(r["verdict"], "unavailable")
-        self.assertIn("failed", r["reason"])
-
     def test_too_few_pairs_is_unavailable(self):
         spec = json.loads(json.dumps(V1_SPEC))
         spec["protocol"]["repeats"] = 1

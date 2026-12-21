@@ -11,14 +11,14 @@ import org.junit.Test
  */
 class AbiVersionTest {
     @Test
-    fun expectedAbiMatchesNativeHeader() {
-        val header = generateSequence(File("").absoluteFile) { it.parentFile }
-            .map { File(it, "cpp/include/starling_ggml.h") }
+    fun expectedAbiMatchesRustJniBridge() {
+        val session = generateSequence(File("").absoluteFile) { it.parentFile }
+            .map { File(it, "crates/engine-jni/src/session.rs") }
             .firstOrNull { it.isFile }
-            ?: error("cpp/include/starling_ggml.h not found above ${File("").absolutePath}")
-        val abi = Regex("""^#define STARLING_GGML_ABI_VERSION (\d+)""", RegexOption.MULTILINE)
-            .find(header.readText())?.groupValues?.get(1)?.toInt()
-            ?: error("STARLING_GGML_ABI_VERSION missing from $header")
+            ?: error("crates/engine-jni/src/session.rs not found above ${File("").absolutePath}")
+        val abi = Regex("""^pub const ABI_VERSION:\s*i32\s*=\s*(\d+);""", RegexOption.MULTILINE)
+            .find(session.readText())?.groupValues?.get(1)?.toInt()
+            ?: error("ABI_VERSION missing from $session")
         assertEquals(abi, StarlingNative.EXPECTED_ABI_VERSION)
     }
 }

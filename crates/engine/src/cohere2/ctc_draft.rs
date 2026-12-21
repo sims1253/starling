@@ -189,27 +189,8 @@ impl CopyDrafter {
         }
         Vec::new()
     }
-}
-
-/// Convenience wrapper around [`CopyDrafter`] matching `cohere2::CtcCopyDrafter`.
-#[derive(Debug, Clone)]
-pub struct CtcCopyDrafter {
-    drafter: CopyDrafter,
-}
-
-impl CtcCopyDrafter {
-    pub fn new(draft_source: Vec<i32>, max_k: usize, max_skip: usize) -> Self {
-        Self {
-            drafter: CopyDrafter::new(draft_source, max_k, max_skip),
-        }
-    }
-
-    pub fn with_defaults(draft_source: Vec<i32>) -> Self {
+    pub fn with_ctc_defaults(draft_source: Vec<i32>) -> Self {
         Self::new(draft_source, 6, 16)
-    }
-
-    pub fn propose(&mut self, prefix: &[i32], cap: usize) -> Vec<i32> {
-        self.drafter.propose(prefix, cap)
     }
 }
 

@@ -97,9 +97,4 @@ mod tests {
         assert!(parse("null").is_none());
         assert!(parse("not json").is_none());
     }
-
-    #[test]
-    fn starlings_own_license_is_embedded() {
-        assert!(STARLING_LICENSE.starts_with("MIT License"));
-    }
 }

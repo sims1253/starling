@@ -25,8 +25,6 @@ class ModelLifetimeTest {
             prepares++
             return onPrepare()
         }
-        var refresh: () -> Unit = {}
-        override fun refreshAccelerator() = refresh()
 
         override fun releaseIfIdle(generation: Long): Boolean {
             releases += generation
@@ -67,47 +65,22 @@ class ModelLifetimeTest {
     @Test
     fun acceleratorChangesReachListenersOnlyForTheResidentModel() {
         lifetime.addListener { states += it }
-        lifetime.loaded("a.gguf", "Vulkan GPU (TPU ready, 156f)")
-        lifetime.acceleratorChanged("TPU (156f)")
-        lifetime.acceleratorChanged("TPU (156f)")
-        lifetime.acceleratorChanged("Vulkan GPU (TPU error)")
+        lifetime.loaded("a.gguf", "rust-engine wgpu (Adreno)")
+        lifetime.acceleratorChanged("rust-engine cpu (CPU SIMD) [CPU fallback]")
+        lifetime.acceleratorChanged("rust-engine cpu (CPU SIMD) [CPU fallback]")
         lifetime.unloaded()
-        lifetime.acceleratorChanged("TPU (156f)")
-        lifetime.loaded("b.gguf", "CPU")
+        lifetime.acceleratorChanged("rust-engine cpu (CPU SIMD) [CPU fallback]")
+        lifetime.loaded("b.gguf", "rust-engine cpu (CPU SIMD)")
         assertEquals(
             listOf(
                 ModelLifetime.State.Unloaded,
-                ModelLifetime.State.Ready("a.gguf", "Vulkan GPU (TPU ready, 156f)"),
-                ModelLifetime.State.Ready("a.gguf", "TPU (156f)"),
-                ModelLifetime.State.Ready("a.gguf", "Vulkan GPU (TPU error)"),
+                ModelLifetime.State.Ready("a.gguf", "rust-engine wgpu (Adreno)"),
+                ModelLifetime.State.Ready("a.gguf", "rust-engine cpu (CPU SIMD) [CPU fallback]"),
                 ModelLifetime.State.Unloaded,
-                ModelLifetime.State.Ready("b.gguf", "CPU"),
+                ModelLifetime.State.Ready("b.gguf", "rust-engine cpu (CPU SIMD)"),
             ),
             states,
         )
-    }
-
-    @Test
-    fun asynchronousStatusSettlesWithoutAnotherUseAndStaleChecksStopOnReload() {
-        val checking = "Vulkan GPU (TPU checking)"
-        lifetime.loaded("a.gguf", checking)
-        val old = timers.single()
-        lifetime.unloaded()
-        lifetime.loaded("a.gguf", checking)
-        var calls = 0
-        engine.refresh = {
-            if (++calls == 2) lifetime.acceleratorChanged("Vulkan GPU (TPU stale)")
-        }
-        old.task.run()
-        assertEquals(0, calls)
-        timers.last().task.run()
-        assertEquals(3, timers.size)
-        timers.last().task.run()
-        assertEquals(3, timers.size)
-        assertEquals(ModelLifetime.State.Ready("a.gguf", "Vulkan GPU (TPU stale)"), lifetime.state())
-        lifetime.engineFailed("device lost: the GPU driver has failed")
-        lifetime.acceleratorChanged("TPU (416f)")
-        assertTrue(lifetime.state() is ModelLifetime.State.DriverFailed)
     }
 
     @Test
@@ -207,9 +180,8 @@ class ModelLifetimeTest {
 
     @Test
     fun aGpuDriverFailureIsPropagatedAndNeverRetriedSpeculatively() {
-        val wedged = "vkWaitForFences failed (VkResult 2) (GPU work did not finish within 20000 ms; " +
-            "the driver may be wedged)"
-        lifetime.loaded("parakeet.gguf")
+        val wedged = "GPU driver failure: vulkan device lost"
+        lifetime.loaded("cohere2.gguf")
         lifetime.engineFailed(wedged)
         assertEquals(ModelLifetime.State.DriverFailed(wedged), lifetime.state())
         assertEquals(ModelLifetime.PreloadResult.DRIVER_FAILED, lifetime.preload())
@@ -217,8 +189,8 @@ class ModelLifetimeTest {
         // Neither time, an unload, nor a later load clears it.
         now += 3_600_000L
         lifetime.unloaded()
-        lifetime.loading("parakeet.gguf")
-        lifetime.loaded("parakeet.gguf")
+        lifetime.loading("cohere2.gguf")
+        lifetime.loaded("cohere2.gguf")
         assertEquals(ModelLifetime.State.DriverFailed(wedged), lifetime.state())
         assertEquals(ModelLifetime.PreloadResult.DRIVER_FAILED, lifetime.preload())
         assertTrue(queued.isEmpty())
@@ -312,30 +284,9 @@ class ModelLifetimeTest {
     fun aPreloadQueuedBeforeADriverFailureNeverRuns() {
         assertEquals(ModelLifetime.PreloadResult.QUEUED, lifetime.preload())
         // A recording hits the wedge while the preload waits for the engine.
-        lifetime.engineFailed("vkWaitForFences failed (VkResult -4) (device lost: the GPU driver has failed)")
+        lifetime.engineFailed("GPU driver failure: device lost")
         runQueued()
         assertEquals(0, engine.prepares)
-    }
-
-    @Test
-    fun aModelThatDoesNotFitTheGpuIsNotADriverFailure() {
-        val oom = "fast engine unavailable: vkAllocateMemory failed (VkResult -2) (900 MiB) — the model may not fit, " +
-            "or the GPU driver is degraded; a device restart clears the latter (do not keep retrying)"
-        lifetime.loadFailed("big.gguf", oom)
-        assertEquals(ModelLifetime.State.Failed("big.gguf", oom), lifetime.state())
-        engine.model = "small.gguf"
-        assertEquals(ModelLifetime.PreloadResult.QUEUED, lifetime.preload())
-        runQueued()
-        assertEquals(1, engine.prepares)
-
-        val lost = oom.replace("VkResult -2", "VkResult -4")
-        assertTrue(ModelLifetime.isDriverFailure(lost))
-        assertFalse(
-            ModelLifetime.isDriverFailure(
-                "fast engine unavailable: fast engine: GPU memory preflight failed: need 900 MiB, 400 MiB " +
-                    "available - the GPU driver may be degraded; restarting the app/device clears it",
-            ),
-        )
     }
 
     @Test

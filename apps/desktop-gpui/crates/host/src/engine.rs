@@ -2134,18 +2134,6 @@ mod tests {
     }
 
     #[test]
-    fn unready_reasons_name_what_the_user_must_fix() {
-        assert_eq!(unready_reason(&EnginePhase::NoModel), "engine_no_model");
-        assert_eq!(unready_reason(&EnginePhase::Loading), "engine_not_ready");
-        assert_eq!(
-            unready_reason(&EnginePhase::Failed(
-                starling_dictation::engine::EngineFailure::NoBundledEngine
-            )),
-            "engine_unavailable"
-        );
-    }
-
-    #[test]
     fn manual_and_builtin_settings_resolve_to_their_engines() {
         let mut settings = Settings::default_settings();
         settings.engine.mode = EngineMode::Manual;

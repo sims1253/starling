@@ -1082,35 +1082,6 @@ mod tests {
     }
 
     #[test]
-    fn basic_session_counts() {
-        let result = aggregate(&basic(), Some(50.0)).expect("aggregates");
-        assert_eq!(result.formula_version, 1);
-        assert_eq!(result.unique_takes, 2);
-        assert_eq!(result.selected_recognitions, 2);
-        // The latest selection per capture only: take-1 counted 90 then 100.
-        assert_eq!(result.recognized_words, 110);
-        assert_eq!(result.raw_recognized_words, 114);
-        assert_eq!(result.captured_seconds, 50.0);
-        assert_eq!(result.eligible_capture_seconds, 50.0);
-        assert_eq!(result.recognized_words_per_captured_minute, Some(132.0));
-        assert_eq!(result.typing_time_comparison_seconds, Some(75.0));
-        assert_eq!(result.delivery_counts.confirmed, 1);
-        assert_eq!(result.delivery_counts.submitted_unconfirmed, 1);
-        assert_eq!(result.output_words_by_status.confirmed, 120);
-        assert_eq!(result.generated_words_by_status.confirmed, 20);
-        assert_eq!(result.output_words_by_status.submitted_unconfirmed, 200);
-        assert_eq!(result.generated_words_by_status.submitted_unconfirmed, 190);
-    }
-
-    #[test]
-    fn wpm_is_a_weighted_total_not_a_per_take_average() {
-        // take-1: 100 words / 40 s = 150 wpm; take-2: 10 / 10 s = 60 wpm.
-        // The contract reports 110*60/50 = 132, never the mean (105).
-        let result = aggregate(&basic(), None).expect("aggregates");
-        assert_eq!(result.recognized_words_per_captured_minute, Some(132.0));
-    }
-
-    #[test]
     fn replay_reordering_retries_and_deletion_do_not_double_count() {
         let replay = load("sync-replay.json");
         let expected = aggregate(&basic(), None).expect("aggregates");

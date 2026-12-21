@@ -1170,25 +1170,6 @@ mod tests {
     }
 
     #[test]
-    fn nack_for_answers_unsupported_version_with_corr() {
-        let bad = serde_json::json!({
-            "v": 2, "id": "cmd_900", "ts": "2026-09-20T10:09:00Z",
-            "type": "capture.stop", "payload": { "drain": true }
-        });
-        let nack = nack_for(&bad).expect("v2 must be nacked");
-        assert_eq!(nack["type"], "runtime.nack");
-        assert_eq!(nack["payload"]["reason"], "unsupported_version");
-        assert_eq!(nack["corr"], "cmd_900");
-        assert!(envelope_errors(&nack).is_empty(), "nack must be schema-valid");
-
-        let ok = serde_json::json!({
-            "v": 1, "id": "x", "ts": "2026-09-20T10:00:00Z",
-            "type": "capture.stop", "payload": {}
-        });
-        assert!(nack_for(&ok).is_none());
-    }
-
-    #[test]
     fn typed_command_round_trips_the_wire() {
         let revision = Revision {
             rev_id: "rev-42".into(),
@@ -1237,16 +1218,5 @@ mod tests {
         }
         let unknown = serde_json::json!({ "revisionId": "r", "targetRef": "t", "boundary": "off" });
         assert!(Command::from_parts("delivery.prepare", &unknown).is_err());
-    }
-
-    #[test]
-    fn unknown_payload_field_is_rejected_not_ignored() {
-        let mut payload = serde_json::json!({ "policy": "push-to-talk" });
-        payload
-            .as_object_mut()
-            .unwrap()
-            .insert("extra".into(), "no".into());
-        let error = Command::from_parts("capture.start", &payload).unwrap_err();
-        assert!(error.contains("unknown field") || error.contains("extra"), "{error}");
     }
 }

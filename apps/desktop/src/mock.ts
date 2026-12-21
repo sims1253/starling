@@ -1,6 +1,6 @@
 import { clean, editor, parseDictionary } from './draft.ts'
 import { Effect, Fiber, Scope, Semaphore } from 'effect'
-import { command, type Intent, type Mode, type Snapshot } from './protocol.ts'
+import type { Intent, Mode, Snapshot } from './protocol.ts'
 import samples from '../samples.json'
 
 declare const __CLIPS__: Record<string, { duration: number; peaks: number[] }>
@@ -159,11 +159,6 @@ export function makeMock(scope: Scope.Scope, publish: (snapshot: Snapshot) => vo
         const mode = state.modes.find((m) => m.id === intent.mode)
         if (!mode || !take?.duration || !state.installed.includes(intent.model))
           return 'Select an installed model and a recording.'
-        const corr = crypto.randomUUID()
-        const decision = command('mode.set', corr, { mode: mode.id, source: 'manual' })
-        // In the mock the mode decision and route freeze are synchronous.
-        const route = decision.envelope.payload.mode + '.' + intent.model
-        const job = command('jobs.submit', corr, { captureRef: take.id, route, budget: 'desktop' })
         const tier = mode.tier === 'Enhanced' && !state.installed.includes('cleanup') ? 'Polish' : mode.tier
         const version = {
           mode: mode.name,
@@ -174,7 +169,7 @@ export function makeMock(scope: Scope.Scope, publish: (snapshot: Snapshot) => vo
         if (version.text.length > 64000) return 'Result too long. Check your replacements.'
         change({
           takes: state.takes.map((t) =>
-            t.id === job.envelope.payload.captureRef ? { ...t, versions: [...t.versions, version] } : t,
+            t.id === take.id ? { ...t, versions: [...t.versions, version] } : t,
           ),
         })
         return tier === mode.tier

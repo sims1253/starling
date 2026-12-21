@@ -1,12 +1,16 @@
-# Starling Desktop
+# Starling Desktop (Electron + Effect UI)
 
-The on-demand Electron app connects to the resident Rust daemon. Closing the last window exits Electron on every OS. Dictation and the floating pill continue in `starlingd`.
+This app is the on-demand desktop UI for `starlingd`. Closing the last window
+exits Electron on every OS while dictation, global hotkeys, and the floating
+pill stay alive in `starlingd`.
 
-This directory replaces the [previous Electron app](https://github.com/sims1253/starling/blob/e4669e012c6304c6afa3614216d530c96388902a/apps/desktop/src/App.tsx) referenced by the GPUI port.
+It replaces the earlier Electron app archived at commit `e4669e01`.
 
 ## Run
 
-Use Node 24.12+ and npm in this directory. To build a local daemon, use the Rust toolchain pinned in `../desktop-gpui` and the system libraries listed in the [Electron workflow](../../.github/workflows/desktop-electron.yml).
+You need Node 24.12+ and npm in this directory. To build `starlingd` locally,
+use the Rust toolchain pinned in `../desktop-gpui` and the system libraries
+listed in [`.github/workflows/desktop-electron.yml`](../../.github/workflows/desktop-electron.yml).
 
 ```sh
 npm ci --allow-remote=root
@@ -15,19 +19,51 @@ npm exec -- install-electron
 STARLINGD_BIN="$PWD/../desktop-gpui/target/debug/starlingd" npm run dev
 ```
 
-If Cargo uses a shared target directory, point `STARLINGD_BIN` at its debug binary instead. Electron first tries the existing daemon. For a missing or refused endpoint it launches the configured binary, otherwise the bundled resource or `starlingd` on PATH. Set `STARLING_AUTOSTART=0` to connect only. Set `STARLING_SOCKET` to use a private socket or local pipe matching the daemon's `--socket` argument.
+If Cargo uses a shared target directory, point `STARLINGD_BIN` at its debug
+binary instead. Electron tries an existing daemon first. If the socket is
+missing or refused, it starts `STARLINGD_BIN`, a bundled binary, or `starlingd`
+from `PATH`. Set `STARLING_AUTOSTART=0` to connect without launching a daemon.
+Set `STARLING_SOCKET` to match a custom daemon `--socket` path.
 
-Run `npm run dev -- --mock` or set `STARLING_MOCK=1` for standalone UI development. Mock state resets on exit. Use `--slow-cleanup` with `--mock` to exercise the Enhanced timeout. Mock History always includes “Chapter four” from [LibriSpeech 2086-149220-0033](https://www.openslr.org/12) (CC BY 4.0, unchanged). Install optional `espeak` before building to synthesize the other six clips.
+Run `npm run dev -- --mock` or set `STARLING_MOCK=1` for standalone UI work
+without Rust. Mock state resets on exit. Pass `--slow-cleanup` with `--mock` to
+exercise the Enhanced cleanup timeout. Mock history includes "Chapter four"
+from [LibriSpeech 2086-149220-0033](https://www.openslr.org/12) (CC BY 4.0);
+install optional `espeak` before building to synthesize the other six clips.
 
-## Live behavior
+## How it connects to `starlingd`
 
-- Electron main owns [Resident IPC v1](../../packages/contracts/resident-ipc/README.md). Unix uses a private, user-owned runtime directory and socket. The daemon checks peer credentials. Windows uses the daemon’s per-user pipe name and restricted DACL. The sandboxed preload exposes only snapshot, send and subscribe. Main checks the sender, main frame, URL and intent schema. Native dialogs keep checkpoint paths out of renderer requests.
-- A subscription receives an atomic status snapshot followed by pushed events. Each command uses a separate socket because the daemon switches subscribers to push-only mode. On disconnect the scoped Effect client drops pending reads, reconnects and reloads the projections. It never retries mutations.
-- The foundation daemon supports modes, status and system checks. The expanded v1 daemon advertises engine status and staged capture. It also supplies history, reprocessing, dictionary, model management and pill settings. Find the pill controls under Diagnostics. History searches the current page. Live playback requires an audio API beyond the metadata in v1.
-- Scratchpad and Quick setup use staged capture to prevent system delivery. Final text stays separate from the live tail. Draft editing, undo, redo and sandbox delivery are local to the Electron session. Copy writes to the clipboard. The optional six-second microphone meter discards its samples.
+- Electron main owns [Resident IPC v1](../../packages/contracts/resident-ipc/README.md).
+  Unix uses a user-private runtime directory and socket with peer-credential
+  checks. Windows uses a per-user named pipe with a restricted DACL. The
+  sandboxed preload exposes only `snapshot`, `send`, and `subscribe`. Main
+  validates the sender, main frame, URL, and Effect Schema intents, and opens
+  native file dialogs so checkpoint paths stay out of renderer requests.
+- Subscriptions receive an atomic status snapshot followed by pushed events.
+  Commands open separate request sockets because `starlingd` switches
+  subscribers to push-only mode. On disconnect, the Effect client drops pending
+  reads, reconnects, and reloads projections without retrying mutations.
+- Scratchpad and Quick setup use staged capture so test text is never pasted
+  into another app. Final text stays separate from the live tail. Draft edits,
+  undo, redo, and sandbox delivery stay local to the Electron session. Copy
+  writes to the clipboard, and the six-second microphone meter discards its
+  audio samples.
+- Pill controls live under Diagnostics. History searches the current page; live
+  audio playback is not yet part of Resident IPC v1.
 
-## Verification
+## Test
 
-Run `npm test` after closing the app, or `xvfb-run -a npm test` on headless Linux. Use an isolated display for clipboard tests. The suite type-checks, builds, runs mock and framed transcript tests, builds the Rust binaries and launches real Electron against a temporary preview daemon. It checks events, commands, reconnection, process exit and axe on all seven views. Preview mode needs no speech weights. Use `npm run test:desktop` for the standalone suite without Rust. Set `STARLING_SHOTS=1` to capture mock views in `/tmp`.
+Close any running Starling Desktop window, then run `npm test` (or
+`xvfb-run -a npm test` on headless Linux with an isolated display for clipboard
+tests). The suite type-checks, builds, runs mock and framed-transcript tests,
+compiles `starlingd` and `starling`, and launches real Electron against a
+temporary preview daemon to check events, commands, reconnection, clean exit,
+and `axe-core` accessibility on all seven views.
 
-Before replacing GPUI, repeat the keyboard and announcement workflows with NVDA, JAWS and Narrator on Windows, VoiceOver on macOS, and Orca on Linux. Check focus after navigation, live-tail silence when unfocused, edit and playback controls, permission denial and real insertion evidence.
+Run `npm run test:desktop` for the standalone UI suite without Rust. Set
+`STARLING_SHOTS=1` to write mock view screenshots into `/tmp`.
+
+Before retiring `starling-gpui`, repeat the keyboard and screen-reader checks
+with NVDA, JAWS, and Narrator on Windows, VoiceOver on macOS, and Orca on
+Linux (focus after navigation, live-tail silence when unfocused, edit and
+playback controls, permission denial, and insertion evidence).

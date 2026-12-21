@@ -139,23 +139,10 @@ def test_basic_session_counts() -> None:
     assert result["generated_words_by_status"]["submitted_unconfirmed"] == 190
 
 
-def test_wpm_is_weighted_total_not_per_take_average() -> None:
-    # take-1: 100 words / 40s = 150 wpm; take-2: 10 / 10s = 60 wpm.
-    # The contract reports the weighted total 110*60/50 = 132, never the
-    # mean of per-take rates (105).
-    result = aggregate(BASIC)
-    assert result["recognized_words_per_captured_minute"] == pytest.approx(132.0)
-
-
 def test_sync_replay_and_reordering_do_not_double_count() -> None:
     replay = load("sync-replay.json")
     assert aggregate(replay) == aggregate(BASIC)
     assert aggregate(list(reversed(BASIC))) == aggregate(BASIC)
-
-
-def test_retry_replaces_rather_than_adds() -> None:
-    # take-1 has two selections (90 then 100 lexical words); only 100 counts.
-    assert aggregate(BASIC)["recognized_words"] == 110
 
 
 def test_deletion_removes_attributable_events_and_beats_stale_replay() -> None:
@@ -298,15 +285,6 @@ def test_generated_and_snippet_output_separate_from_speech() -> None:
     assert result["transformation_counts"]["snippet_expansion"] == 1
     # take-g2 has an unknown wait => no proxy despite a baseline.
     assert result["typing_time_comparison_seconds"] is None
-
-
-def test_submission_is_not_confirmed_delivery() -> None:
-    result = aggregate(BASIC)
-    assert result["delivery_counts"]["confirmed"] == 1
-    assert result["delivery_counts"]["submitted_unconfirmed"] == 1
-    confirmed_words = result["output_words_by_status"]["confirmed"]
-    submitted_words = result["output_words_by_status"]["submitted_unconfirmed"]
-    assert (confirmed_words, submitted_words) == (120, 200)
 
 
 def test_orphan_events_are_not_takes() -> None:

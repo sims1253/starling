@@ -612,19 +612,6 @@ class OnDeviceStreamSessionTest {
         assertEquals(listOf(16_000), engine.windows)
     }
 
-    @Test
-    fun unknownGenerationsOnBothSidesAreNotTheSameLoad() {
-        val engine = PreviewEngine { OnDeviceStreamSession.WindowResult.Text("p") }
-        engine.generation = OnDeviceStreamSession.LiveEngine.UNKNOWN_GENERATION
-        val session = tracedSession(engine, StreamTrace())
-        val second = pcm(1.0)
-        session.onAudio(second, second.size)
-        awaitEvent { it == StreamEvent.Partial("p") }
-
-        assertEquals(CommitOutcome.Final("n16000"), session.finish())
-        assertEquals(listOf(16_000), engine.windows)
-    }
-
     private companion object {
         /** Sample value step per second of test audio; distinct and exact in PCM16. */
         const val SECOND_STEP = 100

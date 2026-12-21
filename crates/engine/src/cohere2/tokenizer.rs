@@ -362,8 +362,4 @@ impl Cohere2Tokenizer {
 
         (out, spans)
     }
-
-    pub fn decode(&self, ids: &[i32]) -> String {
-        self.decode_with_spans(ids).0
-    }
 }

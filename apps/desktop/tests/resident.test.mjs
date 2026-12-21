@@ -15,7 +15,6 @@ const target = JSON.parse(
 ).target_directory
 const bin = join(target, 'debug', 'starling')
 const daemon = bin + 'd'
-const extended = execFileSync(daemon, ['--help'], { encoding: 'utf8' }).includes('--data-dir')
 
 test('starlingd exports the committed Resident IPC schema', () => {
   const exported = execFileSync(daemon, ['--export-schema'], { encoding: 'utf8' })
@@ -50,7 +49,9 @@ test(
           mode,
           '--no-pill',
           '--preview-lifecycle',
-          ...(extended ? ['--data-dir', dir, '--no-hotkeys'] : []),
+          '--data-dir',
+          dir,
+          '--no-hotkeys',
         ],
         { env },
       )
@@ -116,31 +117,29 @@ test(
           name,
         )
       }
-      if (extended) {
-        await button('Dictionary').click()
-        await page.getByLabel('Vocabulary JSON').fill('[{"word":"star ling","replacement":"Starling"}]')
-        await button('Import JSON').click()
-        await wait('star ling → Starling')
-        await button('Models').click()
-        await wait('Cohere 2.0-nano 450M')
-        await wait('Cohere 2.0 2B')
-        await button('Diagnostics').click()
-        await page.getByLabel('Pill theme').selectOption('high_contrast')
-        await page.waitForFunction(() => document.querySelector('select')?.value === 'high_contrast')
-        await page.waitForFunction(
-          async () => (await window.starling.snapshot()).resident.status.pillTheme === 'high_contrast',
-        )
-        await button('Show floating pill').click()
-        await page.locator('button[aria-pressed=true]').filter({ hasText: 'Show floating pill' }).waitFor()
-        assert.equal(status().pillTheme, 'high_contrast')
-        assert.equal(status().pillEnabled, true)
-        await button('Quick setup').click()
-        await button('Start recording').click()
-        await button('Stop and keep').waitFor()
-        assert.equal(status().stagedTarget, 'test')
-        await button('Discard').click()
-        await wait('starlingd · idle')
-      }
+      await button('Dictionary').click()
+      await page.getByLabel('Vocabulary JSON').fill('[{"word":"star ling","replacement":"Starling"}]')
+      await button('Import JSON').click()
+      await wait('star ling → Starling')
+      await button('Models').click()
+      await wait('Cohere 2.0-nano 450M')
+      await wait('Cohere 2.0 2B')
+      await button('Diagnostics').click()
+      await page.getByLabel('Pill theme').selectOption('high_contrast')
+      await page.waitForFunction(() => document.querySelector('select')?.value === 'high_contrast')
+      await page.waitForFunction(
+        async () => (await window.starling.snapshot()).resident.status.pillTheme === 'high_contrast',
+      )
+      await button('Show floating pill').click()
+      await page.locator('button[aria-pressed=true]').filter({ hasText: 'Show floating pill' }).waitFor()
+      assert.equal(status().pillTheme, 'high_contrast')
+      assert.equal(status().pillEnabled, true)
+      await button('Quick setup').click()
+      await button('Start recording').click()
+      await button('Stop and keep').waitFor()
+      assert.equal(status().stagedTarget, 'test')
+      await button('Discard').click()
+      await wait('starlingd · idle')
       await button('Modes').click()
       await wait('Current mode · Initial')
       await page.getByLabel('Mode name').fill('Édition')
@@ -175,10 +174,8 @@ test(
       assert.equal(fresh.resident.status.pid, child.pid)
       assert.equal(fresh.draft.value, 'keep across reconnect')
       assert.equal(fresh.resident.error, null)
-      if (extended) {
-        await button('Dictionary').click()
-        await wait('star ling → Starling')
-      }
+      await button('Dictionary').click()
+      await wait('star ling → Starling')
       const exited = once(electron, 'exit')
       const closed = once(app, 'close')
       await page.close()

@@ -1,77 +1,54 @@
 # Benchmarks
 
-Starling measures the native engine (`libstarling_ggml`, `starling-serve`)
-directly. The tools:
+Starling benchmarks both the pure-Rust engine (`crates/engine`) and the
+C++/GGML engine (`libstarling_ggml`, `starling-serve`).
 
-- **`starling-bench`** (built with the native tree, `cpp/tools/starling_bench.cpp`):
-  transcribes WAV files through the C API and prints wall time, RTFx and the
-  transcript per run. `STARLING_ENGINE=ggml|fast` picks the engine family, so
-  one build compares the ggml and fast engines on the same files.
-- **`benchmarks/experiments/`** (issue #168): the shared
-  baseline-versus-candidate experiment record and comparison command.
-  Preregisters the objective, workload pin, protocol, and acceptance rules
-  in a sealed spec; runs both arms interleaved in fresh `starling-serve`
-  processes with cold/warm separation; compares under a deterministic paired
-  bootstrap and refuses invalid pairs (changed corpus, mismatched metric
-  identities, models, or hardware). Inconclusive results cannot be promoted
-  as wins. See [experiments/README.md](../benchmarks/experiments/README.md).
-- **`benchmarks/fast_engine/wer_engines.py`** with `export_fleurs.py`: corpus
-  WER, total transcription time and transcript diffs for engine variants of
-  one library (`--lib build/libstarling_ggml.so`). The scorer and normalizer
-  are `benchmarks/fast_engine/wer.py`.
-- **`benchmarks/fast_engine/android_bench.sh`** and the phone scripts next to
-  it: cross-build `starling-bench`, push it to a phone with the models, and
-  compare engines there ([fast engines](fast-engine.md)).
-- **`tests/test_ggml_parity.py`**: exactness against the reference goldens
-  (see [engine development](ggml-engine.md#correctness-contract)).
+## Tools
 
-```bash
-uv sync --locked --group eval                       # corpus export + WER scorer
-cmake --build build -j --target starling-bench
-build/starling-bench --model parakeet --gguf models/parakeet-tdt-0.6b-v3-bf16-exact.gguf \
-  --warmup tests/fixtures/medium.wav
-```
+- **`crates/engine` Criterion benches (`crates/engine/benches/engine_benches.rs`):**
+  measures pure-Rust CPU SIMD and CubeCL GPU kernels directly:
+  ```bash
+  cd crates/engine
+  cargo bench
+  ```
+- **`starling-bench` (`cpp/tools/starling_bench.cpp`):** transcribes WAV files
+  through the C API and prints wall time, RTFx (`audio_seconds / transcribe_seconds`),
+  and transcript text. `STARLING_ENGINE=ggml|fast` selects the C++ engine family.
+  ```bash
+  cmake --build build -j --target starling-bench
+  build/starling-bench --model cohere2 --gguf models/cohere2-nano-q4pw-q8.gguf \
+    --warmup tests/fixtures/medium.wav
+  ```
+- **`benchmarks/experiments/`:** paired baseline-vs-candidate comparator for
+  `starling-serve`. Runs interleaved arms in fresh processes with cold/warm
+  separation, checks corpus/model/hardware hashes, and evaluates a paired
+  bootstrap so noisy or inconclusive runs are never promoted as wins. See
+  [`benchmarks/experiments/README.md`](../benchmarks/experiments/README.md).
+- **`benchmarks/fast_engine/wer_engines.py` and `export_fleurs.py`:** corpus
+  WER, total runtime, and transcript diffs for `libstarling_ggml` variants
+  (`uv sync --locked --group eval`).
+- **`tests/test_ggml_parity.py`:** exactness checks against recorded reference
+  goldens ([`docs/ggml-engine.md`](ggml-engine.md#correctness-contract)).
 
-RTFx = audio_seconds / transcribe_seconds (higher is faster).
+## In-app speed check
 
-## Per-model speed check in the app (#475)
+In `starling-gpui`, Settings → Engine → **Speed check** measures any installed
+model offline using a read-only sidecar without touching active recordings:
 
-`starling-bench` answers "how fast is this model on this machine?" on the
-command line. Settings → Engine asks the same question from inside the app:
-**Speed check** on any installed model measures it offline, in about the
-time the model needs to load.
+- Reports seconds per minute of audio (`60 / RTFx`) alongside the active
+  backend name (`Vulkan` or `CPU`).
+- Warms the sidecar before timing so model load time is excluded.
+- Uses a synthetic modulated tone as an upper-bound smoke check and the bundled
+  LibriSpeech clip for representative speech speed.
 
-- Two probes, both local. The *synthetic tone* is generated on the spot (a
-  modulated tone, the same speech stand-in `tests/fidelity_audio.py`
-  builds) and is a smoke test: silence and short outputs decode fast, so its
-  number is an **upper bound**, never real-speech speed. The *speech clip*
-  is the bundled LibriSpeech fixture and is the representative figure.
-- The engine backend is named with every result, so a comparison never
-  silently mixes Vulkan and CPU.
-- Read-only. A check spawns and stops its own sidecar; it never touches the
-  active engine, an in-flight take, history audio, or the insight-event
-  counts. Its transcript is discarded — this is a throughput probe, not a
-  quality check.
-- Seconds per minute of audio is `60 / RTFx`, the way a user asks the
-  question. Unmeasurable probes report unknown, never zero.
-- Warm before measured. The check drives its sidecar to warm first, so a
-  model's load time is excluded from the reported figure — which is what
-  makes two models comparable on one machine. A cold model is therefore
-  slower to answer the *first* time than the number implies, and faster
-  the second; compare runs of the same model by their later numbers.
+In-app energy-per-minute reporting was investigated and dropped for v1 (issue
+#476): desktop and mobile power counters are inconsistent or privileged across
+devices, so Starling reports wall time and peak RSS instead.
 
-Related: the energy-measurement spike (#476) decides whether an "energy per
-minute" card can be answered honestly; wall time and peak RSS
-(`starling-bench`) already are.
+## Paired experiment smoke check
 
-## Experiment records and comparisons
-
-A candidate may only be called a win when the paired-improvement CI clears
-the preregistered bar; inconclusive results cannot be promoted, failed runs
-are refused with diagnostics, and records with different corpus hashes,
-metric identities, normalizers, model/config, or hardware claims are rejected
-as incomparable. The one-command paired CPU reproduction runs against the
-contract-fixture binary with no models:
+You can verify the paired comparator with zero model weights using the contract
+fixture binary (identical arms must never return `pass`):
 
 ```bash
 cmake -B build-exp -DSTARLING_SERVE=ON -DSTARLING_GGML_TESTS=ON \
@@ -81,22 +58,12 @@ python benchmarks/experiments/run_experiment.py demo \
   --binary build-exp/starling-serve-contract-fixture --out-dir build-exp/experiments/demo
 ```
 
-Identical arms never compare `pass` (normally **inconclusive**): the
-no-false-win contract demonstrated end to end.
+## Historical GGML baseline (RTX 5090, bf16)
 
-## Recorded measurements
+Recorded on a single RTX 5090 (bf16, load time excluded) against stock
+`transformers` using the archived harness at git tag `python-research-final`.
 
-The tables below were the last ones recorded with the removed Python harness
-(`benchmarks/bench_all.py`, `bench_leaderboard.py` and
-`s1/bench_normalize.py` at tag `python-research-final`) on a single RTX 5090,
-bf16, model load excluded. They keep the native `starling-ggml` engine and
-the stock transformers reference; the rows of the removed Python/CUDA
-pipeline are at the tag.
-
-### Synthetic fixture latency / RTFx
-
-Tiled single-utterance fixtures, batch 1, median ± standard deviation. A
-deterministic regression gate, not a representative workload.
+### Synthetic fixtures (batch 1, median ± std)
 
 | model | length | stock transformers | starling-ggml |
 | --- | --- | --- | --- |
@@ -110,13 +77,7 @@ deterministic regression gate, not a representative workload.
 | ark-asr-3b | medium | 6531±659ms (3x) | 836±26ms (27x) |
 | ark-asr-3b | long | 6467±433ms (12x) | 941±40ms (79x) |
 
-### Accuracy (Open ASR Leaderboard reproduction)
-
-English short-form methodology of the
-[Open ASR Leaderboard](https://huggingface.co/spaces/hf-audio/open_asr_leaderboard)
-(Whisper `EnglishTextNormalizer` + `kaldialign` WER, unweighted mean across 7
-datasets), 50 clips per dataset. Fixture parity does not establish corpus-wide
-parity; the table records the differences.
+### Accuracy (Open ASR Leaderboard, 50 clips per dataset)
 
 | model | engine | voxpopuli | ami | earnings22 | gigaspeech | librispeech_clean | librispeech_other | spgispeech | avg |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -140,9 +101,6 @@ Real-audio RTFx on the same clips:
 
 ### s1-mini normalization
 
-Text in, text out: fixture tiers are raw transcripts; words/s = input words
-normalized per second. Model load and graph capture excluded.
-
 | tier | engine | ms | words/s | vs stock greedy |
 | --- | --- | --- | --- | --- |
 | short | stock transformers | 533±15ms | 34 | reference |
@@ -152,19 +110,6 @@ normalized per second. Model load and graph capture excluded.
 | long | stock transformers | 17017±1376ms | 15 | reference |
 | long | starling-ggml | 1253±22ms | 198 | byte-exact |
 
-Control matrix (4 styling x 2 structure x 2 context): 15/16 cells exact
-against stock greedy (the remaining cell is an exact bf16 tie, see
-[engine development](ggml-engine.md)). Curated quality cases: 5/5 matched.
-
-## Quantization
-
-The native engines support GGUF block quantization with importance matrices
-collected from audio. Use `build/starling-quantize` to quantize weights,
-`benchmarks/imatrix_collect.py` to collect activation importance, and
-`benchmarks/fast_engine/wer_engines.py` to score each GGUF on a corpus.
-
-On the recorded 300-clip English and German Parakeet evaluations, q4_k_m uses
-704 MB (28% of F32) and differs from F32 by at most 0.07 WER percentage points.
-Lower bit widths save memory but can lose accuracy. See
-[quantization results](quantization.md) for calibration, per-language results,
-and confidence intervals.
+Control matrix (4 styling × 2 structure × 2 context): 15/16 cells exact
+against stock greedy (the remaining cell is a bf16 tie). For quantization
+methodology and calibrated phone recipes, see [`docs/quantization.md`](quantization.md).

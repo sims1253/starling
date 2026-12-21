@@ -109,27 +109,9 @@ impl TensorData {
         }
     }
 
-    pub fn num_elements(&self) -> usize {
-        self.shape.iter().product()
-    }
-
     /// Decodes the entire tensor into row-major `f32` values.
     pub fn to_f32_vec(&self) -> Result<Vec<f32>> {
         self.as_view().to_f32_vec()
-    }
-
-    /// Decodes the entire tensor into `bf16` raw bits (`u16`).
-    pub fn to_bf16_vec(&self) -> Result<Vec<u16>> {
-        if self.dtype == Dtype::Bf16 {
-            let n = self.as_view().validate("to_bf16_vec")?;
-            let mut out = Vec::with_capacity(n);
-            for chunk in self.data.chunks_exact(2) {
-                out.push(u16::from_le_bytes([chunk[0], chunk[1]]));
-            }
-            return Ok(out);
-        }
-        let f = self.to_f32_vec()?;
-        Ok(f.into_iter().map(|v| bf16::from_f32(v).to_bits()).collect())
     }
 }
 

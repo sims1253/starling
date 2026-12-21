@@ -59,8 +59,6 @@ class OnDeviceEngine(
     private val nativeSupport: () -> String? = NativeSupport::unsupportedReason,
     private val keepAwake: () -> AutoCloseable = { AutoCloseable {} },
     private val partialTag: String = "local",
-    /** Directories searched for Pixel TPU encoder artifacts (STARLING_NPU_DIR). */
-    private val npuDirs: List<File> = emptyList(),
 ) : OnDeviceStreamSession.LiveEngine {
     /** An engine whose models and active-model marker all live in [modelDir]. */
     constructor(
@@ -68,8 +66,7 @@ class OnDeviceEngine(
         memoryGate: (modelBytes: Long, kind: ModelKind) -> String? = { _, _ -> null },
         nativeSupport: () -> String? = NativeSupport::unsupportedReason,
         keepAwake: () -> AutoCloseable = { AutoCloseable {} },
-        npuDirs: List<File> = emptyList(),
-    ) : this({ modelDir }, modelDir, memoryGate, nativeSupport, keepAwake, npuDirs = npuDirs)
+    ) : this({ modelDir }, modelDir, memoryGate, nativeSupport, keepAwake)
 
     /**
      * What [adoptModels] did: models moved (an identical copy already in
@@ -807,9 +804,6 @@ class OnDeviceEngine(
         }
         observer.loading(modelFile.name)
         NativeSupport.applyThreadDefault()
-        // The fast engine's pipeline cache and GPU-wedge marker stay with
-        // this install, not in a model folder other builds share.
-        NativeSupport.applyFastEngineDefaults(ownDir, npuDirs)
         val abi = StarlingNative.abiVersion()
         if (abi != StarlingNative.EXPECTED_ABI_VERSION) {
             loadError = "engine ABI $abi, expected ${StarlingNative.EXPECTED_ABI_VERSION}"
@@ -1112,7 +1106,7 @@ class OnDeviceEngine(
         // 2 s overlap): one full-attention pass over the whole clip would
         // scale quadratically with the recording length, and the LLM-decoder
         // kinds' encoders see at most 30 s.
-        val windowSeconds = (loadedKind ?: ModelKind.PARAKEET).maxWindowSeconds
+        val windowSeconds = (loadedKind ?: ModelKind.COHERE2).maxWindowSeconds
         val windows = ChunkedTranscription.planWindows(decoded.samples.size, decoded.sampleRate, windowSeconds)
         val texts = ArrayList<String>(windows.size)
         val cancel = attempt?.let { StarlingNative.Cancel(it::cancelRequested) }

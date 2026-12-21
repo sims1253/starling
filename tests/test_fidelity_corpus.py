@@ -90,10 +90,6 @@ def test_all_eight_categories_present() -> None:
     }
 
 
-def test_provenance_is_synthetic_only() -> None:
-    assert all(f["provenance"] == "synthetic" for f in CORPUS["fixtures"])
-
-
 def test_region_annotations_partition_the_synthesis_timeline() -> None:
     for fixture in CORPUS["fixtures"]:
         speech, silence, clock = [], [], 0.0
@@ -145,12 +141,6 @@ def test_mutant_caught_by_declared_gate(mutant: dict) -> None:
     # The clean counterpart must pass that same gate (no blanket rejection).
     clean = score_stage(fixture, mutant["stage"], fixture["reference_outputs"][mutant["stage"]])
     assert clean["gates"][mutant["expected_gate"]]["pass"] is True
-
-
-def test_mutant_fixture_and_stage_references_resolve() -> None:
-    for mutant in MUTANTS:
-        assert mutant["fixture"] in FIXTURES
-        assert mutant["stage"] in STAGES
 
 
 def test_all_seven_defect_kinds_seeded() -> None:

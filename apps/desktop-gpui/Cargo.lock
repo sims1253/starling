@@ -7856,7 +7856,6 @@ dependencies = [
  "log",
  "serde",
  "starling-insertion",
- "starling-runtime",
  "tempfile",
  "wayland-client",
  "wayland-scanner",

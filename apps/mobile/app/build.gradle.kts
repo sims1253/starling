@@ -15,9 +15,6 @@ fun gradleFlag(name: String): Boolean {
 val starlingExperimental = gradleFlag("starlingExperimental")
 val starlingPlayStore = gradleFlag("starlingPlayStore")
 val starlingArm64Only = gradleFlag("starlingArm64Only")
-// Builds the debug APK's Rust native engine in the release profile, so
-// on-device tests of the larger models finish in seconds, not minutes.
-val starlingOptimizedDebugNative = gradleFlag("starlingOptimizedDebugNative")
 // Cargo feature set for crates/engine-jni: "wgpu" (default, CubeCL Vulkan/WGPU
 // with automatic CPU SIMD fallback), "vulkan" (direct SPIR-V), or "cpu-only".
 val starlingRustFeatures = providers.gradleProperty("starlingRustFeatures").orElse("wgpu").get()
@@ -65,7 +62,7 @@ val starlingNativeBuildType = providers.gradleProperty("starlingNativeBuildType"
 require(starlingNativeBuildType in setOf("Debug", "Release", "RelWithDebInfo", "MinSizeRel")) {
     "starlingNativeBuildType must be a build type (Debug, Release, RelWithDebInfo, MinSizeRel): $starlingNativeBuildType"
 }
-val rustUseReleaseProfile = starlingNativeBuildType != "Debug" || starlingOptimizedDebugNative
+val rustUseReleaseProfile = starlingNativeBuildType != "Debug"
 
 // Release signing is configured only when all four variables are present, so
 // `assembleRelease` without them still works and produces an unsigned APK.
@@ -136,9 +133,6 @@ val repoRoot = layout.projectDirectory.dir("../../..")
 abstract class BuildRustJniTask : DefaultTask() {
     @get:Input
     abstract val abis: ListProperty<String>
-
-    @get:Input
-    abstract val armExtensions: ListProperty<String>
 
     @get:Input
     abstract val rustFeatures: Property<String>
@@ -454,7 +448,6 @@ val rustCargoTargetDir = providers.environmentVariable("CARGO_TARGET_DIR")
 
 val buildRustJni = tasks.register<BuildRustJniTask>("buildRustJni") {
     abis.set(enabledAbis)
-    armExtensions.set(starlingArmExtensions)
     rustFeatures.set(starlingRustFeatures)
     releaseProfile.set(rustUseReleaseProfile)
     apiLevel.set(26)

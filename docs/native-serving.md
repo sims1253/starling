@@ -26,8 +26,8 @@ sha256sum -c starling-serve-linux-cpu.sha256   # executable against the archive
 
 Pick `cpu` when no GPU is available, `cuda` for NVIDIA, `rocm` for AMD on
 Linux, `vulkan` for AMD/Intel (or as a cross-vendor fallback), and `metal` on
-Apple Silicon. Each archive's `RUNTIME.md` lists the drivers and runtime
-libraries that build needs; [packaging](packaging.md) has the full matrix.
+Apple Silicon. Each archive's `RUNTIME.md` ([`docs/release-runtime.md`](release-runtime.md)) lists the drivers and runtime
+libraries that build needs.
 
 ## Build
 
@@ -85,7 +85,7 @@ flag runs a warmup at startup; omit the square brackets when using it.
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--model <slug>` | (required) | Model slug: parakeet, moss, ark, ark06, granite, qwen3, qwen3_06, s1 |
+| `--model <slug>` | (required) | Model slug: cohere2, parakeet, moss, ark, ark06, granite, qwen3, qwen3_06, s1 |
 | `--gguf <path>` | (required) | Path to the GGUF model file |
 | `--host <addr>` | `127.0.0.1` | Bind address |
 | `--port <n>` | `8181` | Bind port (`0` = any free port; see [port announcement](#port-announcement-and-parent-watchdog)) |
@@ -599,7 +599,7 @@ starling-serve --model moss \
 
 The planned `starling/*-gguf` repositories are not public downloads.
 For other models, use the converters below with the original model weights.
-The [GGUF file guide](hf-gguf-readme.md) describes filenames and metadata.
+See [models](models.md#gguf-filenames-and-metadata) for filenames and metadata.
 
 ### Quantization
 
@@ -613,6 +613,7 @@ and input; the filename alone does not guarantee it. See the
 
 | Model | Converter script |
 |-------|-----------------|
+| cohere2 | `scripts/convert_cohere2_gguf.py` |
 | parakeet | `scripts/convert_parakeet_gguf.py` |
 | moss | `scripts/convert_moss_gguf.py` |
 | ark | `scripts/convert_ark_gguf.py` |
