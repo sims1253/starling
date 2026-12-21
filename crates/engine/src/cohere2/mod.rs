@@ -9,7 +9,18 @@ pub mod decoder;
 pub mod tokenizer;
 
 use crate::audio::{FrontendConfig, MelFeatures, MelFrontend, split_audio_chunks_energy};
-use crate::backend::{ComputeBackend, default_backend};
+#[cfg(any(
+    feature = "wgpu",
+    feature = "vulkan",
+    feature = "metal",
+    feature = "cuda",
+    feature = "rocm",
+    feature = "cubecl-cpu"
+))]
+use crate::backend::gpu_session::GpuCohere2Session;
+use crate::backend::{
+    BackendKind, BackendPreference, ComputeBackend, default_backend, resolve_backend,
+};
 use crate::cohere2::alignment::{AlignmentConfig, align_chunk_words};
 use crate::cohere2::decoder::{Cohere2Decoder, DecoderConfig, DecoderLayer};
 use crate::cohere2::tokenizer::Cohere2Tokenizer;
@@ -313,6 +324,15 @@ pub struct Cohere2Model {
     pub tokenizer: Cohere2Tokenizer,
     pub alignment: Option<AlignmentHeads>,
     backend: Arc<dyn ComputeBackend>,
+    #[cfg(any(
+        feature = "wgpu",
+        feature = "vulkan",
+        feature = "metal",
+        feature = "cuda",
+        feature = "rocm",
+        feature = "cubecl-cpu"
+    ))]
+    gpu_session: Option<GpuCohere2Session>,
 }
 
 /// Maps HuggingFace `cohere_asr_v2` tensor names to Starling canonical GGUF names,
@@ -739,6 +759,26 @@ fn assemble_model<'a>(
         None
     };
 
+    #[cfg(any(
+        feature = "wgpu",
+        feature = "vulkan",
+        feature = "metal",
+        feature = "cuda",
+        feature = "rocm",
+        feature = "cubecl-cpu"
+    ))]
+    let gpu_session = if let Some(client) = backend.cubecl_client() {
+        Some(GpuCohere2Session::upload(
+            client.clone(),
+            backend.device_name().to_owned(),
+            &encoder,
+            &projector,
+            &decoder,
+        )?)
+    } else {
+        None
+    };
+
     Ok(Cohere2Model {
         config,
         mel,
@@ -748,6 +788,15 @@ fn assemble_model<'a>(
         tokenizer,
         alignment,
         backend,
+        #[cfg(any(
+            feature = "wgpu",
+            feature = "vulkan",
+            feature = "metal",
+            feature = "cuda",
+            feature = "rocm",
+            feature = "cubecl-cpu"
+        ))]
+        gpu_session,
     })
 }
 
@@ -1089,6 +1138,74 @@ impl Cohere2Model {
         self.backend.as_ref()
     }
 
+    /// Returns the active [`BackendKind`] selected for this model.
+    pub fn active_backend_kind(&self) -> BackendKind {
+        self.backend.kind()
+    }
+
+    /// Returns a human-readable description of the active execution device.
+    pub fn active_device_name(&self) -> &str {
+        self.backend.device_name()
+    }
+
+    /// Loads a Starling `cohere2` GGUF checkpoint using a user-facing [`BackendPreference`].
+    pub fn load_gguf_with_preference(
+        path: impl AsRef<Path>,
+        pref: BackendPreference,
+    ) -> Result<Self> {
+        Self::load_gguf(path, Some(resolve_backend(pref)?))
+    }
+
+    /// Loads a HuggingFace `CohereLabs/cohere-transcribe-2.0*` snapshot using a
+    /// user-facing [`BackendPreference`].
+    pub fn load_hf_snapshot_with_preference(
+        dir: impl AsRef<Path>,
+        pref: BackendPreference,
+    ) -> Result<Self> {
+        Self::load_hf_snapshot(dir, Some(resolve_backend(pref)?))
+    }
+
+    #[allow(clippy::type_complexity)]
+    #[cfg(any(
+        feature = "wgpu",
+        feature = "vulkan",
+        feature = "metal",
+        feature = "cuda",
+        feature = "rocm",
+        feature = "cubecl-cpu"
+    ))]
+    fn run_alignment_heads(
+        &self,
+        mel: &MelFeatures,
+        t_enc: usize,
+        tapped: &[(usize, Vec<f32>)],
+        cancel: &CancelToken,
+    ) -> Result<(Option<Vec<f32>>, Option<Vec<f32>>)> {
+        let mut ctc_logits = None;
+        let mut boundary_logits = None;
+        if let Some(ref heads) = self.alignment {
+            for (layer_idx, hidden) in tapped {
+                if *layer_idx == self.config.align.word_timestamp_layer {
+                    let mut ctc = vec![0.0f32; t_enc * heads.ctc.out_features()];
+                    self.backend.linear(hidden, t_enc, &heads.ctc, &mut ctc)?;
+                    ctc_logits = Some(ctc);
+                }
+                if *layer_idx == self.config.align.word_boundary_layer {
+                    boundary_logits = Some(heads.boundary.forward(
+                        self.backend.as_ref(),
+                        &self.config.align,
+                        self.config.encoder.subsampling_factor,
+                        hidden,
+                        t_enc,
+                        mel,
+                        cancel,
+                    )?);
+                }
+            }
+        }
+        Ok((ctc_logits, boundary_logits))
+    }
+
     /// Runs encoder + multimodal projector on mel features, returning `(enc_proj, t_enc, valid_enc, ctc_logits, boundary_logits)`.
     #[allow(clippy::type_complexity)]
     pub fn run_encoder(
@@ -1189,30 +1306,133 @@ impl AsrProvider for Cohere2Model {
         let mut all_words: Vec<WordSpan> = Vec::new();
         let mut alignment_ok = options.word_timestamps && self.alignment.is_some();
 
+        let _profile = std::env::var_os("STARLING_PROFILE").is_some();
         for (start_s, end_s) in chunks {
             let chunk_pcm = &pcm[start_s..end_s];
             if chunk_pcm.len() < self.config.frontend.hop_length {
                 continue;
             }
             cancel.check()?;
+            let tp = std::time::Instant::now();
             let mel = self.mel.compute(chunk_pcm);
+            let _mel_ms = tp.elapsed().as_secs_f64() * 1000.0;
             if mel.valid_frames == 0 {
                 continue;
             }
-            let (enc_proj, t_enc, valid_enc, ctc_logits, boundary_logits) =
-                self.run_encoder(&mel, alignment_ok, cancel)?;
-
-            cancel.check()?;
-            let (tokens, _) = self.decoder.decode_greedy(
-                self.backend.as_ref(),
-                &enc_proj,
-                t_enc,
-                valid_enc,
-                &prompt_ids,
-                self.config.tokens.eos_id as i32,
-                false,
-                cancel,
-            )?;
+            let (tokens, _t_enc, valid_enc, ctc_logits, boundary_logits) = {
+                #[cfg(any(
+                    feature = "wgpu",
+                    feature = "vulkan",
+                    feature = "metal",
+                    feature = "cuda",
+                    feature = "rocm",
+                    feature = "cubecl-cpu"
+                ))]
+                if let Some(ref gpu) = self.gpu_session {
+                    let taps = if alignment_ok {
+                        vec![
+                            self.config.align.word_timestamp_layer,
+                            self.config.align.word_boundary_layer,
+                        ]
+                    } else {
+                        Vec::new()
+                    };
+                    // Run subsampler on CPU SIMD so its 1D activations aren't round-tripped
+                    // to GPU solely for SiLU before feeding the resident 24/48-layer GPU stack.
+                    let tp = std::time::Instant::now();
+                    let cpu_sub = crate::backend::CpuSimdBackend::new();
+                    let (sub_out, t_enc, valid_enc) = self.encoder.subsampler.forward(
+                        &cpu_sub,
+                        &mel.data,
+                        mel.n_frames,
+                        self.config.encoder.n_mels,
+                        mel.valid_frames,
+                        cancel,
+                    )?;
+                    let sub_ms = tp.elapsed().as_secs_f64() * 1000.0;
+                    let tp = std::time::Instant::now();
+                    let (enc_proj_dev, tapped) =
+                        gpu.run_encoder_dev(&sub_out, t_enc, valid_enc, &taps, cancel)?;
+                    if _profile {
+                        let _ = cubecl::future::block_on(gpu.client().sync());
+                    }
+                    let enc_ms = tp.elapsed().as_secs_f64() * 1000.0;
+                    cancel.check()?;
+                    let tp = std::time::Instant::now();
+                    let tokens = gpu.decode_greedy_dev(
+                        &enc_proj_dev,
+                        t_enc,
+                        valid_enc,
+                        &prompt_ids,
+                        self.config.tokens.eos_id as i32,
+                        cancel,
+                    )?;
+                    let dec_ms = tp.elapsed().as_secs_f64() * 1000.0;
+                    let tp = std::time::Instant::now();
+                    let (ctc, bnd) = if alignment_ok {
+                        self.run_alignment_heads(&mel, t_enc, &tapped, cancel)?
+                    } else {
+                        (None, None)
+                    };
+                    let aln_ms = tp.elapsed().as_secs_f64() * 1000.0;
+                    if _profile {
+                        eprintln!(
+                            "  [PROFILE GPU t_enc={t_enc} n_tok={}] mel={_mel_ms:.1}ms sub={sub_ms:.1}ms enc={enc_ms:.1}ms dec={dec_ms:.1}ms align={aln_ms:.1}ms",
+                            tokens.len()
+                        );
+                    }
+                    (tokens, t_enc, valid_enc, ctc, bnd)
+                } else {
+                    let tp = std::time::Instant::now();
+                    let (enc_proj, t_enc, valid_enc, ctc_logits, boundary_logits) =
+                        self.run_encoder(&mel, alignment_ok, cancel)?;
+                    let enc_ms = tp.elapsed().as_secs_f64() * 1000.0;
+                    cancel.check()?;
+                    let tp = std::time::Instant::now();
+                    let (tokens, _) = self.decoder.decode_greedy(
+                        self.backend.as_ref(),
+                        &enc_proj,
+                        t_enc,
+                        valid_enc,
+                        &prompt_ids,
+                        self.config.tokens.eos_id as i32,
+                        false,
+                        cancel,
+                    )?;
+                    let dec_ms = tp.elapsed().as_secs_f64() * 1000.0;
+                    if _profile {
+                        eprintln!(
+                            "  [PROFILE CPU t_enc={t_enc} n_tok={}] mel={_mel_ms:.1}ms enc+sub+align={enc_ms:.1}ms dec={dec_ms:.1}ms",
+                            tokens.len()
+                        );
+                    }
+                    (tokens, t_enc, valid_enc, ctc_logits, boundary_logits)
+                }
+                #[cfg(not(any(
+                    feature = "wgpu",
+                    feature = "vulkan",
+                    feature = "metal",
+                    feature = "cuda",
+                    feature = "rocm",
+                    feature = "cubecl-cpu"
+                )))]
+                {
+                    let (enc_proj, t_enc, valid_enc, ctc_logits, boundary_logits) =
+                        self.run_encoder(&mel, alignment_ok, cancel)?;
+                    cancel.check()?;
+                    let (tokens, _) = self.decoder.decode_greedy(
+                        self.backend.as_ref(),
+                        &enc_proj,
+                        t_enc,
+                        valid_enc,
+                        &prompt_ids,
+                        self.config.tokens.eos_id as i32,
+                        false,
+                        cancel,
+                    )?;
+                    (tokens, t_enc, valid_enc, ctc_logits, boundary_logits)
+                }
+            };
 
             let (chunk_text, piece_spans) = self.tokenizer.decode_with_spans(&tokens);
             if chunk_text.is_empty() {

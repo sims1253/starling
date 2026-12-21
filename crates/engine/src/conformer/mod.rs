@@ -13,6 +13,7 @@ use crate::tensor::LinearWeight;
 use crate::{CancelToken, Result};
 use faer::linalg::matmul::matmul;
 use faer::{Accum, MatMut, MatRef, Par};
+use rayon::prelude::*;
 
 /// Hyperparameters for a FastConformer encoder stack.
 #[derive(Debug, Clone)]
@@ -63,6 +64,80 @@ pub fn subsampling_step_len(len: usize, kernel: usize, stride: usize, padding: u
     (len + 2 * padding - kernel) / stride + 1
 }
 
+/// Branch-free interior fast-path for a single 2D channel with `k=3, stride=2, pad=1`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn conv2d_plane_3x3_s2_p1(
+    xc: &[f32],
+    h_in: usize,
+    w_in: usize,
+    wc: &[f32],
+    bias: f32,
+    h_out: usize,
+    w_out: usize,
+    oc: &mut [f32],
+) {
+    let (w0, w1, w2) = (wc[0], wc[1], wc[2]);
+    let (w3, w4, w5) = (wc[3], wc[4], wc[5]);
+    let (w6, w7, w8) = (wc[6], wc[7], wc[8]);
+    let max_int_w = (w_in.saturating_sub(2) / 2).min(w_out - 1);
+    for oh in 0..h_out {
+        let ih0 = (oh * 2) as isize - 1;
+        let out_row = &mut oc[oh * w_out..(oh + 1) * w_out];
+        if ih0 >= 0 && (ih0 as usize + 2) < h_in {
+            let r0 = &xc[ih0 as usize * w_in..];
+            let r1 = &xc[(ih0 as usize + 1) * w_in..];
+            let r2 = &xc[(ih0 as usize + 2) * w_in..];
+            out_row[0] =
+                bias + r0[0] * w1 + r0[1] * w2 + r1[0] * w4 + r1[1] * w5 + r2[0] * w7 + r2[1] * w8;
+            let mut ow = 1usize;
+            while ow <= max_int_w {
+                let iw = ow * 2 - 1;
+                out_row[ow] = bias
+                    + (r0[iw] * w0 + r0[iw + 1] * w1 + r0[iw + 2] * w2)
+                    + (r1[iw] * w3 + r1[iw + 1] * w4 + r1[iw + 2] * w5)
+                    + (r2[iw] * w6 + r2[iw + 1] * w7 + r2[iw + 2] * w8);
+                ow += 1;
+            }
+            while ow < w_out {
+                let iw0 = (ow * 2) as isize - 1;
+                let mut acc = bias;
+                for kx in 0..3isize {
+                    let iw = iw0 + kx;
+                    if iw >= 0 && (iw as usize) < w_in {
+                        let iu = iw as usize;
+                        acc += r0[iu] * wc[kx as usize]
+                            + r1[iu] * wc[3 + kx as usize]
+                            + r2[iu] * wc[6 + kx as usize];
+                    }
+                }
+                out_row[ow] = acc;
+                ow += 1;
+            }
+        } else {
+            for (ow, out_val) in out_row.iter_mut().enumerate() {
+                let iw0 = (ow * 2) as isize - 1;
+                let mut acc = bias;
+                for ky in 0..3isize {
+                    let ih = ih0 + ky;
+                    if ih < 0 || ih as usize >= h_in {
+                        continue;
+                    }
+                    let xrow = &xc[ih as usize * w_in..];
+                    let wrow = &wc[ky as usize * 3..];
+                    for kx in 0..3isize {
+                        let iw = iw0 + kx;
+                        if iw >= 0 && (iw as usize) < w_in {
+                            acc += xrow[iw as usize] * wrow[kx as usize];
+                        }
+                    }
+                }
+                *out_val = acc;
+            }
+        }
+    }
+}
+
 /// 2D convolution (full, depthwise, or 1×1 pointwise via `faer` GEMM) over
 /// `[C_in, H_in, W_in]` row-major `f32`. Weight layout: `[C_out, C_in / groups, kH, kW]`.
 #[allow(clippy::too_many_arguments)]
@@ -88,13 +163,21 @@ pub fn conv2d_chw(
 
     let c_in_per_g = c_in / groups;
     let c_out_per_g = c_out / groups;
+    let out_plane = h_out * w_out;
 
     if groups == c_in && groups == c_out {
-        for c in 0..c_out {
+        let in_plane = h_in * w_in;
+        let k_plane = kh * kw;
+        let fast_3x3_s2_p1 =
+            kh == 3 && kw == 3 && stride == 2 && padding == 1 && h_out >= 2 && w_out >= 2;
+        let run_ch = |c: usize, oc: &mut [f32]| {
+            let wc = &weight[c * k_plane..(c + 1) * k_plane];
+            let xc = &x[c * in_plane..(c + 1) * in_plane];
+            if fast_3x3_s2_p1 {
+                conv2d_plane_3x3_s2_p1(xc, h_in, w_in, wc, bias[c], h_out, w_out, oc);
+                return;
+            }
             let b = bias[c];
-            let wc = &weight[c * kh * kw..(c + 1) * kh * kw];
-            let xc = &x[c * h_in * w_in..(c + 1) * h_in * w_in];
-            let oc = &mut out[c * h_out * w_out..(c + 1) * h_out * w_out];
             for oh in 0..h_out {
                 let ih0 = (oh * stride) as isize - padding as isize;
                 for ow in 0..w_out {
@@ -117,6 +200,15 @@ pub fn conv2d_chw(
                     oc[oh * w_out + ow] = acc;
                 }
             }
+        };
+        if c_out * out_plane * k_plane >= 256 * 1024 {
+            out.par_chunks_mut(out_plane)
+                .enumerate()
+                .for_each(|(c, oc)| run_ch(c, oc));
+        } else {
+            out.chunks_mut(out_plane)
+                .enumerate()
+                .for_each(|(c, oc)| run_ch(c, oc));
         }
         return;
     }
@@ -147,37 +239,64 @@ pub fn conv2d_chw(
         return;
     }
 
-    for oc in 0..c_out {
-        let g = oc / c_out_per_g;
-        let ic_start = g * c_in_per_g;
-        let b = bias[oc];
-        let oslice = &mut out[oc * h_out * w_out..(oc + 1) * h_out * w_out];
-        for oh in 0..h_out {
-            let ih0 = (oh * stride) as isize - padding as isize;
-            for ow in 0..w_out {
-                let iw0 = (ow * stride) as isize - padding as isize;
-                let mut acc = b;
-                for ic_local in 0..c_in_per_g {
-                    let ic = ic_start + ic_local;
-                    let xc = &x[ic * h_in * w_in..];
-                    let wc = &weight[(oc * c_in_per_g + ic_local) * kh * kw..];
-                    for ky in 0..kh {
-                        let ih = ih0 + ky as isize;
-                        if ih < 0 || ih as usize >= h_in {
-                            continue;
-                        }
-                        for kx in 0..kw {
-                            let iw = iw0 + kx as isize;
-                            if iw >= 0 && (iw as usize) < w_in {
-                                acc += xc[ih as usize * w_in + iw as usize] * wc[ky * kw + kx];
+    if c_in == 1
+        && groups == 1
+        && kh == 3
+        && kw == 3
+        && stride == 2
+        && padding == 1
+        && h_out >= 2
+        && w_out >= 2
+    {
+        out.par_chunks_mut(out_plane)
+            .enumerate()
+            .for_each(|(oc, oslice)| {
+                conv2d_plane_3x3_s2_p1(
+                    x,
+                    h_in,
+                    w_in,
+                    &weight[oc * 9..(oc + 1) * 9],
+                    bias[oc],
+                    h_out,
+                    w_out,
+                    oslice,
+                );
+            });
+        return;
+    }
+
+    out.par_chunks_mut(out_plane)
+        .enumerate()
+        .for_each(|(oc, oslice)| {
+            let g = oc / c_out_per_g;
+            let ic_start = g * c_in_per_g;
+            let b = bias[oc];
+            for oh in 0..h_out {
+                let ih0 = (oh * stride) as isize - padding as isize;
+                for ow in 0..w_out {
+                    let iw0 = (ow * stride) as isize - padding as isize;
+                    let mut acc = b;
+                    for ic_local in 0..c_in_per_g {
+                        let ic = ic_start + ic_local;
+                        let xc = &x[ic * h_in * w_in..];
+                        let wc = &weight[(oc * c_in_per_g + ic_local) * kh * kw..];
+                        for ky in 0..kh {
+                            let ih = ih0 + ky as isize;
+                            if ih < 0 || ih as usize >= h_in {
+                                continue;
+                            }
+                            for kx in 0..kw {
+                                let iw = iw0 + kx as isize;
+                                if iw >= 0 && (iw as usize) < w_in {
+                                    acc += xc[ih as usize * w_in + iw as usize] * wc[ky * kw + kx];
+                                }
                             }
                         }
                     }
+                    oslice[oh * w_out + ow] = acc;
                 }
-                oslice[oh * w_out + ow] = acc;
             }
-        }
-    }
+        });
 }
 
 /// Depthwise-separable 3-stage Conv2d subsampler (`1 -> C -> C -> C`, 8× downsampling).

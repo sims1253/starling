@@ -10,6 +10,15 @@ pub mod cpu;
     feature = "cubecl-cpu"
 ))]
 pub mod cubecl_kernels;
+#[cfg(any(
+    feature = "wgpu",
+    feature = "vulkan",
+    feature = "metal",
+    feature = "cuda",
+    feature = "rocm",
+    feature = "cubecl-cpu"
+))]
+pub mod gpu_session;
 
 use crate::tensor::LinearWeight;
 use crate::{EngineError, Result};
@@ -34,6 +43,64 @@ pub enum BackendKind {
     CubeclRocm,
     /// CubeCL experimental CPU JIT runtime.
     CubeclCpu,
+}
+
+/// User-facing execution backend selection policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BackendPreference {
+    /// Automatically choose the fastest available backend (currently CPU SIMD for
+    /// small/integrated setups; pass `Gpu` or `Specific(...)` to force CubeCL GPU).
+    #[default]
+    Auto,
+    /// Force the pure-Rust SIMD CPU backend (`pulp` + `faer`).
+    Cpu,
+    /// Force a CubeCL GPU backend (probing CUDA -> ROCm -> Metal -> Vulkan -> WGPU),
+    /// returning an error if no compatible GPU adapter is available.
+    Gpu,
+    /// Force a specific backend runtime.
+    Specific(BackendKind),
+}
+
+impl BackendPreference {
+    /// Parses a user config / CLI / env value such as `"auto"`, `"cpu"`, `"gpu"`,
+    /// `"wgpu"`, `"vulkan"`, `"metal"`, `"cuda"`, or `"rocm"`.
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(Self::Auto),
+            "cpu" | "cpu-simd" | "simd" => Ok(Self::Cpu),
+            "gpu" | "cubecl" => Ok(Self::Gpu),
+            "wgpu" => Ok(Self::Specific(BackendKind::CubeclWgpu)),
+            "vulkan" => Ok(Self::Specific(BackendKind::CubeclVulkan)),
+            "metal" => Ok(Self::Specific(BackendKind::CubeclMetal)),
+            "cuda" => Ok(Self::Specific(BackendKind::CubeclCuda)),
+            "rocm" | "hip" => Ok(Self::Specific(BackendKind::CubeclRocm)),
+            "cubecl-cpu" => Ok(Self::Specific(BackendKind::CubeclCpu)),
+            other => Err(EngineError::InvalidInput(format!(
+                "unknown backend preference {other:?} (expected auto|cpu|gpu|wgpu|vulkan|metal|cuda|rocm)"
+            ))),
+        }
+    }
+
+    /// Reads `STARLING_BACKEND` from the environment if set, else [`Self::Auto`].
+    pub fn from_env() -> Result<Self> {
+        match std::env::var("STARLING_BACKEND") {
+            Ok(v) => Self::parse(&v),
+            Err(_) => Ok(Self::Auto),
+        }
+    }
+}
+
+/// Resolves a [`BackendPreference`] into a concrete [`ComputeBackend`].
+pub fn resolve_backend(pref: BackendPreference) -> Result<Arc<dyn ComputeBackend>> {
+    match pref {
+        BackendPreference::Auto => Ok(default_backend()),
+        BackendPreference::Cpu => Ok(Arc::new(CpuSimdBackend::new())),
+        BackendPreference::Gpu => try_default_gpu().ok_or_else(|| EngineError::Backend {
+            backend: "gpu".into(),
+            message: "no compatible CubeCL GPU runtime/adapter available".into(),
+        }),
+        BackendPreference::Specific(kind) => create_backend(kind),
+    }
 }
 
 /// Validates input/output dimensions for `linear` before executing any kernel.
@@ -82,6 +149,19 @@ pub trait ComputeBackend: Send + Sync {
 
     /// Human-readable device description (e.g. `"cpu-simd (V3)"` or GPU adapter name).
     fn device_name(&self) -> &str;
+
+    /// Returns the underlying CubeCL client when backed by a CubeCL runtime.
+    #[cfg(any(
+        feature = "wgpu",
+        feature = "vulkan",
+        feature = "metal",
+        feature = "cuda",
+        feature = "rocm",
+        feature = "cubecl-cpu"
+    ))]
+    fn cubecl_client(&self) -> Option<&cubecl::client::Client> {
+        None
+    }
 
     /// Matrix multiplication `out[m, n] = sum_k x[m, k] * w[n, k] + bias[n]`.
     fn linear(&self, x: &[f32], rows: usize, w: &LinearWeight, out: &mut [f32]) -> Result<()>;
