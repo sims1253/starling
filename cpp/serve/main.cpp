@@ -144,10 +144,10 @@ struct Args {
     double idle_timeout = 0.0;
     double request_timeout = 600.0;
     double max_stream_seconds = 60.0;
-    double stream_chunk = serve::kDefaultStreamChunk;
-    double stream_overlap = serve::kDefaultStreamOverlap;
-    double min_chunk = serve::kDefaultMinChunk;
-    double partial_interval = serve::kDefaultPartialInt;
+    double stream_chunk = 4.0;
+    double stream_overlap = 1.0;
+    double min_chunk = 1.0;
+    double partial_interval = 0.5;
     bool show_version = false;
     bool show_abi = false;
     bool show_help = false;

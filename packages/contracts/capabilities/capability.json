@@ -137,11 +137,11 @@
     ],
     "chunking": {
       "window_seconds": {
-        "value": 12.0,
+        "value": 4.0,
         "cli_flag": "--stream-chunk-seconds"
       },
       "overlap_seconds": {
-        "value": 3.0,
+        "value": 1.0,
         "cli_flag": "--stream-overlap-seconds"
       },
       "min_seconds_before_first_partial": {
