@@ -603,8 +603,8 @@ jobs:
     permissions:
       contents: read
     needs: runtime-contract
-    # The standard macos-15 label is an Apple Silicon runner.
-    runs-on: macos-15
+    # The standard macos-26 label is an Apple Silicon runner.
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -616,6 +616,8 @@ jobs:
         run: |
           cmake -S . -B build -DSTARLING_SERVE=ON \
             -DSTARLING_SERVE_VERSION="${RELEASE_TAG#v}" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
+            -DGGML_METAL_MACOSX_VERSION_MIN=14.0 \
             -DSTARLING_GGML_METAL=ON \
             -DSTARLING_GGML_TESTS=OFF -DBUILD_SHARED_LIBS=OFF \
             -DGGML_METAL_EMBED_LIBRARY=ON \
@@ -637,6 +639,9 @@ jobs:
           printf '%s\n' "$version"
           grep -Fqx "starling-serve ${RELEASE_TAG#v}" <<< "$version"
           ./starling-serve-macos-metal --abi-version
+          minos="$(otool -l ./starling-serve-macos-metal | awk '/cmd LC_BUILD_VERSION/{f=1} f && $1=="minos"{print $2; exit}')"
+          printf 'minos: %s\n' "$minos"
+          test "$minos" = "14.0"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -651,8 +656,8 @@ jobs:
     permissions:
       contents: read
     needs: runtime-contract
-    # The standard macos-15 label is an Apple Silicon runner.
-    runs-on: macos-15
+    # The standard macos-26 label is an Apple Silicon runner.
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -664,6 +669,7 @@ jobs:
         run: |
           cmake -S . -B build -DSTARLING_SERVE=ON \
             -DSTARLING_SERVE_VERSION="${RELEASE_TAG#v}" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
             -DSTARLING_GGML_TESTS=OFF -DBUILD_SHARED_LIBS=OFF \
             -DGGML_NATIVE=OFF -DGGML_LLAMAFILE=OFF
           cmake --build build -j --target starling-serve
@@ -683,6 +689,9 @@ jobs:
           printf '%s\n' "$version"
           grep -Fqx "starling-serve ${RELEASE_TAG#v}" <<< "$version"
           ./starling-serve-macos-cpu --abi-version
+          minos="$(otool -l ./starling-serve-macos-cpu | awk '/cmd LC_BUILD_VERSION/{f=1} f && $1=="minos"{print $2; exit}')"
+          printf 'minos: %s\n' "$minos"
+          test "$minos" = "14.0"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
