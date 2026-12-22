@@ -197,6 +197,8 @@ enum AudioJob {
     Finished(String),
     /// Audio became due for deletion.
     Upkeep,
+    /// The daemon is exiting and no more takes will finish.
+    Stop,
 }
 
 struct Subscriber {
@@ -890,6 +892,8 @@ impl ResidentDaemon {
         for w in late_finished {
             let _ = w.join();
         }
+        // Only now has every take been queued for export.
+        let _ = self.deps.audio_tx.send(AudioJob::Stop);
         // Synchronously restore any media streams still ducked on exit.
         self.deps.duck.shutdown_join();
         let threads = {
@@ -1104,10 +1108,20 @@ fn hotkey_loop(changes: mpsc::Receiver<HotkeyRequest>, deps: Arc<DaemonDeps>) {
     broadcast_status(&deps);
     while !deps.shutdown.load(Ordering::SeqCst) {
         if let Ok(change) = changes.try_recv() {
-            let _ = change.done.send(match &change.change {
+            let answered = change.done.send(match &change.change {
                 HotkeyChange::Bind(set) => listener.rebind(set),
                 HotkeyChange::Configure => listener.configure(),
             });
+            if answered.is_err() && matches!(change.change, HotkeyChange::Bind(_)) {
+                // The caller gave up and reported failure, so keep the saved shortcut.
+                let saved = {
+                    let st = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
+                    st.config.hotkey.clone()
+                };
+                if let Err(err) = dictate_binding(&saved).and_then(|set| listener.rebind(&set)) {
+                    log::warn!("could not restore the shortcut: {err}");
+                }
+            }
         }
         #[cfg(windows)]
         pump_win32_messages();
@@ -1212,10 +1226,10 @@ fn audio_worker(jobs: mpsc::Receiver<AudioJob>, deps: Arc<DaemonDeps>) {
     };
     let busy = || {
         let st = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
-        st.active_ctx.is_some()
+        st.active_ctx.is_some() || deps.shutdown.load(Ordering::SeqCst)
     };
     let mut next_upkeep = Instant::now();
-    while !deps.shutdown.load(Ordering::SeqCst) {
+    loop {
         if Instant::now() >= next_upkeep && !busy() {
             next_upkeep = Instant::now() + UPKEEP_INTERVAL;
             let days = {
@@ -1242,18 +1256,15 @@ fn audio_worker(jobs: mpsc::Receiver<AudioJob>, deps: Arc<DaemonDeps>) {
             Ok(AudioJob::Upkeep) => next_upkeep = Instant::now(),
             Ok(AudioJob::Finished(capture_id)) => {
                 export(&capture_id);
+                if deps.shutdown.load(Ordering::SeqCst) {
+                    continue; // Compression can happen after a restart, an export cannot.
+                }
                 if let Err(err) = deps.store.compress_unlocked(&capture_id) {
                     log::warn!("background FLAC compression failed for {capture_id}: {err}");
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-        }
-    }
-    // Compression can happen after a restart, an export cannot.
-    for job in jobs.try_iter() {
-        if let AudioJob::Finished(capture_id) = job {
-            export(&capture_id);
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Ok(AudioJob::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }
     }
 }

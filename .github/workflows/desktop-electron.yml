@@ -6,6 +6,7 @@ on:
       - apps/desktop/**
       - assets/fonts/**
       - assets/branding/starling-logo.webp
+      - assets/branding/starling-tray.png
       - tests/fixtures/2086-149220-0033.wav
       - packages/contracts/runtime-protocol/**
       - packages/contracts/resident-ipc/**
