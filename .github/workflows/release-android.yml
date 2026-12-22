@@ -89,7 +89,7 @@ jobs:
             "" \
             "$signing_note" \
             "" \
-            "Setup: see apps/mobile/README.md. The app needs a reachable starling-serve (run it with \`--host 0.0.0.0\` for LAN access) or an imported Parakeet GGUF for on-device transcription." \
+            "Setup: see apps/mobile/README.md. Tap Download recommended model in the app to fetch Cohere Transcribe 2.0 Nano, or import a local Cohere Transcribe 2 GGUF for offline transcription." \
             > android-notes.md
 
           # release-starling-serve.yml may create the release for a v* tag

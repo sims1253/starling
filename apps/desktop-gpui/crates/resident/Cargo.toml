@@ -28,7 +28,6 @@ starling-pill = { path = "../pill" }
 starling-platform = { path = "../platform" }
 starling-processing = { path = "../processing" }
 starling-runtime-host = { path = "../host" }
-thiserror = "2"
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]

@@ -19,7 +19,7 @@ was removed; shared Plumage fonts now live in [`assets/fonts/`](../../assets/fon
 | `crates/platform` (`starling-platform`) | — | OS orchestration without UI dependencies: global shortcuts (`global-hotkey` and Wayland GlobalShortcuts portal), active-app metadata, system checks, screen-reader announcements, clipboard, audio ducking, and focus-safe delivery. |
 | `crates/insertion` (`starling-insertion`) | — | Focus-safe cross-app text insertion and AT-SPI cursor-boundary reads (X11, Wayland, Windows, macOS). |
 | `crates/processing` (`starling-processing`) | — | Staged draft editor, mode routing, spoken commands/instructions, and transcript cleanup providers. |
-| `crates/dictation` (`starling-dictation`) | — | Audio prep, `cpal` capture (with Bluetooth HFP avoidance), `rodio` playback, `store_v2` (SQLite + fsynced audio journals + FLAC), `starling-serve` HTTP/WS client, sidecar supervisor, fidelity checks, speedcheck, and vocabulary miner. |
+| `crates/dictation` (`starling-dictation`) | — | Audio prep, `cpal` capture (with Bluetooth HFP avoidance), `store_v2` (SQLite + fsynced audio journals + FLAC), `starling-serve` HTTP/WS client, sidecar supervisor, speedcheck, and vocabulary miner. |
 | `crates/runtime` (`starling-runtime`) | — | Versioned capture, jobs, context/mode, documents/revisions, and delivery state machines. |
 | `crates/host` (`starling-runtime-host`) | `starling-runtime-host`, `mcp-dictation`, `renderer-double` | Per-user recording host and stdio MCP dictation bridge ([`docs/mcp-dictation.md`](../../docs/mcp-dictation.md)). |
 

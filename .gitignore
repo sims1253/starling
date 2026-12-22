@@ -37,8 +37,8 @@ comms.md
 review.md
 .gpu.lock
 
-# internal dev notes (kept locally, untracked — see docs/native-serving.md,
-# docs/ggml-engine.md, docs/hf-gguf-readme.md for the published docs)
+# internal dev notes (kept locally, untracked — see docs/native-serving.md
+# and docs/ggml-engine.md for the published docs)
 docs/competitor-lessons.md
 docs/ggml-roadmap.md
 docs/ggml-fused-ops-spec.md
@@ -65,9 +65,6 @@ plans/
 # downloaded model checkpoints (never check these in)
 .hf-cache/
 
-# ggml patch-apply flock sentinel (scripts/apply_ggml_patches.sh)
-third_party/.ggml-patch.lock
-
 # CMake build outputs and directories
 build*/
 cmake-build-*/
@@ -83,7 +80,6 @@ artifacts/
 *.tensors.json
 
 dbg/
-.hf-cache
 
 # Application workspaces
 node_modules/
@@ -103,7 +99,6 @@ DerivedData/
 xcuserdata/
 apps/ios/*.xcodeproj/
 
-apps/mobile/app/.cxx/
 benchmarks/fast_engine/.layout_eval_cache/
 # autoresearch loop scratch state (local only)
 .auto/

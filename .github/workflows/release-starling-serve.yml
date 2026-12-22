@@ -12,8 +12,8 @@
 #   starling-serve-macos-cpu           (Clang, CPU only, Apple Silicon)
 #
 # Each binary is stripped, packaged, checksummed, and uploaded to the GitHub
-# release with a consolidated SHA256SUMS.txt; docs/packaging.md tells users
-# how to pick, verify, and run an archive.
+# release with a consolidated SHA256SUMS.txt; docs/release-runtime.md and
+# docs/native-serving.md tell users how to pick, verify, and run an archive.
 
 name: Release starling-serve binaries
 

@@ -151,7 +151,7 @@ a token, and the agent registration.
 - **HTTP transport.** Claude Code's HTTP tool timeout is shorter than
   a human speaking, so the server is stdio only.
 - **The app role and the prompt UI.** The app-role credential (granted
-  through the trusted app-launch path) and the GPUI overlay are
+  through the trusted app-launch path) and the desktop prompt UI are
   follow-ups. The seam is the `ShowPrompt`/`PromptAck`/`PromptDone`/
   `HidePrompt` frames and `HostClient::recv_ui_timeout`/`prompt_ack`/
   `prompt_done`.

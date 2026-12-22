@@ -21,8 +21,8 @@ These cases define the checks before implementation:
 - Manifest paths and symlinks must stay within the downloaded evidence directory.
 
 The fixture replaces microphone hardware only. This pilot does not verify a
-physical microphone, keyboard insertion, interrupted capture, iOS, or GPUI
-desktop. Existing device, recovery, and numerical tests remain in place.
+physical microphone, keyboard insertion, interrupted capture, iOS, or desktop.
+Existing device, recovery, and numerical tests remain in place.
 
 ## Run the journey
 
