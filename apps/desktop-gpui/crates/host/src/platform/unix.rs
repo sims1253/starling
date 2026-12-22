@@ -8,7 +8,7 @@
 //! - Linux: `getsockopt(SOL_SOCKET, SO_PEERCRED)` on the accepted stream
 //!   returns `struct ucred { pid, uid, gid }` **as filled in by the
 //!   kernel at connect time** — the peer cannot lie about its uid.
-//! - macOS: `getsockopt(SOL_SOCKET, LOCAL_PEERCRED)` returns
+//! - macOS: `getsockopt(SOL_LOCAL, LOCAL_PEERCRED)` returns
 //!   `struct xucred { cr_uid, … }` (the peer's effective uid) and
 //!   `LOCAL_PEERPID` the peer's pid.
 //!
@@ -156,6 +156,8 @@ pub struct UdsListener {
 impl TransportListener for UdsListener {
     fn accept(&self) -> io::Result<Box<dyn TransportConn>> {
         let (stream, _peer_addr) = self.listener.accept()?;
+        // BSD and macOS hand the listener's non-blocking mode to the stream.
+        stream.set_nonblocking(false)?;
         // Readers run with a poll timeout so a connection the host has
         // decided to abandon (slow consumer, shutdown) never parks a
         // thread forever on a peer that will not speak or go away.
@@ -207,14 +209,15 @@ impl UdsConn {
         {
             // LOCAL_PEERCRED: struct xucred's cr_uid is the peer's
             // effective uid at connect time (the check is the uid; the
-            // pid via LOCAL_PEERPID is diagnostics).
+            // pid via LOCAL_PEERPID is diagnostics). At SOL_SOCKET the same
+            // number means SO_DEBUG, which reads back as uid 0.
             let mut xucred: libc::xucred = unsafe { std::mem::zeroed() };
             let mut len = std::mem::size_of::<libc::xucred>() as libc::socklen_t;
             // SAFETY: as above; xucred is a plain repr(C) struct.
             let result = unsafe {
                 libc::getsockopt(
                     stream.as_raw_fd(),
-                    libc::SOL_SOCKET,
+                    libc::SOL_LOCAL,
                     libc::LOCAL_PEERCRED,
                     &mut xucred as *mut libc::xucred as *mut libc::c_void,
                     &mut len,
@@ -230,7 +233,7 @@ impl UdsConn {
             if unsafe {
                 libc::getsockopt(
                     stream.as_raw_fd(),
-                    libc::SOL_SOCKET,
+                    libc::SOL_LOCAL,
                     libc::LOCAL_PEERPID,
                     &mut peer_pid as *mut libc::pid_t as *mut libc::c_void,
                     &mut plen,
