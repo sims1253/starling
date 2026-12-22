@@ -153,6 +153,8 @@ jobs:
         working-directory: apps/desktop-gpui
         run: cargo check --locked -p starling-insertion -p starling-platform -p starling-pill -p starling-resident --all-targets
       - name: Test the resident over its Unix socket
-        # Peer credentials and accepted sockets differ from Linux here.
+        # Peer credentials, accepted sockets and path limits differ from Linux.
         working-directory: apps/desktop-gpui
-        run: cargo test --locked -p starling-resident --test ipc_roundtrip
+        run: |
+          cargo test --locked -p starling-runtime-host --lib platform
+          cargo test --locked -p starling-resident --test ipc_roundtrip

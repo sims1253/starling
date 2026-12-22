@@ -40,20 +40,14 @@ use crate::auth::PeerCredentials;
 /// umask, which is process-global and not safely flippable here.)
 pub fn listen(path: &Path) -> io::Result<Box<dyn TransportListener>> {
     let directory = path.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "starling-runtime.sock".to_string());
     static ATTEMPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut listener = None;
     let mut temp = None;
     for _ in 0..8 {
         let attempt = ATTEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let candidate = directory.join(format!(
-            "{file_name}.{}.{}.tmp",
-            std::process::id(),
-            attempt
-        ));
+        // Short, because socket paths are capped (104 bytes on macOS, whose
+        // temporary directory alone takes half): `path` must be the longer one.
+        let candidate = directory.join(format!(".{}.{attempt}", std::process::id()));
         match UnixListener::bind(&candidate) {
             Ok(bound) => {
                 if let Err(err) =
@@ -302,6 +296,17 @@ impl Write for UdsConn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_near_the_socket_length_limit_can_be_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        // One byte under the limit of macOS, the lowest of the supported systems.
+        let name = 103 - dir.path().as_os_str().len() - 1;
+        let path = dir.path().join("s".repeat(name));
+        let _listener = listen(&path).unwrap();
+        assert!(matches!(probe(&path), Probe::Live));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn a_socket_file_without_permissions_probes_unknown_not_dead() {
