@@ -20,7 +20,7 @@ directory holds:
 
 | File | Purpose |
 | --- | --- |
-| `components.json` | Components no package manager reports: the engine's C/C++ sources (ggml, dr_wav, cpp-httplib, Vulkan headers, LiteRT-derived code), fonts, icons, the Rust standard library, and which app ships each. Update it when vendoring something new. |
+| `components.json` | Components no package manager reports: the engine's C/C++ sources (ggml, dr_wav, cpp-httplib, Vulkan headers, LiteRT-derived code), fonts, the Rust standard library, and which app ships each. Update it when vendoring something new. |
 | `android-dependencies.json` | License rules for the Android app's Maven artifacts, by group prefix. The build fails on an artifact no rule matches: check its license, then add a rule. |
 | `texts/` | License texts of components in `components.json` that have no file in the tree. |
 | `spdx/` | Canonical license texts from [spdx/license-list-data](https://github.com/spdx/license-list-data) v3.29.0. The desktop generator fails on a crate whose license has no text here; add the missing `<ID>.txt` from that repository. |

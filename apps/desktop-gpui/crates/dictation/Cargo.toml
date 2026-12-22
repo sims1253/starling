@@ -5,7 +5,7 @@ edition = "2021"
 rust-version = "1.85"
 license = "MIT"
 repository = "https://github.com/sims1253/starling"
-description = "Starling desktop dictation core: audio prep, transcription client, session storage, fidelity analysis, capture and playback"
+description = "Starling desktop dictation core: audio prep, transcription client, session storage, and capture"
 
 [dependencies]
 # `Bytes::from_owner` wraps the caller's shared recording buffer without
@@ -14,10 +14,9 @@ description = "Starling desktop dictation core: audio prep, transcription client
 # bytes >= 1.9.
 bytes = "1.9"
 # Lossless at-rest history audio (#342): flacenc encodes, claxon (an
-# independent implementation, the decoder rodio's own `flac` feature
-# uses) decodes and verifies every file before the journal it replaces
-# is removed; md-5 checks the FLAC STREAMINFO signature on every load.
-# All pure Rust, Apache-2.0 / MIT.
+# independent implementation) decodes and verifies every file before the
+# journal it replaces is removed; md-5 checks the FLAC STREAMINFO signature
+# on every load. All pure Rust, Apache-2.0 / MIT.
 claxon = "0.4.3"
 cpal = "0.18"
 dirs = "7"
@@ -25,11 +24,8 @@ dirs = "7"
 # thread), no `serde`/`log`.
 flacenc = { version = "0.5.1", default-features = false }
 md-5 = "0.11.0"
-regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }
-rodio = { version = "0.23", default-features = false, features = ["playback", "wav"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
-rustfft = "6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11.0"

@@ -1,12 +1,12 @@
 {
-  "_comment": "Components the apps ship that no package manager reports: vendored or submodule C/C++ sources compiled into the engine, fonts and icons. scripts/licenses/notices.py (desktop) and apps/mobile/app/build.gradle.kts (Android) add them to the generated third-party notices. texts: repository-relative files, or spdx:<ID> for the canonical text in licenses/spdx/.",
+  "_comment": "Components the apps ship that no package manager reports: vendored or submodule C/C++ sources compiled into the engine, and fonts. scripts/licenses/notices.py (desktop) and apps/mobile/app/build.gradle.kts (Android) add them to the generated third-party notices. texts: repository-relative files, or spdx:<ID> for the canonical text in licenses/spdx/.",
   "components": [
     {
       "name": "ggml",
       "version": "1.0.0",
       "license": "MIT",
       "url": "https://github.com/ggml-org/ggml",
-      "apps": ["desktop"],
+      "apps": [],
       "texts": ["third_party/ggml/LICENSE"]
     },
     {
@@ -14,7 +14,7 @@
       "version": "0.14.6",
       "license": "Unlicense OR MIT-0",
       "url": "https://github.com/mackron/dr_libs",
-      "apps": ["desktop"],
+      "apps": [],
       "texts": ["licenses/texts/dr_wav.txt"]
     },
     {
@@ -22,7 +22,7 @@
       "version": "0.60.1",
       "license": "MIT",
       "url": "https://github.com/yhirose/cpp-httplib",
-      "apps": ["desktop"],
+      "apps": [],
       "texts": ["licenses/texts/cpp-httplib.txt"]
     },
     {
@@ -64,14 +64,6 @@
       "url": "https://github.com/googlefonts/literata",
       "apps": ["android", "desktop"],
       "texts": ["assets/fonts/OFL-Literata.txt"]
-    },
-    {
-      "name": "Lucide icons",
-      "version": "",
-      "license": "ISC AND MIT",
-      "url": "https://lucide.dev",
-      "apps": ["desktop"],
-      "texts": ["licenses/texts/lucide.txt"]
     },
     {
       "name": "Rust standard library",

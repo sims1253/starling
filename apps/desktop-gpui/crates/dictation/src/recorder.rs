@@ -1294,7 +1294,7 @@ impl RecorderHandle {
     }
 
     /// Last `n` captured samples (fewer until the take fills), for live
-    /// level metering with [`crate::fft`]. Non-destructive. Drains the ring
+    /// level metering. Non-destructive. Drains the ring
     /// first, so the window is fresh even if the writer task has not ticked
     /// yet.
     pub fn latest_window(&self, n: usize) -> Vec<f32> {
