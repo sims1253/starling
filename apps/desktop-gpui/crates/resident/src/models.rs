@@ -311,7 +311,16 @@ impl ResidentConfigFile {
             return Self::default();
         };
         serde_json::from_slice(&bytes).unwrap_or_else(|err| {
-            log::warn!("failed to parse {}: {err}; using defaults", path.display());
+            // The next save replaces the file, and with it the user's dictionary.
+            let kept = data_dir.join("config.unreadable.json");
+            log::warn!(
+                "failed to parse {}: {err}; using defaults and keeping a copy in {}",
+                path.display(),
+                kept.display()
+            );
+            if let Err(err) = std::fs::write(&kept, &bytes) {
+                log::warn!("could not write {}: {err}", kept.display());
+            }
             Self::default()
         })
     }
@@ -543,7 +552,7 @@ pub fn register_local_model(
 
 /// Unregisters (and removes if owned under `models_dir`) a model, along with
 /// the GPU cache the engine wrote for it, wherever the model itself lives.
-/// Refuses removing the active ASR model.
+/// The selected model may go too, and then stays selected but not installed.
 pub fn remove_model(
     model_id: &str,
     models_dir: &Path,
@@ -552,11 +561,6 @@ pub fn remove_model(
 ) -> Result<(), String> {
     let entry = find_catalog_entry(model_id)
         .ok_or_else(|| format!("unknown model id {model_id:?}"))?;
-    if entry.family != "silero-vad" && config.active_model_id.as_deref() == Some(model_id) {
-        return Err(format!(
-            "model {model_id} is currently active; select another model before deleting it"
-        ));
-    }
     let mut candidate = config.clone();
     let registered = candidate.model_paths.remove(model_id);
     candidate.save(data_dir)?;
@@ -639,7 +643,7 @@ mod tests {
     }
 
     #[test]
-    fn config_persists_and_guards_active_delete() {
+    fn config_persists_and_an_unreadable_one_is_kept() {
         let dir = tempfile::tempdir().unwrap();
         let models_dir = dir.path().join("models");
         std::fs::create_dir_all(&models_dir).unwrap();
@@ -654,13 +658,14 @@ mod tests {
         assert_eq!(reloaded.active_model_id.as_deref(), Some(MODEL_COHERE2_NANO));
         assert_eq!(count_installed_asr_models(&models_dir, &reloaded), 1);
 
-        // Cannot delete active model.
-        assert!(remove_model(MODEL_COHERE2_NANO, &models_dir, &mut cfg, dir.path()).is_err());
-
-        // Switching active allows unregistering/deleting.
-        cfg.active_model_id = Some(MODEL_COHERE2_2B.to_string());
+        // The selected model can go too: it may be the only one.
         remove_model(MODEL_COHERE2_NANO, &models_dir, &mut cfg, dir.path()).unwrap();
         assert!(!fake_gguf.exists());
+
+        std::fs::write(dir.path().join("config.json"), b"{\"mode\":\"Notes\"}").unwrap();
+        ResidentConfigFile::load(dir.path()).save(dir.path()).unwrap();
+        let kept = std::fs::read(dir.path().join("config.unreadable.json")).unwrap();
+        assert_eq!(kept, b"{\"mode\":\"Notes\"}");
     }
 
     #[test]

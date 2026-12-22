@@ -98,7 +98,7 @@ impl ResidentStore {
             playback_dir: data_dir.join("playback"),
             inner: Mutex::new(store),
         };
-        store.clear_playback();
+        store.clear_playback(&store.playback_dir);
         Ok(store)
     }
 
@@ -283,19 +283,28 @@ impl ResidentStore {
         crate::capture::to_16k_mono(&audio.samples, audio.sample_rate)
     }
 
-    /// Writes a take's audio where the desktop app can pick it up. Holds one
-    /// recording at a time, so none outlives its deletion by much.
+    /// Writes a take's audio to a new file, which the caller reads and removes.
+    /// Files left behind go with the take, or at the next start.
     pub fn playback_wav(&self, capture_id: &str) -> Result<PathBuf, String> {
-        self.clear_playback();
-        std::fs::create_dir_all(&self.playback_dir)
-            .map_err(|e| format!("could not create {}: {e}", self.playback_dir.display()))?;
-        self.export_wav(capture_id, &self.playback_dir)
+        let wav = self.wav(capture_id)?;
+        let dir = self.playback_dir.join(file_part(capture_id));
+        let path = dir.join(format!("{}.wav", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir)
+            .and_then(|()| std::fs::write(&path, wav))
+            .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+        Ok(path)
     }
 
-    fn clear_playback(&self) {
-        if let Err(err) = std::fs::remove_dir_all(&self.playback_dir) {
+    fn wav(&self, capture_id: &str) -> Result<Vec<u8>, String> {
+        let samples = self.load_audio_16k(capture_id)?;
+        starling_dictation::audio::encode_wav_16k_parts(&samples, 16_000, 1)
+            .map_err(|e| e.to_string())
+    }
+
+    fn clear_playback(&self, dir: &Path) {
+        if let Err(err) = std::fs::remove_dir_all(dir) {
             if err.kind() != std::io::ErrorKind::NotFound {
-                log::warn!("could not clear {}: {err}", self.playback_dir.display());
+                log::warn!("could not clear {}: {err}", dir.display());
             }
         }
     }
@@ -312,16 +321,10 @@ impl ResidentStore {
                 .ok_or_else(|| format!("take {capture_id} not found"))?
                 .created_utc
         };
-        let samples = self.load_audio_16k(capture_id)?;
-        let wav = starling_dictation::audio::encode_wav_16k_parts(&samples, 16_000, 1)
-            .map_err(|e| e.to_string())?;
+        let wav = self.wav(capture_id)?;
         // Colons are not allowed in Windows file names.
         let stamp = created_utc.replace(':', "-");
-        let short_id: String = capture_id
-            .chars()
-            .filter(char::is_ascii_alphanumeric)
-            .take(8)
-            .collect();
+        let short_id: String = file_part(capture_id).chars().take(8).collect();
         let path = dir.join(format!("starling-{stamp}-{short_id}.wav"));
         let partial = path.with_extension("wav.partial");
         std::fs::write(&partial, wav)
@@ -441,7 +444,7 @@ impl ResidentStore {
     /// Deletes a take AND its associated document/revisions so deleted
     /// transcripts never survive in SQLite.
     pub fn delete_take(&self, capture_id: &str) -> Result<(), String> {
-        self.clear_playback();
+        self.clear_playback(&self.playback_dir.join(file_part(capture_id)));
         let mut store = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         store
             .delete_document(capture_id)
@@ -779,6 +782,11 @@ pub fn compute_peaks(samples: &[f32], buckets: usize) -> Vec<f32> {
     peaks
 }
 
+/// A capture id as part of a file name.
+fn file_part(capture_id: &str) -> String {
+    capture_id.chars().filter(char::is_ascii_alphanumeric).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -823,6 +831,7 @@ mod tests {
         assert_eq!((take.audio_format.as_str(), take.raw_text.as_str()), ("retired", "hello"));
         assert!(store.playback_wav(&old).is_err());
         let wav = store.playback_wav(&new).unwrap();
+        assert_ne!(wav, store.playback_wav(&new).unwrap(), "requests must not share a file");
         assert!(std::fs::metadata(&wav).unwrap().len() > 3200);
         store.delete_take(&new).unwrap();
         assert!(!wav.exists());

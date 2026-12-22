@@ -1865,7 +1865,12 @@ fn dispatch_command(command: &ResidentCommand, deps: &Arc<DaemonDeps>) -> Reside
             stop_download(deps, model_id);
             // A model stays loaded for a while after another one is selected.
             if deps.engine.status().model_id.as_deref() == Some(model_id.as_str()) {
-                deps.engine.unload_if_idle();
+                if !deps.engine.unload_if_idle() {
+                    return ResidentReply::Error {
+                        code: "delete_failed".to_string(),
+                        message: "this model is in use; try again when it is idle".to_string(),
+                    };
+                }
             }
             let _cfg_guard = deps.config_mu.lock().unwrap_or_else(PoisonError::into_inner);
             let mut candidate = deps
@@ -1883,6 +1888,7 @@ fn dispatch_command(command: &ResidentCommand, deps: &Arc<DaemonDeps>) -> Reside
                         .is_some_and(|e| resolve_model_path(&e, &deps.models_dir, &candidate).is_some());
                     {
                         let mut state = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
+                        let active = candidate.active_model_id.as_deref() == Some(model_id.as_str());
                         state.config = candidate;
                         if model_id == MODEL_SILERO_VAD && !still_installed {
                             state.vad_backend = "energy-fallback".to_string();
@@ -1894,7 +1900,7 @@ fn dispatch_command(command: &ResidentCommand, deps: &Arc<DaemonDeps>) -> Reside
                             } else {
                                 ModelInstallDto::NotInstalled
                             },
-                            active: false,
+                            active,
                             loaded: false,
                             backend: eng.backend,
                             device: eng.device,
