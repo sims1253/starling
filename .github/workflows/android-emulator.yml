@@ -15,7 +15,7 @@ on:
       # The Licenses screen's notices (app/build.gradle.kts) and its test.
       - licenses/**
       - LICENSE
-      - apps/desktop-gpui/crates/app/assets/fonts/*.txt
+      - assets/fonts/*.txt
       - .github/workflows/android-emulator.yml
       - scripts/licenses/notices.py
   push:

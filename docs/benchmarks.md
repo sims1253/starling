@@ -30,10 +30,11 @@ C++/GGML engine (`libstarling_ggml`, `starling-serve`).
 - **`tests/test_ggml_parity.py`:** exactness checks against recorded reference
   goldens ([`docs/ggml-engine.md`](ggml-engine.md#correctness-contract)).
 
-## In-app speed check
+## Speed check helper (`starling-dictation`)
 
-In `starling-gpui`, Settings → Engine → **Speed check** measures any installed
-model offline using a read-only sidecar without touching active recordings:
+The `speedcheck` module in `apps/desktop-gpui/crates/dictation/` measures any
+installed `starling-serve` model offline using a read-only sidecar without
+touching active recordings:
 
 - Reports seconds per minute of audio (`60 / RTFx`) alongside the active
   backend name (`Vulkan` or `CPU`).

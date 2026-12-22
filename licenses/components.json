@@ -47,7 +47,7 @@
       "license": "OFL-1.1",
       "url": "https://github.com/googlefonts/atkinson-hyperlegible-next",
       "apps": ["android", "desktop"],
-      "texts": ["apps/desktop-gpui/crates/app/assets/fonts/OFL-AtkinsonHyperlegibleNext.txt"]
+      "texts": ["assets/fonts/OFL-AtkinsonHyperlegibleNext.txt"]
     },
     {
       "name": "Atkinson Hyperlegible Mono",
@@ -55,7 +55,7 @@
       "license": "OFL-1.1",
       "url": "https://github.com/googlefonts/atkinson-hyperlegible-next-mono",
       "apps": ["desktop"],
-      "texts": ["apps/desktop-gpui/crates/app/assets/fonts/OFL-AtkinsonHyperlegibleMono.txt"]
+      "texts": ["assets/fonts/OFL-AtkinsonHyperlegibleMono.txt"]
     },
     {
       "name": "Literata",
@@ -63,7 +63,7 @@
       "license": "OFL-1.1",
       "url": "https://github.com/googlefonts/literata",
       "apps": ["android", "desktop"],
-      "texts": ["apps/desktop-gpui/crates/app/assets/fonts/OFL-Literata.txt"]
+      "texts": ["assets/fonts/OFL-Literata.txt"]
     },
     {
       "name": "Lucide icons",

@@ -3,9 +3,9 @@
 
     python3 scripts/licenses/notices.py [--target TRIPLE ...] [--out PATH]
 
-Lists every crate the starling-gpui binary links for each --target (default:
+Lists every crate the starling-resident binary links for each --target (default:
 the host), read from `cargo metadata --locked`: the normal dependencies
-reachable from starling-gpui, so dev- and build-only crates are left out.
+reachable from starling-resident, so dev- and build-only crates are left out.
 Each crate's own license files (LICENSE*, COPYING*, NOTICE*, ...) are
 included verbatim; a crate without one gets the canonical text of every
 license its SPDX expression names (licenses/spdx/), and an unknown identifier
@@ -13,9 +13,9 @@ is an error, so a new dependency under an unreviewed license fails here
 rather than shipping unlisted. The components no package manager reports
 (the engine's C/C++ sources, fonts, icons) come from licenses/components.json.
 
-The output (default apps/desktop-gpui/crates/app/notices/third-party-notices.json,
-gitignored) is
-embedded by crates/app/build.rs; packaging runs this before `cargo build`.
+The default output path (apps/desktop-gpui/target/third-party-notices.json,
+gitignored) validates the full desktop notice bundle in CI; desktop packaging
+calls this script with `--root-crate starling-resident --crates-only --out ...`.
 The Android app builds the same schema in Gradle (apps/mobile/app/build.gradle.kts).
 Stdlib only.
 """
@@ -31,7 +31,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKSPACE = ROOT / "apps" / "desktop-gpui"
-ROOT_CRATE = "starling-gpui"
+ROOT_CRATE = "starling-resident"
 LICENSE_FILE = re.compile(r"^(licen[cs]e|copying|notice|unlicense|copyright)([-_.].*)?$", re.I)
 
 
@@ -153,7 +153,7 @@ def main() -> int:
     ap.add_argument("--no-default-features", action="store_true", help="Pass --no-default-features to cargo metadata")
     ap.add_argument("--features", default=None, help="Comma-separated features for cargo metadata")
     ap.add_argument("--crates-only", action="store_true", help="Emit only shipped Rust crates + texts JSON fragment")
-    ap.add_argument("--out", type=Path, default=WORKSPACE / "crates" / "app" / "notices" / "third-party-notices.json")
+    ap.add_argument("--out", type=Path, default=WORKSPACE / "target" / "third-party-notices.json")
     args = ap.parse_args()
     targets = args.target or [host_target()]
 

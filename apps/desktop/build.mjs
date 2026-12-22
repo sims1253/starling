@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process'
 import samples from './samples.json' with { type: 'json' }
 
 mkdirSync('dist', { recursive: true })
-cpSync('../desktop-gpui/crates/app/assets/fonts', 'dist/fonts', { recursive: true })
+cpSync('../../assets/fonts', 'dist/fonts', { recursive: true })
 cpSync('../../assets/branding/starling-logo.webp', 'dist/bird.webp')
 for (const file of ['index.html', 'style.css']) cpSync('src/' + file, 'dist/' + file)
 

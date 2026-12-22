@@ -14,8 +14,7 @@ Electron + Effect UI ([`apps/desktop/`](apps/desktop/)). Android runs the same
 pure-Rust engine on device through [`crates/engine-jni/`](crates/engine-jni/).
 
 The repository also maintains the standalone C++/GGML HTTP server
-(`starling-serve`), the currently packaged GPUI desktop app (`starling-gpui`),
-and a standalone iOS recorder (`apps/ios`). See
+(`starling-serve`) and a standalone iOS recorder (`apps/ios`). See
 [architecture and platform status](docs/monorepo.md) for what each target runs
 today.
 
@@ -41,14 +40,6 @@ STARLINGD_BIN="$PWD/../desktop-gpui/target/debug/starlingd" npm run dev
 
 See [apps/desktop/README.md](apps/desktop/README.md) for mock mode, socket
 options, and verification commands.
-
-To run the currently packaged GPUI desktop app instead, build from
-[`apps/desktop-gpui/`](apps/desktop-gpui/README.md):
-
-```bash
-cd apps/desktop-gpui
-cargo run -p starling-gpui --release
-```
 
 ## Nightly builds
 
@@ -117,7 +108,7 @@ separate from the raw transcript and never silently overwrite it.
 | Pure-Rust CubeCL/SIMD engine (Cohere 2.0, Silero VAD) | [`crates/engine/`](crates/engine/) |
 | Pure-Rust Android JNI bridge (`libstarling_jni.so`) | [`crates/engine-jni/`](crates/engine-jni/) |
 | On-demand Electron + Effect desktop UI | [`apps/desktop/`](apps/desktop/) |
-| Resident daemon (`starlingd`), floating pill, platform/insertion crates, and GPUI desktop app | [`apps/desktop-gpui/`](apps/desktop-gpui/) |
+| Resident daemon (`starlingd`), floating pill, and desktop Rust core crates | [`apps/desktop-gpui/`](apps/desktop-gpui/README.md) |
 | Android recorder and voice keyboard | [`apps/mobile/`](apps/mobile/) |
 | iOS recorder | [`apps/ios/`](apps/ios/) |
 | Native C++/GGML server and engine source | [`backends/native/`](backends/native/) · `cpp/` |

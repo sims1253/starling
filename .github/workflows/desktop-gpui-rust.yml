@@ -4,6 +4,7 @@ on:
   pull_request:
     paths: &paths
       - 'apps/desktop-gpui/**'
+      - 'assets/fonts/**'
       - 'licenses/**'
       - 'scripts/licenses/**'
       - 'LICENSE'
@@ -40,7 +41,7 @@ jobs:
           persist-credentials: false
           # ggml, for the contract fixture below.
           submodules: recursive
-      - name: Install system libs for cpal and gpui's X11/Wayland link
+      - name: Install system libs for cpal, wayland, and D-Bus tests
         # dbus-daemon: the GlobalShortcuts portal tests (#221) run the
         # worker against a scripted portal on a private bus, and skip
         # without one.
@@ -66,8 +67,7 @@ jobs:
           cmake --preset native-cpu
           cmake --build build/native-cpu --target starling-serve-contract-fixture -j2
       - name: Generate the third-party notices
-        # Fails on a dependency whose license has no text to ship, and lets
-        # the Licenses page test click a real component row.
+        # Fails on a dependency whose license has no text to ship.
         run: python3 scripts/licenses/notices.py
       - name: Test the desktop-gpui workspace
         working-directory: apps/desktop-gpui
@@ -127,12 +127,12 @@ jobs:
       - name: Test the storage-v2 lease
         working-directory: apps/desktop-gpui
         run: cargo test --locked -p starling-dictation --lib store_v2
-      - name: Check the app and resident crates
+      - name: Check the resident, pill, platform, and insertion crates
         working-directory: apps/desktop-gpui
-        run: cargo check --locked -p starling-gpui -p starling-insertion -p starling-platform -p starling-pill -p starling-resident --all-targets
+        run: cargo check --locked -p starling-insertion -p starling-platform -p starling-pill -p starling-resident --all-targets
 
   check-macos:
-    name: cargo check starling-gpui (macos, aarch64)
+    name: cargo check desktop crates (macos, aarch64)
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
@@ -148,6 +148,6 @@ jobs:
         with:
           workspaces: apps/desktop-gpui
           save-if: ${{ github.ref == 'refs/heads/master' }}
-      - name: Check the app and resident crates
+      - name: Check the resident, pill, platform, and insertion crates
         working-directory: apps/desktop-gpui
-        run: cargo check --locked -p starling-gpui -p starling-insertion -p starling-platform -p starling-pill -p starling-resident --all-targets
+        run: cargo check --locked -p starling-insertion -p starling-platform -p starling-pill -p starling-resident --all-targets

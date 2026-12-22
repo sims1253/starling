@@ -4,7 +4,7 @@ on:
   pull_request:
     paths: &paths
       - apps/desktop/**
-      - apps/desktop-gpui/crates/app/assets/fonts/**
+      - assets/fonts/**
       - assets/branding/starling-logo.webp
       - tests/fixtures/2086-149220-0033.wav
       - packages/contracts/runtime-protocol/**

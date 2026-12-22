@@ -63,7 +63,8 @@ and `axe-core` accessibility on all seven views.
 Run `npm run test:desktop` for the standalone UI suite without Rust. Set
 `STARLING_SHOTS=1` to write mock view screenshots into `/tmp`.
 
-Before retiring `starling-gpui`, repeat the keyboard and screen-reader checks
-with NVDA, JAWS, and Narrator on Windows, VoiceOver on macOS, and Orca on
-Linux (focus after navigation, live-tail silence when unfocused, edit and
-playback controls, permission denial, and insertion evidence).
+For manual accessibility verification, check keyboard navigation and screen
+reader announcements with NVDA, JAWS, and Narrator on Windows, VoiceOver on
+macOS, and Orca on Linux (focus after navigation, live-tail silence when
+unfocused, edit and playback controls, permission denial, and insertion
+evidence).

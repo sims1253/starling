@@ -5,12 +5,11 @@ open-source component they ship with its license text. The lists are
 generated from the builds' own dependency graphs, so they follow dependency
 updates without hand edits:
 
-- **Desktop:** `scripts/licenses/notices.py` reads `cargo metadata` for the
-  targets being packaged and writes
-  `apps/desktop-gpui/crates/app/notices/third-party-notices.json`, which
-  `crates/app/build.rs` embeds. Packaging (`package-desktop.yml`,
-  `package-macos.sh`) and the desktop CI lane run it; run it yourself to see
-  the list in a development build.
+- **Desktop:** `scripts/licenses/notices.py` reads `cargo metadata --locked`
+  for `starling-resident` and writes third-party notices JSON
+  (`apps/desktop-gpui/target/third-party-notices.json` by default). Nightly
+  packaging (`package-desktop.yml` via `scripts/nightly/desktop.py`) and the
+  desktop Rust CI lane run it to verify every shipped crate has a license text.
 - **Android:** `apps/mobile/app/build.gradle.kts` resolves each variant's
   runtime classpath at build time and writes
   `assets/licenses/third-party-notices.json`.
