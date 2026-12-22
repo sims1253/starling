@@ -269,25 +269,106 @@ fn input_device_name(description: cpal::DeviceDescription) -> String {
     description.name().to_string()
 }
 
-/// Lists the default host's capture devices, default first-flagged.
-/// Devices whose name cannot be read are skipped (they cannot be selected
-/// or remembered). Blocking: on ALSA, listing probes each PCM, so call it
-/// off the UI thread.
-pub fn list_input_devices() -> Result<Vec<InputDevice>, String> {
-    let host = cpal::default_host();
-    let default_name = host
-        .default_input_device()
-        .and_then(|device| device.description().map(input_device_name).ok());
-    let devices = host
+/// The host that serves the system default input. Linux stays on ALSA, whose
+/// `default` PCM already follows the sound server; [`sound_server`] only
+/// serves microphones the user picked.
+fn system_host() -> cpal::Host {
+    #[cfg(target_os = "linux")]
+    if let Ok(host) = cpal::host_from_id(cpal::HostId::Alsa) {
+        return host;
+    }
+    cpal::default_host()
+}
+
+/// PulseAudio or PipeWire's Pulse server, when one is running.
+#[cfg(target_os = "linux")]
+fn sound_server() -> Option<cpal::Host> {
+    cpal::available_hosts()
+        .contains(&cpal::HostId::PulseAudio)
+        .then(|| cpal::host_from_id(cpal::HostId::PulseAudio).ok())
+        .flatten()
+}
+
+/// A microphone the user can prefer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InputChoice {
+    /// The value to store as the preference and pass to a capture.
+    pub id: String,
+    /// The name to show.
+    pub label: String,
+}
+
+/// Lists the microphones worth offering: real sources only, never playback
+/// monitors, ALSA plugins or sound-server aliases. Blocking, so call it off
+/// the UI thread.
+pub fn list_input_choices() -> Result<Vec<InputChoice>, String> {
+    #[cfg(target_os = "linux")]
+    if let Some(host) = sound_server() {
+        let devices = host.input_devices().map_err(|err| err.to_string())?;
+        return Ok(devices
+            .filter_map(|device| {
+                let id = device.id().ok()?.id().to_string();
+                let label = device.description().ok()?.name().to_string();
+                (!is_monitor_or_virtual_alias(&id)).then_some(InputChoice { id, label })
+            })
+            .collect());
+    }
+    let devices = system_host()
+        .input_devices()
+        .map_err(|err| err.to_string())?;
+    Ok(devices
+        .filter_map(|device| {
+            let description = device.description().ok()?;
+            let label = description.name().to_string();
+            let id = input_device_name(description);
+            // Without a sound server, `plughw` is each card's one PCM that
+            // also converts formats and rates.
+            if cfg!(target_os = "linux") {
+                return id.starts_with("plughw:").then(|| InputChoice {
+                    label: format!("{label} ({id})"),
+                    id,
+                });
+            }
+            Some(InputChoice { id, label })
+        })
+        .collect())
+}
+
+/// Finds a preferred device by the identity [`list_input_choices`] reports,
+/// or by any other name the system host knows it under.
+fn find_input(host: &cpal::Host, id: &str) -> Result<Option<cpal::Device>, String> {
+    #[cfg(target_os = "linux")]
+    if let Some(device) = sound_server()
+        .and_then(|server| server.input_devices().ok())
+        .and_then(|mut devices| devices.find(|d| d.id().is_ok_and(|found| found.id() == id)))
+    {
+        return Ok(Some(device));
+    }
+    Ok(host
         .input_devices()
         .map_err(|err| err.to_string())?
-        .filter_map(|device| device.description().map(input_device_name).ok())
-        .map(|name| InputDevice {
-            is_default: default_name.as_deref() == Some(name.as_str()),
-            name,
-        })
-        .collect();
-    Ok(devices)
+        .find(|device| {
+            device
+                .description()
+                .is_ok_and(|description| input_device_name(description) == id)
+        }))
+}
+
+/// The configuration to capture `device` with. A Pulse server left to choose
+/// delivers about two seconds at a time, which would delay the live level and
+/// lose the end of every take, so ask it for 20 ms.
+pub(crate) fn stream_config(
+    device: &cpal::Device,
+    supported: &cpal::SupportedStreamConfig,
+) -> cpal::StreamConfig {
+    let mut config = supported.config();
+    #[cfg(target_os = "linux")]
+    if device.id().is_ok_and(|id| id.host() == cpal::HostId::PulseAudio) {
+        config.buffer_size = cpal::BufferSize::Fixed(config.sample_rate / 50);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = device;
+    config
 }
 
 /// Opens the device a preference resolves to now, with the route that
@@ -305,26 +386,20 @@ pub(crate) fn open_input_with_policy(
     preferred: Option<&str>,
     avoid_bluetooth_hfp: bool,
 ) -> Result<(cpal::Device, InputRoute), InputProblem> {
-    let host = cpal::default_host();
+    let host = system_host();
     let reason = match preferred {
         None => RouteReason::FollowingDefault,
-        Some(name) => match host.input_devices() {
-            Ok(mut devices) => {
-                if let Some(device) = devices.find(|device| {
-                    device
-                        .description()
-                        .is_ok_and(|description| input_device_name(description) == name)
-                }) {
-                    let route = InputRoute {
-                        preferred: Some(name.to_string()),
-                        device: name.to_string(),
-                        reason: RouteReason::Preferred,
-                    };
-                    return Ok((device, route));
-                }
-                RouteReason::PreferredMissing
+        Some(name) => match find_input(&host, name) {
+            Ok(Some(device)) => {
+                let route = InputRoute {
+                    preferred: Some(name.to_string()),
+                    device: name.to_string(),
+                    reason: RouteReason::Preferred,
+                };
+                return Ok((device, route));
             }
-            Err(err) => RouteReason::ListingFailed(err.to_string()),
+            Ok(None) => RouteReason::PreferredMissing,
+            Err(err) => RouteReason::ListingFailed(err),
         },
     };
     let default_device = host.default_input_device();

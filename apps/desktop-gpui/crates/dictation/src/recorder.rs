@@ -1550,7 +1550,7 @@ fn start_on_device(
     };
     let supported = pick_input_config(device, &route.device).map_err(fail)?;
     let sample_format = supported.sample_format();
-    let stream_config = supported.config();
+    let stream_config = microphone::stream_config(&device, &supported);
     let sample_rate = stream_config.sample_rate;
 
     let shared = Arc::new(Shared::new(ring_capacity(sample_rate)));

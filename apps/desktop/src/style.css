@@ -125,7 +125,7 @@ nav {
   height: 48px;
   object-fit: contain;
 }
-nav button {
+nav > button {
   background: none;
   border-color: transparent;
   justify-content: flex-start;
@@ -133,7 +133,7 @@ nav button {
   min-height: 44px;
   font-weight: 400;
 }
-nav button:hover:enabled {
+nav > button:hover:enabled {
   background: #e2ebe8;
 }
 nav button[aria-current],
@@ -382,7 +382,11 @@ main {
 .fields {
   align-items: flex-end;
 }
+.player + .row {
+  margin-top: 14px;
+}
 .fields label {
+  margin-bottom: 0;
   flex: 1;
   min-width: 128px;
 }
@@ -472,6 +476,68 @@ pre {
 }
 .line strong {
   color: var(--ink);
+}
+.choices {
+  display: grid;
+  gap: 10px;
+}
+.choice {
+  display: grid;
+  justify-content: stretch;
+  gap: 2px;
+  padding: 14px 16px;
+  text-align: left;
+}
+.choice span {
+  color: var(--muted);
+  font-weight: 400;
+}
+.choice[aria-pressed='true'] {
+  background: var(--wash);
+  border-color: var(--green);
+}
+.command {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  background: var(--hover);
+  padding: 8px 8px 8px 16px;
+  border-radius: 10px;
+}
+.command code {
+  font: 14px Mono;
+  overflow-wrap: anywhere;
+}
+.update {
+  margin: 14px 12px 0;
+  font-size: 14px;
+}
+.update button {
+  width: 100%;
+  margin-top: 8px;
+}
+.download {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-variant-numeric: tabular-nums;
+}
+progress {
+  width: 180px;
+  height: 10px;
+  accent-color: var(--green);
+}
+kbd {
+  font: 15px Mono;
+  background: var(--hover);
+  border: 1px solid #b3c2c0;
+  border-radius: 8px;
+  padding: 9px 14px;
+}
+.failure {
+  color: #8c2f1b;
 }
 .sr {
   position: absolute;

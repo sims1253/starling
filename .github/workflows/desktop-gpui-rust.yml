@@ -5,6 +5,7 @@ on:
     paths: &paths
       - 'apps/desktop-gpui/**'
       - 'assets/fonts/**'
+      - 'assets/branding/starling-tray.png'
       - 'licenses/**'
       - 'scripts/licenses/**'
       - 'LICENSE'
@@ -151,3 +152,9 @@ jobs:
       - name: Check the resident, pill, platform, and insertion crates
         working-directory: apps/desktop-gpui
         run: cargo check --locked -p starling-insertion -p starling-platform -p starling-pill -p starling-resident --all-targets
+      - name: Test the resident over its Unix socket
+        # Peer credentials, accepted sockets and path limits differ from Linux.
+        working-directory: apps/desktop-gpui
+        run: |
+          cargo test --locked -p starling-runtime-host --lib platform
+          cargo test --locked -p starling-resident --test ipc_roundtrip

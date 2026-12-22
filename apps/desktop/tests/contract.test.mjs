@@ -19,7 +19,7 @@ test('Resident IPC v1 tags and fields agree with the committed contract', () => 
     [
       'ResidentCommand',
       Command,
-      ['toggle', 'start', 'status', 'export_schema', 'shutdown', 'delete_take', 'get_take'],
+      ['toggle', 'start', 'status', 'export_schema', 'shutdown', 'get_take'],
     ],
     ['ResidentReply', Reply, ['schema', 'take']],
     ['ResidentEvent', Event, []],

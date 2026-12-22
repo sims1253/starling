@@ -15,7 +15,7 @@ use starling_processing::providers::Provider;
 use starling_processing::transforms;
 use starling_processing::CancelToken as ProcessingCancelToken;
 
-use crate::protocol::{CleanupTier, DictionaryEntryDto};
+use crate::protocol::{CleanupTier, DictationMode, DictionaryEntryDto};
 
 /// Default wall-clock budget for optional Enhanced provider cleanup.
 pub const DEFAULT_ENHANCED_TIMEOUT: Duration = Duration::from_secs(3);
@@ -38,7 +38,6 @@ pub struct CleanupConfig {
     pub enhanced_provider: Option<Arc<dyn Provider>>,
     pub enhanced_timeout: Duration,
     pub spoken_commands: bool,
-    pub language: Option<String>,
 }
 
 impl Default for CleanupConfig {
@@ -47,7 +46,6 @@ impl Default for CleanupConfig {
             enhanced_provider: None,
             enhanced_timeout: DEFAULT_ENHANCED_TIMEOUT,
             spoken_commands: true,
-            language: Some("en".to_string()),
         }
     }
 }
@@ -57,12 +55,13 @@ pub fn run_cleanup(
     raw_text: &str,
     requested_tier: CleanupTier,
     dictionary: &[DictionaryEntryDto],
-    mode_name: &str,
+    mode: DictationMode,
+    language: Option<&str>,
     config: &CleanupConfig,
     cancel: &ProcessingCancelToken,
 ) -> CleanupOutput {
     let raw = raw_text.to_string();
-    let polish = apply_polish(&raw, dictionary, config.spoken_commands, config.language.as_deref());
+    let polish = apply_polish(&raw, dictionary, config.spoken_commands, language);
 
     match requested_tier {
         CleanupTier::Raw => CleanupOutput {
@@ -115,8 +114,8 @@ pub fn run_cleanup(
             match run_enhanced_with_timeout(
                 provider,
                 &polish,
-                mode_name,
-                config.language.clone(),
+                mode.as_str(),
+                language.map(str::to_string),
                 config.enhanced_timeout,
                 cancel,
             ) {
@@ -340,7 +339,8 @@ mod tests {
             "running on cube cl today",
             CleanupTier::Polish,
             &dict,
-            "Direct",
+            DictationMode::Direct,
+            Some("en"),
             &CleanupConfig::default(),
             &ProcessingCancelToken::new(),
         );
@@ -362,7 +362,8 @@ mod tests {
             "hello   world",
             CleanupTier::Enhanced,
             &[],
-            "Clean",
+            DictationMode::Clean,
+            Some("en"),
             &cfg,
             &ProcessingCancelToken::new(),
         );
@@ -382,7 +383,8 @@ mod tests {
             "hello world",
             CleanupTier::Enhanced,
             &[],
-            "Clean",
+            DictationMode::Clean,
+            Some("en"),
             &cfg,
             &ProcessingCancelToken::new(),
         );

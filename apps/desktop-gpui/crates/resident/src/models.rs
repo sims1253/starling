@@ -1,13 +1,17 @@
 //! Pure-Rust engine model catalog, local checkpoint installation, and
 //! persisted resident preferences (zero GGML sidecar).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use starling_engine::backend::weight_cache::cache_files;
 use starling_engine::BackendKind;
 
-use crate::protocol::{CleanupTier, DictionaryEntryDto, ModelInfoDto, ModelInstallDto};
+use crate::download::RemoteFile;
+use crate::protocol::{
+    CleanupTier, DictationMode, DictionaryEntryDto, ModelInfoDto, ModelInstallDto,
+};
 
 /// Stable model identifiers served by `starling-engine`.
 pub const MODEL_COHERE2_NANO: &str = "cohere2-nano";
@@ -22,13 +26,79 @@ pub struct EngineModelEntry {
     pub family: &'static str,
     pub note: &'static str,
     pub recommended: bool,
-    /// Pinned download URL (left `None` until exact revision + SHA-256 are pinned).
-    pub download_url: Option<&'static str>,
-    pub expected_sha256: Option<&'static str>,
-    pub size_bytes: Option<u64>,
+    /// Languages the model has a prompt token for.
+    pub languages: &'static [&'static str],
+    /// Pinned files that make up a complete checkpoint, in download order.
+    /// The last one completes it: [`resolve_model_path`] must not accept the
+    /// checkpoint before that file is in place. Empty when nothing is published.
+    pub download: &'static [RemoteFile],
     /// HuggingFace cache directory name for zero-copy local discovery.
     pub hf_cache_repo: Option<&'static str>,
 }
+
+const COHERE2_LANGUAGES: &[&str] = &[
+    "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh",
+];
+
+/// Pins one file of the upstream Cohere 2.0 2B snapshot.
+macro_rules! cohere2_2b_file {
+    ($path:literal, $size:literal, $sha256:literal) => {
+        RemoteFile {
+            url: concat!(
+                "https://huggingface.co/CohereLabs/cohere-transcribe-2.0/resolve/",
+                "e7a14c47621a0b2f905fe22e42f601ac0e218201/",
+                $path
+            ),
+            path: concat!("cohere2-2b/", $path),
+            size_bytes: $size,
+            sha256: $sha256,
+        }
+    };
+}
+
+/// The quantized checkpoint the Android app ships too.
+const COHERE2_NANO_FILES: &[RemoteFile] = &[RemoteFile {
+    url: concat!(
+        "https://huggingface.co/scholzmx/cohere-transcribe-2.0-nano-gguf/resolve/",
+        "b905fd1bb513a8b8951c99b597c8cdf9cac30f7a/cohere2-nano-q4pw-q8.gguf"
+    ),
+    path: "cohere2-nano.gguf",
+    size_bytes: 388_675_104,
+    sha256: "8a785d0d35a7bce69b765dbe2653b75d104657df04fd4d8f85bef5b8f91fca13",
+}];
+
+const COHERE2_2B_FILES: &[RemoteFile] = &[
+    cohere2_2b_file!(
+        "config.json",
+        1_938,
+        "ef82fbeab78cb16d616784ca68a0b718c1fefde75bb22de1703fb7a9fa006a68"
+    ),
+    cohere2_2b_file!(
+        "processor_config.json",
+        1_187,
+        "c6b8badb39b4621af0348edf9c2fca088ff178d8b6e664933c5023ced493b773"
+    ),
+    cohere2_2b_file!(
+        "generation_config.json",
+        250,
+        "66f1c7bee7c16a0ec29b660a9c178693aa3aebc527b5b49491eae5485f947bf4"
+    ),
+    cohere2_2b_file!(
+        "tokenizer.json",
+        1_816_684,
+        "e1d0e811976d86979b8d4320d26b52c626b45588b1d9bb39846613bdb054fee5"
+    ),
+    cohere2_2b_file!(
+        "alignment_tokenizer/tokenizer.json",
+        1_639_617,
+        "f8cc0473d6eddf38289a2084c3a12bbf211911ff95819fe5f3ee43c113bb1587"
+    ),
+    cohere2_2b_file!(
+        "model.safetensors",
+        4_294_823_566,
+        "fa297096a0ca09110b7d21c89a8987ed5e8bfbd377809221dd45f0da11319e30"
+    ),
+];
 
 /// Built-in catalog of pure-Rust models (no GGML sidecar binaries).
 pub fn builtin_catalog() -> Vec<EngineModelEntry> {
@@ -39,9 +109,8 @@ pub fn builtin_catalog() -> Vec<EngineModelEntry> {
             family: "cohere2",
             note: "Light · everyday dictation (pure-Rust CubeCL / SIMD CPU)",
             recommended: true,
-            download_url: None,
-            expected_sha256: None,
-            size_bytes: None,
+            languages: COHERE2_LANGUAGES,
+            download: COHERE2_NANO_FILES,
             hf_cache_repo: Some("models--CohereLabs--cohere-transcribe-2.0-nano"),
         },
         EngineModelEntry {
@@ -50,9 +119,8 @@ pub fn builtin_catalog() -> Vec<EngineModelEntry> {
             family: "cohere2",
             note: "Heavy · highest accuracy (pure-Rust CubeCL / SIMD CPU)",
             recommended: false,
-            download_url: None,
-            expected_sha256: None,
-            size_bytes: None,
+            languages: COHERE2_LANGUAGES,
+            download: COHERE2_2B_FILES,
             hf_cache_repo: Some("models--CohereLabs--cohere-transcribe-2.0"),
         },
         EngineModelEntry {
@@ -61,9 +129,8 @@ pub fn builtin_catalog() -> Vec<EngineModelEntry> {
             family: "silero-vad",
             note: "Pure-Rust voice activity detection (zero ONNX Runtime)",
             recommended: true,
-            download_url: None,
-            expected_sha256: None,
-            size_bytes: None,
+            languages: &[],
+            download: &[],
             hf_cache_repo: None,
         },
     ]
@@ -156,12 +223,31 @@ pub struct ResidentConfigFile {
     pub backend: BackendPreference,
     #[serde(default)]
     pub cleanup_tier: CleanupTier,
-    #[serde(default = "default_mode")]
-    pub mode: String,
+    #[serde(default)]
+    pub mode: DictationMode,
     #[serde(default = "default_true")]
     pub pill_enabled: bool,
     #[serde(default = "default_theme")]
     pub pill_theme: String,
+    /// Global dictation shortcut, in `starling_platform::Shortcut` notation.
+    #[serde(default = "default_hotkey")]
+    pub hotkey: String,
+    /// The user assigned no key in the desktop's shortcut dialog, so do not
+    /// open it again on every start.
+    #[serde(default)]
+    pub desktop_shortcut_declined: bool,
+    /// Preferred microphone (`InputChoice::id`); `None` follows the system default.
+    #[serde(default)]
+    pub input_device: Option<String>,
+    /// Folder that receives a WAV copy of every take kept in history.
+    #[serde(default)]
+    pub audio_export_dir: Option<PathBuf>,
+    /// Spoken language; `None` lets the model detect it.
+    #[serde(default = "default_language")]
+    pub language: Option<String>,
+    /// Days until a take's audio is deleted; `None` keeps it.
+    #[serde(default)]
+    pub audio_retention_days: Option<u32>,
     #[serde(default)]
     pub dictionary: Vec<DictionaryEntryDto>,
     /// Opt-in: attenuate active non-Starling media streams during recording.
@@ -179,8 +265,12 @@ fn default_duck_attenuation_db() -> f32 {
     starling_platform::DEFAULT_DUCK_DB
 }
 
-fn default_mode() -> String {
-    "Direct".to_string()
+fn default_language() -> Option<String> {
+    Some("en".to_string())
+}
+
+fn default_hotkey() -> String {
+    "Ctrl+Shift+Space".to_string()
 }
 
 fn default_true() -> bool {
@@ -197,9 +287,15 @@ impl Default for ResidentConfigFile {
             active_model_id: Some(MODEL_COHERE2_NANO.to_string()),
             backend: BackendPreference::Auto,
             cleanup_tier: CleanupTier::Polish,
-            mode: default_mode(),
+            mode: DictationMode::Direct,
             pill_enabled: true,
             pill_theme: default_theme(),
+            hotkey: default_hotkey(),
+            desktop_shortcut_declined: false,
+            input_device: None,
+            audio_export_dir: None,
+            language: default_language(),
+            audio_retention_days: None,
             dictionary: Vec::new(),
             duck_media_during_recording: false,
             duck_attenuation_db: default_duck_attenuation_db(),
@@ -215,7 +311,16 @@ impl ResidentConfigFile {
             return Self::default();
         };
         serde_json::from_slice(&bytes).unwrap_or_else(|err| {
-            log::warn!("failed to parse {}: {err}; using defaults", path.display());
+            // The next save replaces the file, and with it the user's dictionary.
+            let kept = data_dir.join("config.unreadable.json");
+            log::warn!(
+                "failed to parse {}: {err}; using defaults and keeping a copy in {}",
+                path.display(),
+                kept.display()
+            );
+            if let Err(err) = std::fs::write(&kept, &bytes) {
+                log::warn!("could not write {}: {err}", kept.display());
+            }
             Self::default()
         })
     }
@@ -353,6 +458,34 @@ fn discover_hf_cache_snapshot(repo_dir_name: &str) -> Option<PathBuf> {
     None
 }
 
+/// The weights file of a checkpoint, which the engine keys its GPU cache by.
+fn weights_file(checkpoint: &Path) -> PathBuf {
+    if checkpoint.is_dir() {
+        checkpoint.join("model.safetensors")
+    } else {
+        checkpoint.to_path_buf()
+    }
+}
+
+/// Bytes a checkpoint and its GPU cache occupy.
+fn disk_usage(checkpoint: &Path) -> u64 {
+    fn collect(path: &Path, files: &mut BTreeSet<PathBuf>) {
+        match std::fs::read_dir(path) {
+            Ok(entries) => entries.flatten().for_each(|e| collect(&e.path(), files)),
+            Err(_) => {
+                files.insert(path.to_path_buf());
+            }
+        }
+    }
+    // A cache next to the weights is found twice.
+    let mut files = BTreeSet::from_iter(cache_files(&weights_file(checkpoint)));
+    collect(checkpoint, &mut files);
+    files
+        .iter()
+        .filter_map(|file| Some(std::fs::metadata(file).ok()?.len()))
+        .sum()
+}
+
 /// Builds IPC `ModelInfoDto` list for the full catalog.
 pub fn list_model_dtos(
     models_dir: &Path,
@@ -376,9 +509,12 @@ pub fn list_model_dtos(
                 label: entry.label.to_string(),
                 family: entry.family.to_string(),
                 note: entry.note.to_string(),
-                size_bytes: entry.size_bytes,
+                size_bytes: (!entry.download.is_empty())
+                    .then(|| crate::download::total_bytes(entry.download)),
+                disk_bytes: installed_path.as_deref().map(disk_usage),
+                languages: entry.languages.iter().map(|l| l.to_string()).collect(),
                 recommended: entry.recommended,
-                download_available: entry.download_url.is_some(),
+                download_available: !entry.download.is_empty(),
                 installed_path: installed_path.map(|p| p.display().to_string()),
                 install,
                 active,
@@ -414,8 +550,9 @@ pub fn register_local_model(
     Ok(canon)
 }
 
-/// Unregisters (and removes if owned under `models_dir`) a model.
-/// Refuses removing the active ASR model.
+/// Unregisters (and removes if owned under `models_dir`) a model, along with
+/// the GPU cache the engine wrote for it, wherever the model itself lives.
+/// The selected model may go too, and then stays selected but not installed.
 pub fn remove_model(
     model_id: &str,
     models_dir: &Path,
@@ -424,11 +561,6 @@ pub fn remove_model(
 ) -> Result<(), String> {
     let entry = find_catalog_entry(model_id)
         .ok_or_else(|| format!("unknown model id {model_id:?}"))?;
-    if entry.family != "silero-vad" && config.active_model_id.as_deref() == Some(model_id) {
-        return Err(format!(
-            "model {model_id} is currently active; select another model before deleting it"
-        ));
-    }
     let mut candidate = config.clone();
     let registered = candidate.model_paths.remove(model_id);
     candidate.save(data_dir)?;
@@ -445,18 +577,20 @@ pub fn remove_model(
             }
         }
     };
-    if let Some(path) = registered {
-        remove_managed(&path);
-    }
-    for managed in [
+    let managed = [
         models_dir.join(entry.id),
         models_dir.join(format!("{}.gguf", entry.id)),
         models_dir.join(format!("{}.safetensors", entry.id)),
-    ] {
-        if managed.exists() {
-            remove_managed(&managed);
+    ];
+    for path in registered.into_iter().chain(managed) {
+        for cache in cache_files(&weights_file(&path)) {
+            if let Err(err) = std::fs::remove_file(&cache) {
+                log::warn!("could not remove {}: {err}", cache.display());
+            }
         }
+        remove_managed(&path);
     }
+    crate::download::discard(entry.download, models_dir);
     Ok(())
 }
 
@@ -483,7 +617,33 @@ mod tests {
     }
 
     #[test]
-    fn config_persists_and_guards_active_delete() {
+    fn a_partial_download_never_counts_as_installed() {
+        for entry in builtin_catalog().iter().filter(|e| !e.download.is_empty()) {
+            let dir = tempfile::tempdir().unwrap();
+            // Ignore any checkpoint in this machine's HuggingFace cache.
+            let entry = EngineModelEntry {
+                hf_cache_repo: None,
+                ..entry.clone()
+            };
+            let config = ResidentConfigFile::default();
+            for (i, file) in entry.download.iter().enumerate() {
+                assert_eq!(file.sha256.len(), 64);
+                let path = dir.path().join(file.path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, b"x").unwrap();
+                assert_eq!(
+                    resolve_model_path(&entry, dir.path(), &config).is_some(),
+                    i + 1 == entry.download.len(),
+                    "{} after {}",
+                    entry.id,
+                    file.path
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn config_persists_and_an_unreadable_one_is_kept() {
         let dir = tempfile::tempdir().unwrap();
         let models_dir = dir.path().join("models");
         std::fs::create_dir_all(&models_dir).unwrap();
@@ -498,12 +658,46 @@ mod tests {
         assert_eq!(reloaded.active_model_id.as_deref(), Some(MODEL_COHERE2_NANO));
         assert_eq!(count_installed_asr_models(&models_dir, &reloaded), 1);
 
-        // Cannot delete active model.
-        assert!(remove_model(MODEL_COHERE2_NANO, &models_dir, &mut cfg, dir.path()).is_err());
-
-        // Switching active allows unregistering/deleting.
-        cfg.active_model_id = Some(MODEL_COHERE2_2B.to_string());
+        // The selected model can go too: it may be the only one.
         remove_model(MODEL_COHERE2_NANO, &models_dir, &mut cfg, dir.path()).unwrap();
         assert!(!fake_gguf.exists());
+
+        std::fs::write(dir.path().join("config.json"), b"{\"mode\":\"Notes\"}").unwrap();
+        ResidentConfigFile::load(dir.path()).save(dir.path()).unwrap();
+        let kept = std::fs::read(dir.path().join("config.unreadable.json")).unwrap();
+        assert_eq!(kept, b"{\"mode\":\"Notes\"}");
+    }
+
+    #[test]
+    fn a_gpu_cache_counts_toward_a_model_and_goes_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let models_dir = dir.path().join("models");
+        let snapshot = models_dir.join(MODEL_COHERE2_2B);
+        std::fs::create_dir_all(&snapshot).unwrap();
+        for file in ["config.json", "processor_config.json", "tokenizer.json", "model.safetensors"] {
+            std::fs::write(snapshot.join(file), b"12345").unwrap();
+        }
+        std::fs::write(snapshot.join("model.safetensors.p0-c7.wcache"), [0; 100]).unwrap();
+        // A checkpoint the user keeps elsewhere: only the cache is Starling's.
+        let external = dir.path().join("my.gguf");
+        std::fs::write(&external, b"GGUF").unwrap();
+        let external_cache = dir.path().join("my.gguf.p0-c7.wcache");
+        std::fs::write(&external_cache, [0; 100]).unwrap();
+
+        let mut cfg = ResidentConfigFile {
+            active_model_id: None,
+            ..Default::default()
+        };
+        register_local_model(MODEL_COHERE2_NANO, &external, &mut cfg, dir.path()).unwrap();
+        let sizes: Vec<_> = list_model_dtos(&models_dir, &cfg, None)
+            .iter()
+            .map(|m| m.disk_bytes)
+            .collect();
+        assert_eq!(sizes, [Some(104), Some(120), None]);
+
+        for id in [MODEL_COHERE2_NANO, MODEL_COHERE2_2B] {
+            remove_model(id, &models_dir, &mut cfg, dir.path()).unwrap();
+        }
+        assert!(external.exists() && !external_cache.exists() && !snapshot.exists());
     }
 }

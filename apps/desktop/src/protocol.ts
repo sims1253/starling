@@ -1,5 +1,5 @@
 import { Schema as S } from 'effect'
-import { Resident, Cleanup, Dictionary, Theme, type Failure } from './wire.ts'
+import { Resident, Cleanup, DictationMode, Dictionary, Theme, type Failure } from './wire.ts'
 export { Dictionary }
 
 const short = S.String.check(S.isMaxLength(128))
@@ -57,6 +57,8 @@ export const Snapshot = S.Struct({
   compositor: S.String,
   portal: S.String,
   paste: S.String,
+  /** Tag of a newer nightly, when there is one. */
+  update: S.NullOr(S.String),
 })
 export type Snapshot = typeof Snapshot.Type
 
@@ -66,8 +68,24 @@ export const Intent = S.TaggedUnion({
   PasteLast: {},
   Pill: { enabled: S.Boolean, theme: Theme },
   Cleanup: { tier: Cleanup },
+  Dictation: { mode: DictationMode },
+  Language: { language: S.NullOr(short) },
+  Retention: { days: S.NullOr(S.Int.check(S.isGreaterThan(0))) },
+  StartAtLogin: { enabled: S.Boolean },
+  DeleteTake: { captureId: short },
+  OpenUpdate: {},
+  Hotkey: { hotkey: short },
+  // The desktop's own dialog, where a Wayland desktop owns the keys.
+  DesktopHotkey: {},
+  Microphone: { device: S.NullOr(S.String.check(S.isMaxLength(1024))) },
+  Microphones: {},
+  // Main opens the folder dialog, so the renderer never names a path.
+  ExportFolder: { enabled: S.Boolean },
   Register: { modelId: short, directory: S.Boolean },
-  Catalog: { action: S.Literals(['select_model', 'install_model', 'delete_model']), modelId: short },
+  Catalog: {
+    action: S.Literals(['select_model', 'install_model', 'cancel_download', 'delete_model']),
+    modelId: short,
+  },
   Load: { enabled: S.Boolean },
   History: { direction: S.Literals(['newer', 'older']) },
   Reprocess: { captureId: short, modelId: short },

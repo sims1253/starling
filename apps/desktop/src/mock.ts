@@ -62,6 +62,7 @@ function seed(): Snapshot {
           : 'Wayland not detected',
     portal: process.platform === 'linux' ? 'Not probed' : 'Not applicable',
     paste: 'Sandbox only · system insertion unverified',
+    update: null,
   }
 }
 

@@ -13,6 +13,7 @@ use starling_engine::backend::{create_backend, default_backend};
 use starling_engine::cohere2::Cohere2Model;
 use starling_engine::{AsrOptions, AsrProvider, BackendKind, CancelToken, ComputeBackend, TranscriptMode};
 
+use crate::protocol::DictationMode;
 use crate::models::{backend_kind_str, BackendPreference};
 
 /// Default idle duration before an inactive ASR model is evicted from RAM/VRAM.
@@ -303,13 +304,13 @@ impl<'a> EngineLease<'a> {
     pub fn transcribe(
         &self,
         pcm_16k: &[f32],
-        mode_name: &str,
+        mode: DictationMode,
         language: Option<String>,
         cancel: &CancelToken,
     ) -> Result<String, String> {
         let opts = AsrOptions {
             language,
-            mode: transcript_mode_for(mode_name),
+            mode: transcript_mode(mode),
             punctuation: true,
             word_timestamps: false,
         };
@@ -326,11 +327,11 @@ impl Drop for EngineLease<'_> {
     }
 }
 
-/// Maps resident mode names to Cohere2 native `<|verbatim|>` vs `<|clean|>` prompt tokens.
-pub fn transcript_mode_for(mode_name: &str) -> TranscriptMode {
-    match mode_name.trim().to_ascii_lowercase().as_str() {
-        "clean" | "polish" | "enhanced" | "email" | "notes" => TranscriptMode::Clean,
-        _ => TranscriptMode::Verbatim,
+/// Maps dictation modes to Cohere2 native `<|verbatim|>` vs `<|clean|>` prompt tokens.
+fn transcript_mode(mode: DictationMode) -> TranscriptMode {
+    match mode {
+        DictationMode::Direct => TranscriptMode::Verbatim,
+        DictationMode::Clean => TranscriptMode::Clean,
     }
 }
 
@@ -418,17 +419,17 @@ mod tests {
             assert_eq!(loader.0.load(Ordering::SeqCst), 1);
             assert!(worker.status().loaded);
             assert_eq!(
-                lease.transcribe(&[0.0; 1600], "Direct", None, &cancel).unwrap(),
+                lease.transcribe(&[0.0; 1600], DictationMode::Direct, None, &cancel).unwrap(),
                 "[verbatim] hello world"
             );
             assert_eq!(
-                lease.transcribe(&[0.0; 1600], "Clean", None, &cancel).unwrap(),
+                lease.transcribe(&[0.0; 1600], DictationMode::Clean, None, &cancel).unwrap(),
                 "[clean] hello world"
             );
             // Lease held -> cannot evict.
             assert!(!worker.unload_if_idle());
             cancel.cancel();
-            assert!(lease.transcribe(&[0.0; 1600], "Direct", None, &cancel).is_err());
+            assert!(lease.transcribe(&[0.0; 1600], DictationMode::Direct, None, &cancel).is_err());
         }
 
         // Reuse loaded model without reloading.

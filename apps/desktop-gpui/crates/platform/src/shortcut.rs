@@ -1,9 +1,9 @@
 //! Multi-binding global shortcut parsing, validation, XDG trigger mapping,
-//! `SourceGate`, and platform global hotkey listeners (X11, Win32, and
-//! macOS `CGEventTap` + `global-hotkey` fallback).
+//! and one [`GlobalHotkeyListener`] over every platform's mechanism: the
+//! GlobalShortcuts portal on Wayland, and otherwise an X11, Win32 or macOS grab.
 
 use std::str::FromStr;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
@@ -193,22 +193,6 @@ impl BindingSet {
     }
 }
 
-/// One system-wide shortcut event, timestamped on the listener thread.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GlobalEvent {
-    Pressed(Instant),
-    Released(Instant),
-    Escape(Instant),
-}
-
-impl GlobalEvent {
-    pub fn at(self) -> Instant {
-        match self {
-            GlobalEvent::Pressed(at) | GlobalEvent::Released(at) | GlobalEvent::Escape(at) => at,
-        }
-    }
-}
-
 /// Action-tagged global hotkey event for multi-binding dispatch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GlobalHotkeyEvent {
@@ -217,143 +201,197 @@ pub struct GlobalHotkeyEvent {
     pub at: Instant,
 }
 
-/// Drops duplicate X11 grab presses while the Wayland GlobalShortcuts portal
-/// holds a binding, while preserving releases for presses already started.
-#[derive(Debug, Default)]
-pub struct SourceGate {
-    held: bool,
+/// Where a shortcut stands when the desktop, not Starling, owns the keys.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DesktopShortcut {
+    /// The desktop has not answered yet; its dialog may be open.
+    Waiting,
+    /// `trigger` is the desktop's own wording, or empty if it gave none.
+    Bound { trigger: String },
+    /// The user assigned no key.
+    Declined,
+    Failed { reason: String },
 }
 
-impl SourceGate {
-    pub fn admit(&mut self, event: GlobalEvent, portal_bound: bool) -> bool {
-        match event {
-            GlobalEvent::Escape(_) => true,
-            GlobalEvent::Pressed(_) if portal_bound => false,
-            GlobalEvent::Pressed(_) => {
-                self.held = true;
-                true
-            }
-            GlobalEvent::Released(_) => std::mem::take(&mut self.held) || !portal_bound,
-        }
-    }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ListenerEvent {
+    Key(GlobalHotkeyEvent),
+    Desktop(DesktopShortcut),
 }
 
-/// Handle to a running OS global hotkey listener (multi-binding).
+enum Source {
+    /// Keys granted to this process by X11, Win32 or macOS.
+    Grab {
+        manager: GlobalHotKeyManager,
+        /// Shared with the event thread, which is the process's only reader of
+        /// `GlobalHotKeyEvent` and so must outlive every rebind.
+        bindings: Arc<Mutex<BindingSet>>,
+        granted: Vec<HotKey>,
+    },
+    #[cfg(target_os = "linux")]
+    Portal(crate::portal::Portal),
+    Unavailable(String),
+}
+
+/// A running system-wide shortcut listener (multi-binding). Use it on the
+/// thread that started it.
 pub struct GlobalHotkeyListener {
-    _manager: Option<GlobalHotKeyManager>,
-    pub events: mpsc::Receiver<GlobalHotkeyEvent>,
+    source: Source,
+    pub events: mpsc::Receiver<ListenerEvent>,
+    /// Why some keys of the initial set are not active, if any.
     pub registration: Result<(), String>,
+    /// `portal`, `x11`, `x11-xwayland`, `win32` or `macos-carbon`.
     pub backend: &'static str,
 }
 
 impl GlobalHotkeyListener {
-    /// Register all bindings in `set` using the platform's native listener.
-    pub fn start(set: &BindingSet) -> Self {
-        let (tx, rx) = mpsc::channel();
-        #[cfg(target_os = "macos")]
-        {
-            if let Ok(listener) = macos_tap::try_start(set.clone(), tx.clone()) {
-                return listener;
-            }
-        }
-        let manager = match GlobalHotKeyManager::new() {
-            Ok(m) => m,
-            Err(err) => {
+    /// Binds `set`. On Wayland the desktop's portal is used if there is one; it
+    /// may show a dialog, which `ask_desktop: false` holds back until
+    /// [`Self::configure`]. An X11 grab is the fallback, and only sees keys
+    /// while an XWayland window is focused.
+    pub fn start(set: &BindingSet, ask_desktop: bool) -> Self {
+        let (tx, events) = mpsc::channel();
+        #[cfg(target_os = "linux")]
+        if wayland_session() {
+            if let Some(portal) = crate::portal::Portal::start(set, ask_desktop, tx.clone()) {
                 return Self {
-                    _manager: None,
-                    events: rx,
-                    registration: Err(format!("could not initialize global hotkeys: {err}")),
-                    backend: if wayland_session() {
-                        "x11-xwayland"
-                    } else if cfg!(windows) {
-                        "win32"
-                    } else if cfg!(target_os = "macos") {
-                        "macos-carbon"
-                    } else {
-                        "x11"
-                    },
+                    source: Source::Portal(portal),
+                    events,
+                    registration: Ok(()),
+                    backend: "portal",
                 };
             }
-        };
-        let mut errors = Vec::new();
-        for (_, shortcut) in set.all() {
-            if let Err(err) = manager.register(shortcut.hotkey()) {
-                errors.push(format!("{}: {err}", shortcut.label()));
-            }
         }
-        let lookup = set.clone();
-        let _ = std::thread::Builder::new()
-            .name("starling-hotkeys".into())
-            .spawn(move || {
-                let receiver = GlobalHotKeyEvent::receiver();
-                loop {
-                    if let Ok(ev) = receiver.recv() {
-                        let at = Instant::now();
-                        if let Some(action) = lookup.action_for_id(ev.id) {
-                            let pressed = ev.state == HotKeyState::Pressed;
-                            if tx
-                                .send(GlobalHotkeyEvent {
-                                    action,
-                                    pressed,
-                                    at,
-                                })
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                    } else {
-                        break;
-                    }
-                }
-            });
-        let registration = if errors.is_empty() {
-            Ok(())
+        #[cfg(not(target_os = "linux"))]
+        let _ = ask_desktop;
+        let backend = if cfg!(windows) {
+            "win32"
+        } else if cfg!(target_os = "macos") {
+            "macos-carbon"
+        } else if wayland_session() {
+            "x11-xwayland"
         } else {
-            Err(errors.join("; "))
+            "x11"
+        };
+        let (source, registration) = match GlobalHotKeyManager::new() {
+            Ok(manager) => grab(manager, set, tx),
+            Err(err) => {
+                let reason = format!("could not initialize global hotkeys: {err}");
+                (Source::Unavailable(reason.clone()), Err(reason))
+            }
         };
         Self {
-            _manager: Some(manager),
-            events: rx,
+            source,
+            events,
             registration,
-            backend: if wayland_session() {
-                "x11-xwayland"
-            } else if cfg!(windows) {
-                "win32"
-            } else if cfg!(target_os = "macos") {
-                "macos-carbon"
-            } else {
-                "x11"
-            },
+            backend,
+        }
+    }
+
+    /// Replaces every binding with `set`. New shortcuts are grabbed before old
+    /// ones are released, so on an error the previous bindings keep working.
+    pub fn rebind(&mut self, set: &BindingSet) -> Result<(), String> {
+        let (manager, bindings, granted) = match &mut self.source {
+            Source::Grab {
+                manager,
+                bindings,
+                granted,
+            } => (manager, bindings, granted),
+            #[cfg(target_os = "linux")]
+            Source::Portal(_) => return Err("your desktop manages this shortcut".to_string()),
+            Source::Unavailable(reason) => return Err(reason.clone()),
+        };
+        let wanted: Vec<HotKey> = set.all().iter().map(|(_, s)| s.hotkey()).collect();
+        let mut added = Vec::new();
+        for (_, shortcut) in set.all() {
+            let hotkey = shortcut.hotkey();
+            if granted.contains(&hotkey) {
+                continue;
+            }
+            if let Err(err) = manager.register(hotkey) {
+                for hotkey in added {
+                    let _ = manager.unregister(hotkey);
+                }
+                return Err(refusal(shortcut, &err));
+            }
+            added.push(hotkey);
+        }
+        *bindings.lock().unwrap_or_else(PoisonError::into_inner) = set.clone();
+        for old in granted.iter().filter(|old| !wanted.contains(old)) {
+            if let Err(err) = manager.unregister(*old) {
+                log::warn!("could not release the previous shortcut {old}: {err}");
+            }
+        }
+        *granted = wanted;
+        Ok(())
+    }
+
+    /// Opens the desktop's shortcut dialog, where the desktop owns the keys.
+    /// The outcome arrives as [`ListenerEvent::Desktop`].
+    pub fn configure(&self) -> Result<(), String> {
+        match &self.source {
+            #[cfg(target_os = "linux")]
+            Source::Portal(portal) => portal.configure(),
+            _ => Err("this desktop has no shortcut dialog for apps".to_string()),
         }
     }
 }
 
-/// Escape grab variants covering subsets of `shortcut`'s modifiers.
-pub fn escape_variants(shortcut: &Shortcut) -> Vec<HotKey> {
-    let mut variants = vec![HotKey::new(None, Code::Escape)];
-    let mods = shortcut.modifiers();
-    let parts: Vec<Modifiers> = [
-        Modifiers::CONTROL,
-        Modifiers::SHIFT,
-        Modifiers::ALT,
-        Modifiers::META,
-    ]
-    .into_iter()
-    .filter(|part| mods.contains(*part))
-    .collect();
-    let full = (1u32 << parts.len()) - 1;
-    let mut masks: Vec<u32> = (1..=full).collect();
-    masks.sort_by_key(|mask| std::cmp::Reverse(mask.count_ones()));
-    for mask in masks {
-        let subset = parts
-            .iter()
-            .enumerate()
-            .filter(|(bit, _)| mask & (1 << bit) != 0)
-            .fold(Modifiers::empty(), |acc, (_, part)| acc | *part);
-        variants.push(HotKey::new(Some(subset), Code::Escape));
+fn refusal(shortcut: &Shortcut, err: &global_hotkey::Error) -> String {
+    match err {
+        global_hotkey::Error::AlreadyRegistered(_) => {
+            format!("another app already uses {}", shortcut.label())
+        }
+        err => format!("{}: {err}", shortcut.label()),
     }
-    variants
+}
+
+fn grab(
+    manager: GlobalHotKeyManager,
+    set: &BindingSet,
+    events: mpsc::Sender<ListenerEvent>,
+) -> (Source, Result<(), String>) {
+    let mut errors = Vec::new();
+    let mut granted = Vec::new();
+    for (_, shortcut) in set.all() {
+        match manager.register(shortcut.hotkey()) {
+            Ok(()) => granted.push(shortcut.hotkey()),
+            Err(err) => errors.push(refusal(shortcut, &err)),
+        }
+    }
+    let bindings = Arc::new(Mutex::new(set.clone()));
+    let lookup = bindings.clone();
+    let _ = std::thread::Builder::new()
+        .name("starling-hotkeys".into())
+        .spawn(move || {
+            while let Ok(ev) = GlobalHotKeyEvent::receiver().recv() {
+                let at = Instant::now();
+                let action = lookup
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .action_for_id(ev.id);
+                let Some(action) = action else { continue };
+                let key = GlobalHotkeyEvent {
+                    action,
+                    pressed: ev.state == HotKeyState::Pressed,
+                    at,
+                };
+                if events.send(ListenerEvent::Key(key)).is_err() {
+                    break;
+                }
+            }
+        });
+    let registration = if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    };
+    let source = Source::Grab {
+        manager,
+        bindings,
+        granted,
+    };
+    (source, registration)
 }
 
 fn is_typing_key(code: Code) -> bool {
@@ -458,43 +496,14 @@ fn xkb_keysym(code: Code) -> Option<String> {
     Some(name.to_string())
 }
 
-/// macOS `CGEventTap` listener for reliable hold-to-talk (key-down AND
-/// key-up edges, including modifier chords) when Input Monitoring /
-/// Accessibility permission is granted.
+/// Whether macOS lets Starling observe keys system-wide.
 #[cfg(target_os = "macos")]
-pub mod macos_tap {
-    use super::*;
-
+pub fn has_input_monitoring_access() -> bool {
     #[link(name = "ApplicationServices", kind = "framework")]
     unsafe extern "C" {
         fn CGPreflightListenEventAccess() -> bool;
-        fn AXIsProcessTrusted() -> bool;
     }
-
-    pub fn has_input_monitoring_access() -> bool {
-        unsafe { CGPreflightListenEventAccess() }
-    }
-
-    pub fn has_event_tap_access() -> bool {
-        unsafe { CGPreflightListenEventAccess() || AXIsProcessTrusted() }
-    }
-
-    /// Attempt to start a `CGEventTap` listener. Returns `Err` when
-    /// permission is missing so the caller cleanly falls back to Carbon
-    /// `global-hotkey` and surfaces the missing permission in `system_check`.
-    pub(crate) fn try_start(
-        _set: BindingSet,
-        _tx: mpsc::Sender<GlobalHotkeyEvent>,
-    ) -> Result<GlobalHotkeyListener, String> {
-        if !has_event_tap_access() {
-            return Err("macOS Input Monitoring / Accessibility permission not granted".to_string());
-        }
-        // Full CFRunLoopSource event-tap callback wiring is intentionally
-        // deferred behind this verified permission gate; fall back to
-        // Carbon global-hotkey until the dedicated run-loop integration is
-        // exercised on macOS hardware.
-        Err("CGEventTap run-loop bridge deferred to macOS hardware pass; using Carbon fallback".to_string())
-    }
+    unsafe { CGPreflightListenEventAccess() }
 }
 
 #[cfg(test)]
@@ -508,6 +517,14 @@ mod tests {
         assert!(Shortcut::parse("Escape").is_err());
         assert!(Shortcut::parse("A").is_err());
         assert!(Shortcut::parse("F9").is_ok());
+        // The desktop UI records DOM `KeyboardEvent.code` names.
+        assert_eq!(
+            Shortcut::parse("Ctrl+Alt+Super+KeyD").unwrap().id(),
+            Shortcut::parse("Ctrl+Alt+Super+D").unwrap().id()
+        );
+        for code in ["Digit1", "Backquote", "ArrowUp", "NumpadAdd"] {
+            Shortcut::parse(&format!("Ctrl+{code}")).unwrap();
+        }
     }
 
     #[test]
@@ -521,17 +538,5 @@ mod tests {
         set.add(BindingAction::PasteLast, Shortcut::parse("Ctrl+Shift+V").unwrap())
             .unwrap();
         assert_eq!(set.all().len(), 2);
-    }
-
-    #[test]
-    fn source_gate_drops_duplicate_press_when_portal_bound() {
-        let mut gate = SourceGate::default();
-        let t = Instant::now();
-        assert!(!gate.admit(GlobalEvent::Pressed(t), true));
-        assert!(gate.admit(GlobalEvent::Pressed(t), false));
-        // Even if the portal binds mid-hold, the matching release passes through.
-        assert!(gate.admit(GlobalEvent::Released(t), true));
-        assert!(!gate.admit(GlobalEvent::Released(t), true));
-        assert!(gate.admit(GlobalEvent::Escape(t), true));
     }
 }

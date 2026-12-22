@@ -32,7 +32,8 @@ under `resources/`, or `Contents/Resources` on macOS).
    on Linux, `shasum -a 256 -c` on macOS).
 2. Extract the archive and launch Starling. Electron starts `starlingd`
    automatically; closing the last window exits Electron while dictation and
-   the floating pill continue in `starlingd`.
+   the floating pill continue in `starlingd`. To stop everything, choose
+   **Quit** from the tray icon (Windows, and Linux desktops with tray support).
 3. Open **Models** to download or register **Cohere Transcribe 2.0-nano**
    (450M) or **Cohere Transcribe 2.0** (2B), then test capture in
    **Quick setup** or **Scratchpad**.
@@ -44,6 +45,10 @@ PipeWire/PulseAudio, and these system libraries:
 sudo apt install libasound2t64 libxcb1 libxkbcommon0 libxkbcommon-x11-0 \
   libwayland-client0 libvulkan1 libfontconfig1
 ```
+
+The app asks GitHub whether a newer nightly exists and shows a link when there
+is one. It installs nothing itself. Set `STARLING_UPDATE_CHECK=0` to turn the
+check off.
 
 Windows and macOS nightlies are unsigned and not notarized, so the OS may show
 a security prompt on first launch.

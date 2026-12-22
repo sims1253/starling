@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -37,7 +37,15 @@ test(
       lastDictationAvailable: false,
       pillPlacement: 'headless',
       pillPlacementReason: null,
-      shortcutBackend: 'x11',
+      shortcutBackend: 'portal',
+      hotkey: '',
+      hotkeyError: 'No key is assigned yet.',
+      inputDevice: null,
+      audioExportDir: null,
+      language: 'en',
+      audioRetentionDays: null,
+      startAtLogin: false,
+      toggleCommand: '/opt/starling --toggle',
       a11yBackend: 'Orca',
       a11yAvailable: true,
       audioAttached: true,
@@ -61,6 +69,10 @@ test(
       active: true,
       loaded: false,
       downloadAvailable: false,
+      sizeBytes: null,
+      diskBytes: 1_800_000_000,
+      languages: ['de', 'en'],
+      recommended: false,
     }
     const catalog = [
       model,
@@ -77,13 +89,16 @@ test(
     const take = {
       id: 'abc',
       createdUtc: '2026-01-02T03:04:05Z',
-      durationMs: 1000,
+      durationMs: 7000,
       status: 'complete',
       audioFormat: 'flac',
       rawText: 'first draft',
       problems: [],
+      peaks: Array.from({ length: 48 }, (_, i) => (i % 5) / 50),
       versions: [version],
     }
+    const wav = join(dir, 'take.wav')
+    let deleted = false
     let subscriber,
       attempts = 0
     const push = (...events) =>
@@ -132,19 +147,40 @@ test(
             assert.ok(command.offset < 3)
             return reply({
               type: 'history',
-              total: 3,
+              total: deleted ? 0 : 3,
               offset: command.offset,
-              takes: [
-                command.offset === 0
-                  ? take
-                  : {
-                      ...take,
-                      id: String(command.offset),
-                      rawText: 'Older take ' + command.offset,
-                      versions: [],
-                    },
-              ],
+              takes: deleted
+                ? []
+                : [
+                    command.offset === 0
+                      ? take
+                      : {
+                          ...take,
+                          id: String(command.offset),
+                          rawText: 'Older take ' + command.offset,
+                          versions: [],
+                        },
+                  ],
             })
+          case 'configure_hotkey':
+            update({ hotkey: 'Meta+D', hotkeyError: null })
+            return reply({ type: 'status', status })
+          case 'get_take_audio':
+            assert.equal(command.captureId, take.id)
+            copyFileSync('../../tests/fixtures/2086-149220-0033.wav', wav)
+            return reply({ type: 'take_audio', path: wav })
+          case 'delete_take':
+            deleted = true
+            push({ type: 'history_updated', captureId: take.id, action: 'deleted' })
+            return reply({ type: 'ack', ok: true, message: 'deleted take' })
+          case 'set_language':
+            update({ language: command.language })
+            return reply({ type: 'status', status })
+          case 'set_audio_retention':
+            update({ audioRetentionDays: command.days })
+            return reply({ type: 'status', status })
+          case 'list_input_devices':
+            return reply({ type: 'input_devices', devices: [] })
           case 'reprocess_take':
             assert.deepEqual(command, {
               type: 'reprocess_take',
@@ -222,6 +258,17 @@ test(
       await page.locator('.transcript').filter({ hasText: 'Revised draft.' }).waitFor()
       await click('Raw')
       assert.equal(await page.locator('.transcript').innerText(), 'first draft')
+      await click('Play')
+      await page.waitForFunction(() => document.querySelector('audio').currentTime > 0.2)
+      assert.ok(!existsSync(wav), 'the temporary recording must not stay behind')
+      await click('Pause')
+      const slider = page.getByRole('slider')
+      await slider.fill('5')
+      await page.waitForFunction(() => {
+        const audio = document.querySelector('audio')
+        return audio.currentTime === 5 && !audio.seeking && audio.readyState >= 2
+      })
+      assert.equal(await slider.inputValue(), '5')
       await page.evaluate(axe.source)
       assert.deepEqual(
         await page.evaluate(async () => (await window.axe.run(document)).violations.map((v) => v.id)),
@@ -234,9 +281,41 @@ test(
       await click('Load')
       await page.getByText('cubecl-vulkan').waitFor()
       await page.getByRole('button', { name: 'Unload' }).waitFor()
+      // The desktop owns the shortcut on Wayland, so there is no recorder.
+      await page.getByText('installed · 1.8 GB on disk · selected').waitFor()
+      await click('Settings')
+      const answer = (response) =>
+        app.evaluate(({ dialog }, response) => {
+          dialog.showMessageBox = async () => ({ response })
+        }, response)
+      const retention = page.getByLabel('Delete audio from History')
+      await answer(0)
+      await retention.selectOption('30')
+      await page.locator('.notice').filter({ hasText: 'Nothing was deleted.' }).waitFor()
+      assert.equal(status.audioRetentionDays, null)
+      await answer(1)
+      await retention.selectOption('90')
+      await page.locator('.notice').filter({ hasText: 'Recording cleanup updated.' }).waitFor()
+      assert.equal(status.audioRetentionDays, 90)
+      const spoken = page.getByLabel('I speak')
+      assert.deepEqual(await spoken.locator('option').allInnerTexts(), [
+        'Detect automatically',
+        'English',
+        'German',
+      ])
+      await spoken.selectOption('de')
+      await page.locator('.notice').filter({ hasText: 'Language updated.' }).waitFor()
+      assert.equal(status.language, 'de')
+      push({ type: 'error', code: 'microphone_silent', message: 'No sound at all.' })
+      await page.getByRole('alert').filter({ hasText: 'No sound at all.' }).waitFor()
+      await page.getByText('Not active. No key is assigned yet.').waitFor()
+      await click('Set up shortcut')
+      await page.locator('kbd').filter({ hasText: 'Meta + D' }).waitFor()
+      await page.getByRole('button', { name: 'Change shortcut', exact: true }).waitFor()
       await click('Scratchpad')
       await page.getByLabel('Stable draft').fill('Before')
       await click('Start recording')
+      await page.getByRole('alert').waitFor({ state: 'detached' })
       await page.locator('.live-tail').filter({ hasText: 'Ça va' }).waitFor({ state: 'attached' })
       await click('Stop and keep')
       await page.waitForFunction(() => document.querySelector('.draft').value === 'Before Ça va ?')
@@ -246,8 +325,14 @@ test(
       await page.getByText('Ça va ?', { exact: true }).waitFor()
       assert.equal((await page.evaluate(() => window.starling.snapshot())).draft.value, 'Before Ça va ?')
       assert.equal(attempts, 2)
+      await click('History')
+      await click('Delete recording')
+      await page.getByRole('heading', { name: 'No dictations yet' }).waitFor()
+      const quit = once(app.process(), 'exit')
+      push({ type: 'quitting' })
+      assert.equal((await quit)[0], 0)
     } finally {
-      await app.close()
+      if (app.process().exitCode === null) await app.close()
     }
   },
 )

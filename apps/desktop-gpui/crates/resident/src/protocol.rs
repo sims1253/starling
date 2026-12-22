@@ -81,6 +81,41 @@ impl CleanupTier {
     }
 }
 
+/// How faithfully the model writes down what was said.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum DictationMode {
+    /// Every word, including fillers and false starts.
+    #[default]
+    Direct,
+    /// Without fillers and false starts.
+    Clean,
+}
+
+impl DictationMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DictationMode::Direct => "Direct",
+            DictationMode::Clean => "Clean",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "direct" => Some(DictationMode::Direct),
+            "clean" => Some(DictationMode::Clean),
+            _ => None,
+        }
+    }
+
+    /// The other mode, for the shortcut that switches between them.
+    pub fn toggled(self) -> Self {
+        match self {
+            DictationMode::Direct => DictationMode::Clean,
+            DictationMode::Clean => DictationMode::Direct,
+        }
+    }
+}
+
 /// Target for staged (non-delivering) recordings triggered from the desktop UI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -125,13 +160,27 @@ pub struct ModelInfoDto {
     pub label: String,
     pub family: String,
     pub note: String,
+    /// Size of the download.
     pub size_bytes: Option<u64>,
+    /// What the installed model occupies, including the engine's GPU cache.
+    pub disk_bytes: Option<u64>,
+    /// Languages this model can be told to expect.
+    pub languages: Vec<String>,
     pub recommended: bool,
     pub download_available: bool,
     pub installed_path: Option<String>,
     pub install: ModelInstallDto,
     pub active: bool,
     pub loaded: bool,
+}
+
+/// A microphone returned by `list_input_devices`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct InputDeviceDto {
+    /// Value for `set_input_device`.
+    pub id: String,
+    pub label: String,
 }
 
 /// One persisted version (Raw / Polish / Enhanced / re-process) of a take.
@@ -172,7 +221,7 @@ pub struct DaemonStatus {
     pub phase: DaemonPhase,
     pub active_take: Option<u64>,
     pub elapsed_ms: u64,
-    pub mode: String,
+    pub mode: DictationMode,
     pub last_dictation_available: bool,
     pub live_preview: String,
     pub stable_words: usize,
@@ -185,6 +234,25 @@ pub struct DaemonStatus {
     #[serde(default = "default_pill_theme")]
     pub pill_theme: String,
     pub shortcut_backend: String,
+    /// Global dictation shortcut (e.g. `"Ctrl+Shift+Space"`). With the `portal`
+    /// backend it is the desktop's wording, and empty when not known.
+    pub hotkey: String,
+    /// Why the shortcut is not active, when it is not.
+    pub hotkey_error: Option<String>,
+    /// Preferred microphone id; `None` follows the system default.
+    pub input_device: Option<String>,
+    /// Folder that receives a WAV copy of every take kept in history.
+    pub audio_export_dir: Option<String>,
+    /// Spoken language (e.g. `"en"`); `None` lets the model detect it.
+    pub language: Option<String>,
+    /// Days until a recording's audio is deleted; `None` keeps it. The
+    /// transcript always stays.
+    pub audio_retention_days: Option<u32>,
+    /// Whether `starlingd` starts when the user logs in.
+    pub start_at_login: bool,
+    /// Shell command that toggles dictation, for desktops where Starling
+    /// cannot register the shortcut itself.
+    pub toggle_command: String,
     pub a11y_backend: String,
     pub a11y_available: bool,
     pub allow_unverified: bool,
@@ -253,14 +321,31 @@ pub enum ResidentCommand {
     Stop,
     Cancel,
     PasteLast,
-    SetMode { mode: String },
+    SetMode { mode: DictationMode },
     SetPill { enabled: bool, theme: String },
     SetCleanupTier { tier: CleanupTier },
+    SetHotkey { hotkey: String },
+    /// Opens the desktop's shortcut dialog, when `shortcutBackend` is `portal`.
+    ConfigureHotkey,
+    /// `None` follows the system default input.
+    SetInputDevice { device: Option<String> },
+    ListInputDevices,
+    /// `None` stops exporting.
+    SetAudioExportDir { path: Option<String> },
+    /// `None` detects the language. Otherwise one of `ModelInfoDto::languages`.
+    SetLanguage { language: Option<String> },
+    /// `None` keeps recordings until they are deleted by hand.
+    SetAudioRetention { days: Option<u32> },
+    SetStartAtLogin { enabled: bool },
     GetDictionary,
     SetDictionary { entries: Vec<DictionaryEntryDto> },
     ListModels,
     SelectModel { model_id: String, backend: Option<String> },
+    /// Registers a local checkpoint, or without `source_path` downloads the
+    /// pinned one in the background and reports through `model_status`.
     InstallModel { model_id: String, source_path: Option<String> },
+    /// Stops a download, keeping what arrived for the next `install_model`.
+    CancelDownload { model_id: String },
     DeleteModel { model_id: String },
     LoadModel,
     UnloadModel,
@@ -269,10 +354,13 @@ pub enum ResidentCommand {
     ReprocessTake {
         capture_id: String,
         model_id: Option<String>,
-        mode: Option<String>,
+        mode: Option<DictationMode>,
         tier: Option<CleanupTier>,
     },
     DeleteTake { capture_id: String },
+    /// Writes a take's audio to a temporary WAV that the caller reads and then
+    /// removes. The next request may remove it too.
+    GetTakeAudio { capture_id: String },
     Status,
     SystemCheck,
     Subscribe,
@@ -384,7 +472,7 @@ pub enum ResidentEvent {
         app: Option<ActiveAppDto>,
     },
     ModeChanged {
-        mode: String,
+        mode: DictationMode,
     },
     Announcement {
         message: String,
@@ -410,7 +498,7 @@ pub enum ResidentEvent {
         tier_used: CleanupTier,
         fallback_reason: Option<String>,
         model_id: Option<String>,
-        mode: String,
+        mode: DictationMode,
         backend: String,
     },
     DictionaryChanged {
@@ -438,6 +526,8 @@ pub enum ResidentEvent {
         used_tier: CleanupTier,
         fallback_reason: Option<String>,
     },
+    /// The user quit Starling from the tray, so windows should close too.
+    Quitting,
     Error {
         code: String,
         message: String,
@@ -476,6 +566,9 @@ pub enum ResidentReply {
     Dictionary {
         entries: Vec<DictionaryEntryDto>,
     },
+    InputDevices {
+        devices: Vec<InputDeviceDto>,
+    },
     Models {
         models: Vec<ModelInfoDto>,
         active_model_id: Option<String>,
@@ -490,6 +583,9 @@ pub enum ResidentReply {
     },
     Take {
         take: HistoryTakeDto,
+    },
+    TakeAudio {
+        path: String,
     },
     Reprocessed {
         take: HistoryTakeDto,

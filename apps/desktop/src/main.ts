@@ -5,8 +5,13 @@ import { Cause, Effect, Fiber, Schema, Scope } from 'effect'
 import { makeResident } from './resident.ts'
 import { Intent, type Snapshot } from './protocol.ts'
 import { makeMock } from './mock.ts'
+import { registerPlayback, servePlayback } from './playback.ts'
 
 app.on('window-all-closed', () => app.quit())
+const mock = process.argv.includes('--mock') || process.env.STARLING_MOCK === '1'
+// starlingd's tray opens the app by starting it again.
+if (!mock && !app.requestSingleInstanceLock()) app.exit()
+registerPlayback()
 const page = join(__dirname, 'index.html')
 const url = pathToFileURL(page).href
 const lifetime = Effect.scoped(
@@ -27,6 +32,10 @@ const lifetime = Effect.scoped(
       },
     })
     const contents = window.webContents
+    app.on('second-instance', () => {
+      if (window.isMinimized()) window.restore()
+      window.focus()
+    })
     contents.setWindowOpenHandler(() => ({ action: 'deny' }))
     contents.on('will-navigate', (event) => event.preventDefault())
     session.defaultSession.setPermissionCheckHandler(
@@ -50,10 +59,9 @@ const lifetime = Effect.scoped(
     const publish = (snapshot: Snapshot) => {
       if (!contents.isDestroyed()) contents.send('desktop:projection', snapshot)
     }
-    const daemon =
-      process.argv.includes('--mock') || process.env.STARLING_MOCK === '1'
-        ? makeMock(yield* Scope.Scope, publish, process.argv.includes('--slow-cleanup'))
-        : yield* makeResident(window, publish)
+    const resident = mock ? null : yield* makeResident(window, publish)
+    if (resident) servePlayback(resident.audio)
+    const daemon = resident ?? makeMock(yield* Scope.Scope, publish, process.argv.includes('--slow-cleanup'))
     function verify(e: IpcMainInvokeEvent) {
       if (e.sender !== contents || e.senderFrame !== contents.mainFrame || e.senderFrame.url !== url)
         throw new Error('Untrusted frame')

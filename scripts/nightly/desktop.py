@@ -1,5 +1,6 @@
 """Pack the installed Electron runtime, bundled UI and resident release binaries."""
 import json
+import os
 from pathlib import Path
 import platform
 import plistlib
@@ -94,9 +95,11 @@ def assemble(staging: Path, binaries: Path) -> Path:
         if not (UI / "dist" / name).is_file():
             raise FileNotFoundError(name)
     shutil.copytree(UI / "dist", app / "dist")
-    (app / "package.json").write_text(json.dumps({
-        "name": "starling", "productName": "Starling", "version": package["version"], "main": package["main"],
-    }))
+    manifest = {"name": "starling", "productName": "Starling", "version": package["version"], "main": package["main"]}
+    # Lets a published nightly find newer ones: release.py puts this in their tags.
+    if os.environ.get("GITHUB_WORKFLOW") == "Nightly apps":
+        manifest["nightly"] = int(os.environ["GITHUB_RUN_ID"])
+    (app / "package.json").write_text(json.dumps(manifest))
     # starling-pill and starling-engine are linked into starlingd. Electron
     # looks up the daemon immediately below process.resourcesPath.
     for name in ("starlingd", "starling"):

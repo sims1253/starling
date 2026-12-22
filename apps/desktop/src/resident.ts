@@ -1,14 +1,17 @@
-import { dialog, type BrowserWindow } from 'electron'
+import { readFile, rm } from 'node:fs/promises'
+import { app, dialog, shell, type BrowserWindow, type MessageBoxOptions } from 'electron'
 import { Effect, Schedule } from 'effect'
 import { editor, parseDictionary } from './draft.ts'
 import type { Intent, Snapshot } from './protocol.ts'
 import { endpoint, exchange, launch, ResidentError } from './transport.ts'
+import { findUpdate, releasePage } from './update.ts'
 import type { Command, Event, Resident, Status } from './wire.ts'
 
 const empty: Resident = {
   status: null,
   report: null,
   models: [],
+  devices: null,
   history: [],
   offset: 0,
   total: 0,
@@ -17,6 +20,14 @@ const empty: Resident = {
   level: 0,
 }
 const pageSize = 10
+const saved: Partial<Record<Command['type'], string>> = {
+  set_hotkey: 'Shortcut updated.',
+  set_input_device: 'Microphone updated. The next recording uses it.',
+  set_audio_export_dir: 'Recording copies updated.',
+  set_language: 'Language updated. The next recording uses it.',
+  set_audio_retention: 'Recording cleanup updated.',
+  set_start_at_login: 'Startup updated.',
+}
 function problem(error: ResidentError) {
   return { code: error.code, message: error.message }
 }
@@ -45,6 +56,7 @@ export const makeResident = Effect.fn(function* (
       compositor: '',
       portal: '',
       paste: '',
+      update: null,
     },
     publish,
   )
@@ -56,8 +68,14 @@ export const makeResident = Effect.fn(function* (
     const previous = current().status
     if (previous && (previous.modelLoaded !== s.modelLoaded || previous.activeModelId !== s.activeModelId))
       refresh({ type: 'list_models' })
+    // The last take's failure says nothing about a new one.
+    const started = s.activeTake !== null && s.activeTake !== previous?.activeTake
     project(
-      { ...(fresh ? empty : {}), status: s, level: s.activeTake === null ? 0 : current().level },
+      {
+        ...(fresh ? empty : started ? { error: null } : {}),
+        status: s,
+        level: s.activeTake === null ? 0 : current().level,
+      },
       {
         recording: s.stagedTarget ?? null,
         tail: s.livePreview,
@@ -76,9 +94,15 @@ export const makeResident = Effect.fn(function* (
     const { signal } = session
     const history = command.type === 'list_history' && ++historyRead
     const models =
-      ['list_models', 'load_model', 'unload_model', 'install_model', 'delete_model', 'select_model'].includes(
-        command.type,
-      ) && ++modelRead
+      [
+        'list_models',
+        'load_model',
+        'unload_model',
+        'install_model',
+        'cancel_download',
+        'delete_model',
+        'select_model',
+      ].includes(command.type) && ++modelRead
     const dictionary =
       (command.type === 'get_dictionary' || command.type === 'set_dictionary') && ++dictionaryRead
     const reply = await exchange(path, signal, command)
@@ -103,11 +127,14 @@ export const makeResident = Effect.fn(function* (
       case 'models':
         if (models === modelRead) project({ models: reply.models })
         return ''
+      case 'input_devices':
+        project({ devices: reply.devices })
+        return ''
       case 'reprocessed':
         refreshHistory()
         return reply.fallbackReason ?? 'New version ready.'
       case 'status':
-        return ''
+        return saved[command.type] ?? ''
       default:
         throw new ResidentError('unexpected_reply', 'Unexpected response from starlingd.')
     }
@@ -149,9 +176,15 @@ export const makeResident = Effect.fn(function* (
       case 'dictionary_changed':
         dictionaryRead++
         return change({ words: e.entries })
-      case 'model_status':
+      case 'model_status': {
         modelRead++
-        if (!current().models.length) refresh({ type: 'list_models' })
+        const model = current().models.find((m) => m.id === e.modelId)
+        if (model?.install.state === 'downloading' && e.install.state === 'installed')
+          project({ announcement: model.label + ' downloaded.' })
+        // Only the list knows how much disk space the model now takes.
+        const changed = model && model.install.state !== e.install.state
+        const installed = [model?.install.state, e.install.state].includes('installed')
+        if (!model || (changed && installed)) refresh({ type: 'list_models' })
         return project({
           status: { ...s, engineBackend: e.backend, engineDevice: e.device },
           models: current().models.map((m) =>
@@ -162,11 +195,14 @@ export const makeResident = Effect.fn(function* (
                 : m,
           ),
         })
+      }
       case 'cleanup_result':
         if (e.fallbackReason) project({ announcement: e.fallbackReason })
         return
       case 'history_updated':
         return refreshHistory()
+      case 'quitting':
+        return app.quit()
       case 'final_transcript': {
         if (!e.stagedTarget) return
         if (e.fallbackReason) project({ announcement: e.fallbackReason })
@@ -245,13 +281,36 @@ export const makeResident = Effect.fn(function* (
     Effect.retry({ schedule: Schedule.spaced(750) }),
   )
   yield* Effect.forkScoped(connect)
+  yield* Effect.tryPromise((signal) => findUpdate(app.getAppPath(), signal)).pipe(
+    Effect.tap((update) => Effect.sync(() => update && change({ update }))),
+    Effect.ignore,
+    Effect.forkScoped,
+  )
+
+  /** A recording as WAV, taking over the temporary file starlingd writes. */
+  async function audio(captureId: string) {
+    const reply = await exchange(path, session.signal, { type: 'get_take_audio', captureId })
+    if (reply.type !== 'take_audio')
+      throw new ResidentError('unexpected_reply', 'Unexpected response from starlingd.')
+    const wav = await readFile(reply.path)
+    await rm(reply.path, { force: true })
+    return wav
+  }
 
   function command(intent: Intent, s: Status): Command | string {
     switch (intent._tag) {
       case 'Check':
         return { type: 'system_check' }
-      case 'SaveMode':
-        return { type: 'set_mode', mode: intent.mode.name }
+      case 'Dictation':
+        return { type: 'set_mode', mode: intent.mode }
+      case 'Language':
+        return { type: 'set_language', language: intent.language }
+      case 'Retention':
+        return { type: 'set_audio_retention', days: intent.days }
+      case 'StartAtLogin':
+        return { type: 'set_start_at_login', enabled: intent.enabled }
+      case 'DeleteTake':
+        return { type: 'delete_take', captureId: intent.captureId }
       case 'PasteLast':
         return { type: 'paste_last' }
       case 'Start':
@@ -265,6 +324,16 @@ export const makeResident = Effect.fn(function* (
         return { type: 'set_pill', enabled: intent.enabled, theme: intent.theme }
       case 'Cleanup':
         return { type: 'set_cleanup_tier', tier: intent.tier }
+      case 'Hotkey':
+        return { type: 'set_hotkey', hotkey: intent.hotkey }
+      case 'DesktopHotkey':
+        return { type: 'configure_hotkey' }
+      case 'Microphone':
+        return { type: 'set_input_device', device: intent.device }
+      case 'Microphones':
+        return { type: 'list_input_devices' }
+      case 'ExportFolder':
+        return { type: 'set_audio_export_dir', path: null }
       case 'Import': {
         const entries = parseDictionary(intent.json)
         return typeof entries === 'string' ? entries : { type: 'set_dictionary', entries }
@@ -293,6 +362,40 @@ export const makeResident = Effect.fn(function* (
         return 'Command unavailable.'
     }
   }
+  /** What the user has to agree to before `command` destroys something. */
+  function warning(command: Command, s: Status): MessageBoxOptions | null {
+    const warn = (message: string, detail: string, action: string) => ({
+      type: 'warning' as const,
+      message,
+      detail,
+      buttons: ['Cancel', action],
+      defaultId: 0,
+      cancelId: 0,
+    })
+    switch (command.type) {
+      case 'delete_model':
+        return warn(
+          'Remove ' + command.modelId + '?',
+          'Starling deletes its files for this model, including the GPU cache.',
+          'Remove',
+        )
+      case 'delete_take':
+        return warn('Delete this recording?', 'Its audio and every version of its text go with it.', 'Delete')
+      case 'set_audio_retention': {
+        const { days } = command
+        // Keeping audio for longer deletes nothing.
+        if (days === null || (s.audioRetentionDays !== null && days >= s.audioRetentionDays)) return null
+        return warn(
+          `Delete the audio of recordings older than ${days} days?`,
+          'This starts now and continues every day. The text stays, but those recordings can no longer be ' +
+            'played or processed again.',
+          'Delete old audio',
+        )
+      }
+      default:
+        return null
+    }
+  }
   const send = Effect.fn(function* (intent: Intent) {
     switch (intent._tag) {
       case 'Edit':
@@ -301,6 +404,11 @@ export const makeResident = Effect.fn(function* (
       case 'Clean':
       case 'Deliver':
         return yield* edit(intent)
+      case 'OpenUpdate': {
+        const { update } = snapshot()
+        if (update) void shell.openExternal(releasePage(update))
+        return ''
+      }
     }
     const s = current().status
     if (!s) return 'Waiting for starlingd.'
@@ -319,22 +427,24 @@ export const makeResident = Effect.fn(function* (
           owner.signal.throwIfAborted()
           return request({ ...cmd, sourcePath: picked.filePaths[0] })
         }
-        if (cmd.type === 'delete_model') {
-          const confirm = await dialog.showMessageBox(window, {
-            type: 'warning',
-            message: 'Remove ' + cmd.modelId + '?',
-            detail: 'Starling will delete managed files for this model.',
-            buttons: ['Cancel', 'Remove'],
-            defaultId: 0,
-            cancelId: 0,
+        if (intent._tag === 'ExportFolder' && intent.enabled) {
+          const picked = await dialog.showOpenDialog(window, {
+            title: 'Choose a folder for recording copies',
+            ...(s.audioExportDir ? { defaultPath: s.audioExportDir } : {}),
+            properties: ['openDirectory', 'createDirectory'],
           })
-          if (confirm.response !== 1) return 'Removal cancelled.'
+          if (picked.canceled || !picked.filePaths[0]) return 'Folder unchanged.'
+          owner.signal.throwIfAborted()
+          return request({ type: 'set_audio_export_dir', path: picked.filePaths[0] })
         }
+        const confirm = warning(cmd, s)
+        if (confirm && (await dialog.showMessageBox(window, confirm)).response !== 1)
+          return 'Nothing was deleted.'
         owner.signal.throwIfAborted()
         return request(cmd)
       },
       catch: ResidentError.from,
     }).pipe(Effect.catch((error) => Effect.succeed({ notice: error.message, error: problem(error) })))
   })
-  return { snapshot, send }
+  return { snapshot, send, audio }
 })

@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use starling_dictation::microphone::{list_input_devices, SignalLevel};
+use starling_dictation::microphone::{list_input_choices, SignalLevel};
 use starling_dictation::recorder::{start_capture, CaptureRequest};
 
 fn main() {
@@ -14,12 +14,11 @@ fn main() {
     let preferred = args.get(1).filter(|arg| arg.as_str() != "-").cloned();
     let seconds: f64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(1.5);
 
-    match list_input_devices() {
+    match list_input_choices() {
         Ok(devices) => {
             println!("devices: {}", devices.len());
             for device in &devices {
-                let marker = if device.is_default { " (default)" } else { "" };
-                println!("  - {}{marker}", device.name);
+                println!("  - {} [{}]", device.label, device.id);
             }
         }
         Err(err) => println!("listing failed: {err}"),

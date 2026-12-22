@@ -8,7 +8,7 @@
 //! - Linux: `getsockopt(SOL_SOCKET, SO_PEERCRED)` on the accepted stream
 //!   returns `struct ucred { pid, uid, gid }` **as filled in by the
 //!   kernel at connect time** — the peer cannot lie about its uid.
-//! - macOS: `getsockopt(SOL_SOCKET, LOCAL_PEERCRED)` returns
+//! - macOS: `getsockopt(SOL_LOCAL, LOCAL_PEERCRED)` returns
 //!   `struct xucred { cr_uid, … }` (the peer's effective uid) and
 //!   `LOCAL_PEERPID` the peer's pid.
 //!
@@ -40,20 +40,14 @@ use crate::auth::PeerCredentials;
 /// umask, which is process-global and not safely flippable here.)
 pub fn listen(path: &Path) -> io::Result<Box<dyn TransportListener>> {
     let directory = path.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "starling-runtime.sock".to_string());
     static ATTEMPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut listener = None;
     let mut temp = None;
     for _ in 0..8 {
         let attempt = ATTEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let candidate = directory.join(format!(
-            "{file_name}.{}.{}.tmp",
-            std::process::id(),
-            attempt
-        ));
+        // Short, because socket paths are capped (104 bytes on macOS, whose
+        // temporary directory alone takes half): `path` must be the longer one.
+        let candidate = directory.join(format!(".{}.{attempt}", std::process::id()));
         match UnixListener::bind(&candidate) {
             Ok(bound) => {
                 if let Err(err) =
@@ -156,6 +150,8 @@ pub struct UdsListener {
 impl TransportListener for UdsListener {
     fn accept(&self) -> io::Result<Box<dyn TransportConn>> {
         let (stream, _peer_addr) = self.listener.accept()?;
+        // BSD and macOS hand the listener's non-blocking mode to the stream.
+        stream.set_nonblocking(false)?;
         // Readers run with a poll timeout so a connection the host has
         // decided to abandon (slow consumer, shutdown) never parks a
         // thread forever on a peer that will not speak or go away.
@@ -207,14 +203,15 @@ impl UdsConn {
         {
             // LOCAL_PEERCRED: struct xucred's cr_uid is the peer's
             // effective uid at connect time (the check is the uid; the
-            // pid via LOCAL_PEERPID is diagnostics).
+            // pid via LOCAL_PEERPID is diagnostics). At SOL_SOCKET the same
+            // number means SO_DEBUG, which reads back as uid 0.
             let mut xucred: libc::xucred = unsafe { std::mem::zeroed() };
             let mut len = std::mem::size_of::<libc::xucred>() as libc::socklen_t;
             // SAFETY: as above; xucred is a plain repr(C) struct.
             let result = unsafe {
                 libc::getsockopt(
                     stream.as_raw_fd(),
-                    libc::SOL_SOCKET,
+                    libc::SOL_LOCAL,
                     libc::LOCAL_PEERCRED,
                     &mut xucred as *mut libc::xucred as *mut libc::c_void,
                     &mut len,
@@ -230,7 +227,7 @@ impl UdsConn {
             if unsafe {
                 libc::getsockopt(
                     stream.as_raw_fd(),
-                    libc::SOL_SOCKET,
+                    libc::SOL_LOCAL,
                     libc::LOCAL_PEERPID,
                     &mut peer_pid as *mut libc::pid_t as *mut libc::c_void,
                     &mut plen,
@@ -299,6 +296,17 @@ impl Write for UdsConn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_near_the_socket_length_limit_can_be_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        // One byte under the limit of macOS, the lowest of the supported systems.
+        let name = 103 - dir.path().as_os_str().len() - 1;
+        let path = dir.path().join("s".repeat(name));
+        let _listener = listen(&path).unwrap();
+        assert!(matches!(probe(&path), Probe::Live));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn a_socket_file_without_permissions_probes_unknown_not_dead() {

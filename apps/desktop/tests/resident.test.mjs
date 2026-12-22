@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -34,6 +34,8 @@ test(
       STARLING_AUTOSTART: '0',
       STARLING_SOCKET: socket,
       XDG_DATA_HOME: dir,
+      // Start at login must not reach the account running this test.
+      XDG_CONFIG_HOME: dir,
     }
     const cli = (...args) =>
       execFileSync(bin, ['--socket', socket, ...args], { env, encoding: 'utf8', timeout: 6000 })
@@ -52,6 +54,7 @@ test(
           '--data-dir',
           dir,
           '--no-hotkeys',
+          '--no-tray',
         ],
         { env },
       )
@@ -78,7 +81,7 @@ test(
       await stop()
       rmSync(dir, { recursive: true, force: true })
     })
-    await start('Initial')
+    await start('direct')
     const app = await _electron.launch({
       args: ['.', '--ozone-platform=x11', '--user-data-dir=' + join(dir, 'electron')],
       env,
@@ -100,6 +103,7 @@ test(
         'Modes',
         'Dictionary',
         'Models',
+        'Settings',
         'Diagnostics',
         'Quick setup',
       ]) {
@@ -124,9 +128,54 @@ test(
       await button('Models').click()
       await wait('Cohere 2.0-nano 450M')
       await wait('Cohere 2.0 2B')
-      await button('Diagnostics').click()
+      await button('Settings').click()
+      const change = page.getByRole('button', { name: /Change shortcut|Press the new shortcut/ })
+      await change.click()
+      await page.keyboard.press('Escape')
+      await button('Change shortcut').waitFor()
+      assert.equal(status().hotkey, 'Ctrl+Shift+Space')
+      await change.focus()
+      await page.keyboard.press('Enter')
+      await button('Press the new shortcut…').waitFor()
+      await page.keyboard.press('Control+Alt+Space')
+      await page.locator('kbd').filter({ hasText: 'Ctrl + Alt + Space' }).waitFor()
+      await button('Change shortcut').waitFor()
+      assert.equal(status().hotkey, 'Ctrl+Alt+Space')
+      const invalid = await page.evaluate(() => window.starling.send({ _tag: 'Hotkey', hotkey: 'KeyA' }))
+      assert.equal(invalid.error.code, 'invalid_hotkey')
+      await page.evaluate(() => window.starling.send({ _tag: 'Microphone', device: 'unplugged' }))
+      await page.getByText('Starling uses the system default until this microphone is back.').waitFor()
+      await page.getByLabel('Record from').selectOption({ label: 'System default' })
+      await wait('Microphone updated. The next recording uses it.')
+      assert.equal(status().inputDevice, null)
+      await app.evaluate(({ dialog }, dir) => {
+        dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [dir] })
+      }, dir)
+      await button('Choose folder').click()
+      await wait(dir)
+      assert.equal(status().audioExportDir, dir)
+      await button('Stop saving copies').click()
+      await button('Choose folder').waitFor()
+      assert.equal(status().audioExportDir, null)
+      if (process.platform === 'linux') {
+        const entry = join(dir, 'autostart/dev.starling.Starling.desktop')
+        const login = button('Start Starling when I log in')
+        await login.click()
+        await wait('Startup updated.')
+        assert.equal(status().startAtLogin, true)
+        assert.match(readFileSync(entry, 'utf8'), /^Exec=".*starlingd" "--socket" ".*live\.sock" "--data-dir"/m)
+        await login.click()
+        await page.locator('button[aria-pressed=false]').filter({ hasText: 'when I log in' }).waitFor()
+        assert.equal(existsSync(entry), false)
+      }
+      await button('Test microphone').click()
+      await button('Stop test').waitFor()
+      await button('Models').click()
+      await wait('starlingd · idle')
+      assert.equal(status().activeTake, null, 'leaving the page must end its test recording')
+      await button('Settings').click()
       await page.getByLabel('Pill theme').selectOption('high_contrast')
-      await page.waitForFunction(() => document.querySelector('select')?.value === 'high_contrast')
+      await page.waitForFunction(() => [...document.querySelectorAll('select')].some((x) => x.value === 'high_contrast'))
       await page.waitForFunction(
         async () => (await window.starling.snapshot()).resident.status.pillTheme === 'high_contrast',
       )
@@ -141,20 +190,22 @@ test(
       await button('Discard').click()
       await wait('starlingd · idle')
       await button('Modes').click()
-      await wait('Current mode · Initial')
-      await page.getByLabel('Mode name').fill('Édition')
-      await button('Set mode').click()
-      await wait('Current mode · Édition')
-      assert.equal(status().mode, 'Édition')
-      cli('mode', 'External')
-      await wait('Current mode · External')
-      const result = await page.evaluate(() =>
-        window.starling.send({
-          _tag: 'SaveMode',
-          mode: { id: '', name: ' ', hotkey: '', model: 'nano', tier: 'Raw', appId: '', windowTitle: '' },
-        }),
+      const mode = (name) => page.getByRole('button', { name: new RegExp('^' + name + ' ?[A-Z]') })
+      const chosen = (name) => page.locator('.choice[aria-pressed=true]').filter({ hasText: name }).waitFor()
+      await chosen('Direct')
+      await mode('Clean').click()
+      await chosen('Clean')
+      assert.equal(status().mode, 'Clean')
+      cli('mode', 'direct')
+      await chosen('Direct')
+      await mode('Raw').click()
+      await chosen('Raw')
+      assert.equal(status().cleanupTier, 'raw')
+      assert.equal(await mode('Enhanced').count(), 0)
+      await assert.rejects(
+        page.evaluate(() => window.starling.send({ _tag: 'Dictation', mode: 'Notes' })),
+        'unknown modes never reach starlingd',
       )
-      assert.equal(result.error.code, 'invalid_mode')
       await button('Scratchpad').click()
       await page.getByLabel('Stable draft').fill('keep across reconnect')
       await page.waitForFunction(
@@ -168,10 +219,11 @@ test(
       await wait('starlingd · idle')
       await stop()
       await wait('Reconnecting')
-      await start('New owner')
-      await wait('Current mode · New owner')
+      await start('clean')
+      await chosen('Clean')
       const fresh = await snapshot()
       assert.equal(fresh.resident.status.pid, child.pid)
+      assert.equal(fresh.resident.status.hotkey, 'Ctrl+Alt+Space')
       assert.equal(fresh.draft.value, 'keep across reconnect')
       assert.equal(fresh.resident.error, null)
       await button('Dictionary').click()
@@ -182,7 +234,7 @@ test(
       await closed
       assert.equal((await exited)[0], 0)
       assert.equal(status().pid, child.pid)
-      assert.equal(status().mode, 'New owner')
+      assert.equal(status().mode, 'Clean')
     } finally {
       if (electron.exitCode === null) await app.close()
     }

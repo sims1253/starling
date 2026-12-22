@@ -21,8 +21,9 @@ use serde::{Deserialize, Serialize};
 use starling_dictation::audio::STARLING_SAMPLE_RATE;
 use starling_dictation::recorder::JournalReport;
 use starling_dictation::store_v2::{
-    prepare_compression, AttemptRecord, AudioAtRest, CaptureListing, CaptureStatus, CommitMark,
-    CompressionOutcome, ListedCapture, RevisionRow, StoreV2, TakeMeta,
+    prepare_compression, AttemptRecord, AudioAtRest, CaptureListing, CaptureStatus, ClassLimits,
+    CommitMark, CompressionOutcome, ListedCapture, RetentionPolicy, RevisionRow, StoreV2, TakeMeta,
+    STANDARD_CLASS,
 };
 
 use crate::cleanup::CleanupOutput;
@@ -60,6 +61,7 @@ struct CaptureExtra {
 pub struct ResidentStore {
     root: PathBuf,
     journals_dir: PathBuf,
+    playback_dir: PathBuf,
     inner: Mutex<StoreV2>,
 }
 
@@ -90,11 +92,14 @@ impl ResidentStore {
             }
             Err(err) => log::warn!("store_v2 journal recovery warning: {err}"),
         }
-        Ok(Self {
+        let store = Self {
             root,
             journals_dir,
+            playback_dir: data_dir.join("playback"),
             inner: Mutex::new(store),
-        })
+        };
+        store.clear_playback(&store.playback_dir);
+        Ok(store)
     }
 
     pub fn root(&self) -> &Path {
@@ -278,6 +283,59 @@ impl ResidentStore {
         crate::capture::to_16k_mono(&audio.samples, audio.sample_rate)
     }
 
+    /// Writes a take's audio to a new file, which the caller reads and removes.
+    /// Files left behind go with the take, or at the next start.
+    pub fn playback_wav(&self, capture_id: &str) -> Result<PathBuf, String> {
+        let wav = self.wav(capture_id)?;
+        let dir = self.playback_dir.join(file_part(capture_id));
+        let path = dir.join(format!("{}.wav", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir)
+            .and_then(|()| std::fs::write(&path, wav))
+            .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+        Ok(path)
+    }
+
+    fn wav(&self, capture_id: &str) -> Result<Vec<u8>, String> {
+        let samples = self.load_audio_16k(capture_id)?;
+        starling_dictation::audio::encode_wav_16k_parts(&samples, 16_000, 1)
+            .map_err(|e| e.to_string())
+    }
+
+    fn clear_playback(&self, dir: &Path) {
+        if let Err(err) = std::fs::remove_dir_all(dir) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                log::warn!("could not clear {}: {err}", dir.display());
+            }
+        }
+    }
+
+    /// Writes a take's audio to `dir` as a 16 kHz mono PCM16 WAV named after
+    /// its UTC start time. The file appears under its final name only when
+    /// complete.
+    pub fn export_wav(&self, capture_id: &str, dir: &Path) -> Result<PathBuf, String> {
+        let created_utc = {
+            let store = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            store
+                .get_capture(capture_id)
+                .map_err(|e| format!("store error: {e}"))?
+                .ok_or_else(|| format!("take {capture_id} not found"))?
+                .created_utc
+        };
+        let wav = self.wav(capture_id)?;
+        // Colons are not allowed in Windows file names.
+        let stamp = created_utc.replace(':', "-");
+        let short_id: String = file_part(capture_id).chars().take(8).collect();
+        let path = dir.join(format!("starling-{stamp}-{short_id}.wav"));
+        let partial = path.with_extension("wav.partial");
+        std::fs::write(&partial, wav)
+            .and_then(|()| std::fs::rename(&partial, &path))
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&partial);
+                format!("could not write {}: {e}", path.display())
+            })?;
+        Ok(path)
+    }
+
     /// Appends a new non-destructive attempt + revision(s) for "Process Again".
     /// Preserves the original first attempt's `raw_text`.
     pub fn record_reprocess(
@@ -386,6 +444,7 @@ impl ResidentStore {
     /// Deletes a take AND its associated document/revisions so deleted
     /// transcripts never survive in SQLite.
     pub fn delete_take(&self, capture_id: &str) -> Result<(), String> {
+        self.clear_playback(&self.playback_dir.join(file_part(capture_id)));
         let mut store = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         store
             .delete_document(capture_id)
@@ -393,6 +452,38 @@ impl ResidentStore {
         store
             .delete_capture(capture_id)
             .map_err(|e| format!("failed to delete take {capture_id}: {e}"))
+    }
+
+    /// Erases the audio of deleted takes and, with `max_age_days`, the audio
+    /// of older transcribed ones. Transcripts stay. Stops early when `busy`, so
+    /// that a take being recorded never waits for it. Returns whether the
+    /// audio of any listed take went.
+    pub fn upkeep(
+        &self,
+        max_age_days: Option<u32>,
+        busy: impl Fn() -> bool,
+    ) -> Result<bool, String> {
+        let mut store = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        store
+            .sweep_retention_until(&busy)
+            .map_err(|e| format!("failed to erase deleted audio: {e}"))?;
+        let policy = RetentionPolicy {
+            limits: [(
+                STANDARD_CLASS.to_string(),
+                ClassLimits {
+                    max_age_days,
+                    max_total_bytes: None,
+                },
+            )]
+            .into(),
+            // Every take has its own transcript document.
+            include_referenced: true,
+            ..Default::default()
+        };
+        store
+            .apply_retention_policy_now(|| &policy, busy)
+            .map(|report| !report.retired.is_empty())
+            .map_err(|e| format!("failed to erase old audio: {e}"))
     }
 
     /// Quick health summary for `check --json`.
@@ -689,4 +780,60 @@ pub fn compute_peaks(samples: &[f32], buckets: usize) -> Vec<f32> {
         peaks.push(peak.clamp(0.0, 1.0));
     }
     peaks
+}
+
+/// A capture id as part of a file name.
+fn file_part(capture_id: &str) -> String {
+    capture_id.chars().filter(char::is_ascii_alphanumeric).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upkeep_erases_old_and_deleted_audio_but_keeps_transcripts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ResidentStore::open(dir.path()).unwrap();
+        let cleanup = CleanupOutput {
+            raw_text: "hello".into(),
+            polish_text: "hello".into(),
+            enhanced_text: None,
+            selected_text: "hello".into(),
+            requested_tier: CleanupTier::Polish,
+            used_tier: CleanupTier::Polish,
+            fallback_reason: None,
+        };
+        let save = || {
+            store
+                .save_take(None, &[0.1; 1600], 16_000, "m", "cpu", "Direct", &cleanup, None)
+                .unwrap()
+                .id
+        };
+        let (old, new, deleted) = (save(), save(), save());
+        rusqlite::Connection::open(store.root().join("starling.db"))
+            .unwrap()
+            .execute(
+                "UPDATE captures SET created_utc = '2020-01-01T00:00:00Z' WHERE id = ?1",
+                [&old],
+            )
+            .unwrap();
+        store.delete_take(&deleted).unwrap();
+        let quarantined = || std::fs::read_dir(store.root().join("quarantine")).unwrap().count();
+        assert_eq!(quarantined(), 1);
+
+        assert!(!store.upkeep(None, || false).unwrap());
+        assert_eq!(quarantined(), 0);
+        assert!(!store.upkeep(Some(30), || true).unwrap(), "must yield to a recording");
+        assert!(store.upkeep(Some(30), || false).unwrap());
+
+        let take = store.get_take(&old).unwrap();
+        assert_eq!((take.audio_format.as_str(), take.raw_text.as_str()), ("retired", "hello"));
+        assert!(store.playback_wav(&old).is_err());
+        let wav = store.playback_wav(&new).unwrap();
+        assert_ne!(wav, store.playback_wav(&new).unwrap(), "requests must not share a file");
+        assert!(std::fs::metadata(&wav).unwrap().len() > 3200);
+        store.delete_take(&new).unwrap();
+        assert!(!wav.exists());
+    }
 }

@@ -141,6 +141,22 @@
           "description": "Whether real audio capture + inference engine are attached to this daemon.\n`false` only in `--preview-lifecycle` mode without an attached capture host.",
           "type": "boolean"
         },
+        "audioExportDir": {
+          "description": "Folder that receives a WAV copy of every take kept in history.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "audioRetentionDays": {
+          "description": "Days until a recording's audio is deleted; `None` keeps it. The\ntranscript always stays.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "cleanupTier": {
           "$ref": "#/$defs/CleanupTier",
           "default": "polish",
@@ -164,6 +180,31 @@
             "null"
           ]
         },
+        "hotkey": {
+          "description": "Global dictation shortcut (e.g. `\"Ctrl+Shift+Space\"`). With the `portal`\nbackend it is the desktop's wording, and empty when not known.",
+          "type": "string"
+        },
+        "hotkeyError": {
+          "description": "Why the shortcut is not active, when it is not.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "inputDevice": {
+          "description": "Preferred microphone id; `None` follows the system default.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "language": {
+          "description": "Spoken language (e.g. `\"en\"`); `None` lets the model detect it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "lastDictationAvailable": {
           "type": "boolean"
         },
@@ -179,7 +220,7 @@
           "type": "string"
         },
         "mode": {
-          "type": "string"
+          "$ref": "#/$defs/DictationMode"
         },
         "modelLoaded": {
           "default": false,
@@ -251,6 +292,14 @@
           "default": null,
           "description": "Set when the active take is a staged recording (no system delivery)."
         },
+        "startAtLogin": {
+          "description": "Whether `starlingd` starts when the user logs in.",
+          "type": "boolean"
+        },
+        "toggleCommand": {
+          "description": "Shell command that toggles dictation, for desktops where Starling\ncannot register the shortcut itself.",
+          "type": "string"
+        },
         "vadBackend": {
           "default": "disabled",
           "description": "Active VAD backend (`\"silero-vad-v5\"`, `\"energy-fallback\"`, or `\"disabled\"`).",
@@ -273,12 +322,30 @@
         "stableWords",
         "pillPlacement",
         "shortcutBackend",
+        "hotkey",
+        "startAtLogin",
+        "toggleCommand",
         "a11yBackend",
         "a11yAvailable",
         "allowUnverified",
         "audioAttached"
       ],
       "type": "object"
+    },
+    "DictationMode": {
+      "description": "How faithfully the model writes down what was said.",
+      "oneOf": [
+        {
+          "const": "Direct",
+          "description": "Every word, including fillers and false starts.",
+          "type": "string"
+        },
+        {
+          "const": "Clean",
+          "description": "Without fillers and false starts.",
+          "type": "string"
+        }
+      ]
     },
     "DictionaryEntryDto": {
       "description": "User dictionary entry applied during local Polish cleanup.",
@@ -358,11 +425,37 @@
       ],
       "type": "object"
     },
+    "InputDeviceDto": {
+      "description": "A microphone returned by `list_input_devices`.",
+      "properties": {
+        "id": {
+          "description": "Value for `set_input_device`.",
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "label"
+      ],
+      "type": "object"
+    },
     "ModelInfoDto": {
       "description": "Model catalog entry exposed over IPC v1 (`cohere2-nano`, `cohere2-2b`, `silero-vad`).",
       "properties": {
         "active": {
           "type": "boolean"
+        },
+        "diskBytes": {
+          "description": "What the installed model occupies, including the engine's GPU cache.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "downloadAvailable": {
           "type": "boolean"
@@ -385,6 +478,13 @@
         "label": {
           "type": "string"
         },
+        "languages": {
+          "description": "Languages this model can be told to expect.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "loaded": {
           "type": "boolean"
         },
@@ -395,6 +495,7 @@
           "type": "boolean"
         },
         "sizeBytes": {
+          "description": "Size of the download.",
           "format": "uint64",
           "minimum": 0,
           "type": [
@@ -408,6 +509,7 @@
         "label",
         "family",
         "note",
+        "languages",
         "recommended",
         "downloadAvailable",
         "install",
@@ -580,7 +682,7 @@
         {
           "properties": {
             "mode": {
-              "type": "string"
+              "$ref": "#/$defs/DictationMode"
             },
             "type": {
               "const": "set_mode",
@@ -626,6 +728,141 @@
           "required": [
             "type",
             "tier"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "hotkey": {
+              "type": "string"
+            },
+            "type": {
+              "const": "set_hotkey",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "hotkey"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Opens the desktop's shortcut dialog, when `shortcutBackend` is `portal`.",
+          "properties": {
+            "type": {
+              "const": "configure_hotkey",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "`None` follows the system default input.",
+          "properties": {
+            "device": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "set_input_device",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "const": "list_input_devices",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "`None` stops exporting.",
+          "properties": {
+            "path": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "set_audio_export_dir",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "`None` detects the language. Otherwise one of `ModelInfoDto::languages`.",
+          "properties": {
+            "language": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "set_language",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "`None` keeps recordings until they are deleted by hand.",
+          "properties": {
+            "days": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "set_audio_retention",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "type": {
+              "const": "set_start_at_login",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "enabled"
           ],
           "type": "object"
         },
@@ -695,6 +932,7 @@
           "type": "object"
         },
         {
+          "description": "Registers a local checkpoint, or without `source_path` downloads the\npinned one in the background and reports through `model_status`.",
           "properties": {
             "modelId": {
               "type": "string"
@@ -707,6 +945,23 @@
             },
             "type": {
               "const": "install_model",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "modelId"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Stops a download, keeping what arrived for the next `install_model`.",
+          "properties": {
+            "modelId": {
+              "type": "string"
+            },
+            "type": {
+              "const": "cancel_download",
               "type": "string"
             }
           },
@@ -802,9 +1057,13 @@
               "type": "string"
             },
             "mode": {
-              "type": [
-                "string",
-                "null"
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DictationMode"
+                },
+                {
+                  "type": "null"
+                }
               ]
             },
             "modelId": {
@@ -841,6 +1100,23 @@
             },
             "type": {
               "const": "delete_take",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "captureId"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Writes a take's audio to a temporary WAV that the caller reads and then\nremoves. The next request may remove it too.",
+          "properties": {
+            "captureId": {
+              "type": "string"
+            },
+            "type": {
+              "const": "get_take_audio",
               "type": "string"
             }
           },
@@ -1001,7 +1277,7 @@
         {
           "properties": {
             "mode": {
-              "type": "string"
+              "$ref": "#/$defs/DictationMode"
             },
             "type": {
               "const": "mode_changed",
@@ -1116,7 +1392,7 @@
               ]
             },
             "mode": {
-              "type": "string"
+              "$ref": "#/$defs/DictationMode"
             },
             "modelId": {
               "type": [
@@ -1289,6 +1565,19 @@
           "type": "object"
         },
         {
+          "description": "The user quit Starling from the tray, so windows should close too.",
+          "properties": {
+            "type": {
+              "const": "quitting",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
           "properties": {
             "code": {
               "type": "string"
@@ -1388,6 +1677,25 @@
         },
         {
           "properties": {
+            "devices": {
+              "items": {
+                "$ref": "#/$defs/InputDeviceDto"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "input_devices",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "devices"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
             "activeBackend": {
               "type": "string"
             },
@@ -1469,6 +1777,22 @@
           "required": [
             "type",
             "take"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "path": {
+              "type": "string"
+            },
+            "type": {
+              "const": "take_audio",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "path"
           ],
           "type": "object"
         },

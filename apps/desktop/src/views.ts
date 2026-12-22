@@ -1,7 +1,7 @@
-import type { Resident, Cleanup, Theme } from './wire.ts'
+import type { Resident, Cleanup, DictationMode, Theme } from './wire.ts'
 import { Html } from '@effect/ui/html'
 import { Button } from '@effect/ui-kit'
-import { blank, Msg, pages, type State, WatchAudio } from './client.ts'
+import { blank, Msg, pages, shortcut, type State, WatchAudio } from './client.ts'
 import {
   catalog,
   speech,
@@ -22,6 +22,7 @@ const paths = {
   Modes: 'M3 6h4m4 0h10M3 18h10m4 0h4M7 3v6m10 6v6M3 12h8m4 0h6M13 9v6',
   Dictionary: 'M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14',
   Models: 'M2 7l10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5',
+  Settings: 'M8 3h8l5 9-5 9H8l-5-9zM12 9a3 3 0 1 0 .1 0',
   Diagnostics: 'M2 12h5l3-9 4 18 3-9h5',
   'Quick setup': 'M12 3a9 9 0 1 0 .1 0M8 12l3 3 5-6',
   Search: 'M10 3a7 7 0 1 0 .01 0M15 15l6 6',
@@ -70,6 +71,26 @@ function choose(
       .children(options.map(([v, title]) => h.option.attr('value', v).children(title))),
   )
 }
+/** Alternatives that need a sentence each to be told apart. */
+function explain<T extends string>(
+  h: H,
+  label: string,
+  value: T,
+  options: readonly (readonly [T, string, string])[],
+  change: (v: T) => Intent,
+) {
+  return h.div
+    .class('choices')
+    .attrs({ role: 'group', 'aria-label': label })
+    .children(
+      options.map(([v, title, description]) =>
+        Button(h, { onPress: request(change(v)) })
+          .class('choice')
+          .attr('aria-pressed', v === value ? 'true' : 'false')
+          .children(h.strong(title), h.span(description)),
+      ),
+    )
+}
 function models(s: Snapshot) {
   return speech.filter((k) => s.installed.includes(k)).map((k) => [k, catalog[k][0]] as const)
 }
@@ -86,32 +107,35 @@ function day(date: string) {
     : d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
 }
 
-function player(h: H, m: State, t: Take) {
-  if (!t.duration) return h.p('No audio for this sample.')
+/** `peaks` range from 0 to 100. */
+function player(h: H, m: State, t: { src: string; preload: string; duration: number; peaks: number[] }) {
   return h.div.class('player').children(
-    h.audio
-      .attr('src', t.id + '.wav')
-      .attr('preload', 'metadata')
-      .onMount(WatchAudio({})),
+    h.audio.attr('src', t.src).attr('preload', t.preload).onMount(WatchAudio({})),
     Button(h, { onPress: Msg.Control({ seek: null }) })
       .class('play')
       .attr('aria-label', m.playing ? 'Pause' : 'Play')
       .children(icon(h, m.playing ? 'Pause' : 'Play')),
     h.div.class('track').children(
       h.div.class('wave').children(
-        h.svg.attrs({ viewBox: '0 0 448 100', preserveAspectRatio: 'none', 'aria-hidden': 'true' }).children(
-          t.peaks.map((peak, i) => {
-            const height = Math.max(6, peak)
-            return h.rect.attrs({
-              x: String(i * 4),
-              y: String((100 - height) / 2),
-              width: '2.7',
-              height: String(height),
-              rx: '1.35',
-              fill: i / t.peaks.length < m.time / t.duration ? '#ad591a' : 'currentColor',
-            })
-          }),
-        ),
+        h.svg
+          .attrs({
+            viewBox: `0 0 ${4 * t.peaks.length || 1} 100`,
+            preserveAspectRatio: 'none',
+            'aria-hidden': 'true',
+          })
+          .children(
+            t.peaks.map((peak, i) => {
+              const height = Math.max(6, peak)
+              return h.rect.attrs({
+                x: String(i * 4),
+                y: String((100 - height) / 2),
+                width: '2.7',
+                height: String(height),
+                rx: '1.35',
+                fill: i / t.peaks.length < m.time / t.duration ? '#ad591a' : 'currentColor',
+              })
+            }),
+          ),
         h.input
           .attrs({
             type: 'range',
@@ -145,7 +169,9 @@ function reader(h: H, m: State, s: Snapshot, t: Take) {
         h.span('·'),
         catalog[version?.model ?? t.versions[0].model][0],
       ),
-    player(h, m, t),
+    t.duration
+      ? player(h, m, { ...t, src: t.id + '.wav', preload: 'metadata', peaks: [...t.peaks] })
+      : h.p('No audio for this sample.'),
     h.div.class('versions').children(
       h.div.class('row').children(
         button(h, 'Raw', Msg.ChooseVersion({ version: -2 }), 'tab').attr(
@@ -268,15 +294,72 @@ function history(h: H, m: State, s: Snapshot) {
 function isSpeechModel(model: Resident['models'][number]) {
   return model.family !== 'silero-vad'
 }
+const bytes = (n: number) => (n < 1e9 ? Math.round(n / 1e6) + ' MB' : (n / 1e9).toFixed(1) + ' GB')
+/** Everything needed to get one model onto disk, including a stopped or failed attempt. */
+function download(h: H, model: Resident['models'][number], style = '') {
+  const { id, label, install } = model
+  if (install.state === 'installed' || !model.downloadAvailable) return null
+  const act = (action: 'install_model' | 'cancel_download') =>
+    request({ _tag: 'Catalog', action, modelId: id })
+  if (install.state === 'downloading')
+    return h.div.class('download').children(
+      h.progress.attrs({
+        max: String(install.total),
+        value: String(install.done),
+        'aria-label': 'Downloading ' + label,
+      }),
+      h.span(bytes(install.done) + ' of ' + bytes(install.total)),
+      button(h, 'Pause', act('cancel_download')).attr('aria-label', 'Pause download of ' + label),
+    )
+  const verb = install.state === 'failed' ? 'Retry' : 'Download'
+  return button(h, verb, act('install_model'), style).attr('aria-label', verb + ' ' + label)
+}
+/** The one step between a fresh install and dictating. Disappears once any speech model is there. */
+function firstModel(h: H, r: Resident) {
+  const models = r.models.filter(isSpeechModel)
+  if (models.some((x) => x.install.state === 'installed')) return null
+  const model = models.find((x) => x.install.state === 'downloading') ?? models.find((x) => x.recommended)
+  if (!model) return null
+  return h.div
+    .class('stream')
+    .children(
+      h.strong('Starling needs a speech model'),
+      h.p(
+        model.label +
+          (model.sizeBytes ? ' (' + bytes(model.sizeBytes) + ')' : '') +
+          ' runs on this computer. Your audio stays here.',
+      ),
+      model.install.state === 'failed' ? h.p.class('failure').children(model.install.message) : null,
+      h.div
+        .class('row')
+        .children(download(h, model, 'primary'), button(h, 'Other models', Msg.Page({ page: 'Models' }))),
+    )
+}
+/** starlingd stores plain amplitudes, so speech is scaled to fill the track. */
+function recording(h: H, m: State, t: Resident['history'][number]) {
+  if (t.audioFormat === 'retired') return h.p('The audio was deleted by your cleanup setting.')
+  if (t.audioFormat === 'missing') return h.p('The audio of this recording is missing.')
+  const loudest = Math.max(...t.peaks, 0.01)
+  return player(h, m, {
+    src: 'starling-take://history/' + encodeURIComponent(t.id),
+    // Loading decodes the whole recording, so wait until it is wanted.
+    preload: 'none',
+    duration: t.durationMs / 1000,
+    peaks: t.peaks.map((peak) => (100 * peak) / loudest),
+  })
+}
 function residentReader(h: H, m: State, r: Resident, id?: string) {
   const t = r.history.find((t) => t.id === id)
   const status = r.status
   if (!t)
-    return h.div.class('reader').children(
-      h.h2(m.search ? 'No matching dictations' : status ? 'No dictations yet' : 'Connecting to Starling…'),
-      status ? h.p('Current mode · ' + status.mode) : null,
-      button(h, 'Open Scratchpad', Msg.Page({ page: 'Scratchpad' }), 'primary'),
-    )
+    return h.div
+      .class('reader')
+      .children(
+        h.h2(m.search ? 'No matching dictations' : status ? 'No dictations yet' : 'Connecting to Starling…'),
+        status ? h.p('Current mode · ' + status.mode) : null,
+        firstModel(h, r),
+        button(h, 'Open Scratchpad', Msg.Page({ page: 'Scratchpad' }), 'primary'),
+      )
   const index = m.version === -1 ? t.versions.length - 1 : m.version
   const v = t.versions[index]
   const text = v?.text ?? t.rawText
@@ -292,6 +375,7 @@ function residentReader(h: H, m: State, r: Resident, id?: string) {
       [t.status, length(t.durationMs / 1000), t.audioFormat, v?.mode, v?.modelId].filter(Boolean).join(' · '),
     ),
     t.problems.map((p) => h.p(p)),
+    recording(h, m, t),
     h.div.class('row').children(
       button(h, 'Raw', Msg.ChooseVersion({ version: -2 }), 'tab').attr('aria-pressed', v ? 'false' : 'true'),
       t.versions.map((version, i) =>
@@ -304,21 +388,26 @@ function residentReader(h: H, m: State, r: Resident, id?: string) {
     ),
     v?.fallbackReason ? h.p(v.fallbackReason) : null,
     h.p.class('transcript').children(text),
-    modelId
-      ? h.div.class('process').children(
-          h.p('Process in ' + status?.mode + ' mode with ' + status?.cleanupTier + ' cleanup.'),
-          h.div.class('fields').children(
-            choose(
-              h,
-              'Model',
-              modelId,
-              available.map((x) => [x.id, x.label]),
-              (model) => Msg.Route({ model, mode: m.mode }),
+    h.div
+      .class('row')
+      .children(button(h, 'Delete recording', request({ _tag: 'DeleteTake', captureId: t.id }))),
+    ['retired', 'missing'].includes(t.audioFormat)
+      ? null
+      : modelId
+        ? h.div.class('process').children(
+            h.p('Process in ' + status?.mode + ' mode with ' + status?.cleanupTier + ' cleanup.'),
+            h.div.class('fields').children(
+              choose(
+                h,
+                'Model',
+                modelId,
+                available.map((x) => [x.id, x.label]),
+                (model) => Msg.Route({ model, mode: m.mode }),
+              ),
+              button(h, 'Process again', request({ _tag: 'Reprocess', captureId: t.id, modelId }), 'primary'),
             ),
-            button(h, 'Process again', request({ _tag: 'Reprocess', captureId: t.id, modelId }), 'primary'),
-          ),
-        )
-      : h.p('Install a speech model to process this recording again.'),
+          )
+        : h.p('Install a speech model to process this recording again.'),
   )
 }
 function stream(h: H, s: Snapshot, target: 'test' | 'scratch') {
@@ -326,8 +415,7 @@ function stream(h: H, s: Snapshot, target: 'test' | 'scratch') {
   const r = s.resident,
     status = r?.status
   const busy =
-    !!r &&
-    (!status || (status.activeTake !== null && !active) || (active && status.phase !== 'listening'))
+    !!r && (!status || (status.activeTake !== null && !active) || (active && status.phase !== 'listening'))
   const explanation = !status
     ? 'Waiting for starlingd.'
     : status.activeTake !== null
@@ -369,6 +457,7 @@ function scratch(h: H, m: State, s: Snapshot) {
         ? 'Record here without pasting into another app. Stop to append the final transcript to your draft.'
         : 'Edit stable text while the sample streams. Stop to append the live tail to Raw.',
     ),
+    s.resident ? firstModel(h, s.resident) : null,
     stream(h, s, 'scratch'),
     h.div
       .class('row')
@@ -419,36 +508,42 @@ function scratch(h: H, m: State, s: Snapshot) {
 }
 function modes(h: H, m: State, s: Snapshot) {
   if (s.resident) {
-    const status = s.resident.status
+    const { status } = s.resident
+    if (!status) return h.p('Waiting for starlingd.')
     return h.div.children(
-      h.p.attr('role', 'status').children('Current mode · ' + (status?.mode ?? 'Waiting for starlingd')),
-      h.label.children(
-        'Mode name',
-        h.input
-          .attr('maxlength', '128')
-          .value(m.form.name)
-          .on('input', (e) => Msg.Form({ form: { ...m.form, name: e.value } })),
-      ),
-      button(
+      h.h2('What to write down'),
+      explain<typeof DictationMode.Type>(
         h,
-        'Set mode',
-        request({ _tag: 'SaveMode', mode: m.form }),
-        'primary',
-        !status || !m.form.name.trim(),
+        'What to write down',
+        status.mode,
+        [
+          ['Direct', 'Direct', 'Every word as you said it, including “um” and false starts.'],
+          ['Clean', 'Clean', 'The same words without fillers, stutters and false starts.'],
+        ],
+        (mode) => ({ _tag: 'Dictation', mode }),
       ),
-      status?.cleanupTier
-        ? choose(
-            h,
-            'Default cleanup',
-            status.cleanupTier,
-            [
-              ['raw', 'Raw'],
-              ['polish', 'Polish'],
-              ['enhanced', 'Enhanced'],
-            ],
-            (tier) => request({ _tag: 'Cleanup', tier: tier as typeof Cleanup.Type }),
-          )
-        : null,
+      h.h2('Cleanup afterwards'),
+      explain<typeof Cleanup.Type>(
+        h,
+        'Cleanup afterwards',
+        status.cleanupTier,
+        [
+          ['raw', 'Raw', 'Exactly what the model wrote.'],
+          ['polish', 'Polish', 'Applies your dictionary and spoken commands such as “new line”.'],
+          // Nothing provides it yet, so only show it to someone who has it set.
+          ...(status.cleanupTier === 'enhanced'
+            ? [
+                [
+                  'enhanced',
+                  'Enhanced',
+                  'Not available in this version. Starling uses Polish instead.',
+                ] as const,
+              ]
+            : []),
+        ],
+        (tier) => ({ _tag: 'Cleanup', tier }),
+      ),
+      h.p('History keeps the Raw text whichever cleanup you choose.'),
     )
   }
   const form = s.installed.includes(m.form.model) ? m.form : { ...m.form, model: s.modes[0].model }
@@ -521,18 +616,20 @@ function manager(h: H, s: Snapshot) {
         const { id, label, install } = model
         const installed = install.state === 'installed'
         const detail =
-          install.state === 'downloading'
-            ? 'Downloading ' + install.done + ' of ' + install.total + ' bytes'
-            : install.state === 'failed'
-              ? install.message
-              : install.state.replaceAll('_', ' ')
+          install.state === 'failed'
+            ? install.message
+            : installed
+              ? 'installed' + (model.diskBytes ? ' · ' + bytes(model.diskBytes) + ' on disk' : '')
+              : 'not installed' + (model.sizeBytes ? ' · ' + bytes(model.sizeBytes) + ' download' : '')
         return h.div
           .class('line')
           .children(
             h.div(
               h.strong(label),
               h.div(model.note),
-              h.div(detail + (model.active ? ' · selected' : '') + (model.loaded ? ' · loaded' : '')),
+              install.state === 'downloading'
+                ? null
+                : h.div(detail + (model.active ? ' · selected' : '') + (model.loaded ? ' · loaded' : '')),
             ),
             h.div
               .class('row')
@@ -551,30 +648,22 @@ function manager(h: H, s: Snapshot) {
                       request({ _tag: 'Load', enabled: !model.loaded }),
                     )
                   : null,
-                installed && !model.active
+                installed && !(model.active && model.loaded)
                   ? button(
                       h,
                       'Remove',
                       request({ _tag: 'Catalog', action: 'delete_model', modelId: id }),
                     ).attr('aria-label', 'Remove ' + label)
                   : null,
-                !installed && model.downloadAvailable
-                  ? button(
-                      h,
-                      'Download',
-                      request({ _tag: 'Catalog', action: 'install_model', modelId: id }),
-                      '',
-                      install.state === 'downloading' || install.state === 'verifying',
-                    ).attr('aria-label', 'Download ' + label)
-                  : null,
-                !installed
+                download(h, model),
+                !installed && install.state !== 'downloading'
                   ? button(
                       h,
                       'Choose file',
                       request({ _tag: 'Register', modelId: id, directory: false }),
                     ).attr('aria-label', 'Choose file for ' + label)
                   : null,
-                !installed && isSpeechModel(model)
+                !installed && install.state !== 'downloading' && isSpeechModel(model)
                   ? button(
                       h,
                       'Choose folder',
@@ -651,31 +740,6 @@ function diagnostics(h: H, m: State, s: Snapshot) {
   if (s.resident) {
     const { status, report } = s.resident
     return h.div.children(
-      h.h2('Microphone'),
-      mic(h, m),
-      h.h2('Floating pill'),
-      h.p([status?.pillPlacement, status?.pillPlacementReason].filter(Boolean).join(' · ')),
-      status
-        ? h.div.class('fields').children(
-            button(
-              h,
-              'Show floating pill',
-              request({ _tag: 'Pill', theme: status.pillTheme, enabled: !status.pillEnabled }),
-            ).attr('aria-pressed', status.pillEnabled ? 'true' : 'false'),
-            choose(
-              h,
-              'Pill theme',
-              status.pillTheme,
-              [
-                ['dark', 'Dark'],
-                ['light', 'Light'],
-                ['high_contrast', 'High contrast'],
-              ],
-              (theme) =>
-                request({ _tag: 'Pill', theme: theme as typeof Theme.Type, enabled: status.pillEnabled }),
-            ),
-          )
-        : null,
       h.h2('Desktop integration'),
       status
         ? h.p(
@@ -716,16 +780,195 @@ function diagnostics(h: H, m: State, s: Snapshot) {
     announce(h, m),
   )
 }
+/** Shows the level of the microphone `starlingd` records from. Nothing is transcribed or kept. */
+function levelTest(h: H, r: Resident) {
+  const { status } = r
+  const testing = status?.stagedTarget === 'test'
+  return h.div.class('row').children(
+    button(
+      h,
+      testing ? 'Stop test' : 'Test microphone',
+      request(testing ? { _tag: 'Cancel' } : { _tag: 'Start', target: 'test' }),
+      '',
+      !status || (status.activeTake !== null && !testing),
+    ),
+    h.meter.attrs({
+      min: '0',
+      max: '1',
+      value: String(testing ? r.level : 0),
+      'aria-label': 'Microphone level',
+    }),
+  )
+}
+function language(h: H, r: Resident, status: NonNullable<Resident['status']>) {
+  const speech = r.models.filter(isSpeechModel)
+  const codes = new Set((speech.find((x) => x.active) ?? speech[0])?.languages)
+  if (status.language) codes.add(status.language)
+  const names = new Intl.DisplayNames('en', { type: 'language' })
+  return choose(
+    h,
+    'I speak',
+    status.language ?? '',
+    [
+      ['', 'Detect automatically'],
+      ...[...codes]
+        .map((code) => [code, names.of(code) ?? code] as const)
+        .sort(([, a], [, b]) => a.localeCompare(b)),
+    ],
+    (code) => request({ _tag: 'Language', language: code || null }),
+  )
+}
+function settings(h: H, m: State, s: Snapshot) {
+  const r = s.resident
+  if (!r) return h.p('These settings belong to starlingd, which the mock replaces.')
+  const { status, devices } = r
+  if (!status) return h.p('Waiting for starlingd.')
+  const device = status.inputDevice ?? ''
+  const missing = devices && device && !devices.some((x) => x.id === device)
+  return h.div.children(
+    h.h2('Dictation shortcut'),
+    h.p('Hold it to talk, or tap once to start and again to stop.'),
+    status.shortcutBackend === 'portal'
+      ? h.p('Your desktop manages this shortcut and shows its own dialog.')
+      : null,
+    h.div.class('row').children(
+      status.hotkey
+        ? h.kbd(status.hotkey.replaceAll('+', ' + '))
+        : status.hotkeyError
+          ? null
+          : h.span('Set in your desktop’s settings.'),
+      status.shortcutBackend === 'portal'
+        ? button(
+            h,
+            status.hotkeyError ? 'Set up shortcut' : 'Change shortcut',
+            request({ _tag: 'DesktopHotkey' }),
+          )
+        : button(h, m.capturing ? 'Press the new shortcut…' : 'Change shortcut', Msg.Capture({ on: true }))
+            .on(
+              'keydown',
+              (e) => {
+                if (!m.capturing || (e.key === 'Tab' && !e.ctrl && !e.alt && !e.meta)) return
+                if (e.key === 'Escape') return Msg.Capture({ on: false })
+                const hotkey = shortcut(e)
+                // Keep holding the default back while only modifiers are down.
+                return hotkey ? request({ _tag: 'Hotkey', hotkey }) : Msg.Capture({ on: true })
+              },
+              { preventDefault: true },
+            )
+            .on('blur', () => (m.capturing ? Msg.Capture({ on: false }) : undefined)),
+    ),
+    h.p
+      .attr('role', 'status')
+      .children(m.capturing ? 'Recording a shortcut. Press Escape to keep the current one.' : ''),
+    status.hotkeyError ? h.p.class('failure').children('Not active. ' + status.hotkeyError) : null,
+    status.shortcutBackend === 'x11-xwayland'
+      ? h.div.children(
+          h.p(
+            'On this desktop the shortcut only reaches Starling while an X11 app is focused. To dictate ' +
+              'anywhere, bind this command to a key in your desktop’s own shortcut settings:',
+          ),
+          h.div.class('command').children(h.code(status.toggleCommand), copy(h, status.toggleCommand)),
+        )
+      : null,
+    h.h2('Language'),
+    language(h, r, status),
+    h.h2('Microphone'),
+    choose(
+      h,
+      'Record from',
+      device,
+      [
+        ['', 'System default'],
+        ...(devices ?? []).map((x) => [x.id, x.label] as const),
+        ...(missing || (device && !devices)
+          ? [[device, device + (missing ? ' (not connected)' : '')] as const]
+          : []),
+      ],
+      (id) => request({ _tag: 'Microphone', device: id || null }),
+    ),
+    missing ? h.p('Starling uses the system default until this microphone is back.') : null,
+    h.div.class('row').children(button(h, 'Refresh list', request({ _tag: 'Microphones' }))),
+    levelTest(h, r),
+    h.h2('Recordings'),
+    choose(
+      h,
+      'Delete audio from History',
+      String(status.audioRetentionDays ?? ''),
+      [
+        ['', 'Never'],
+        ...[...new Set([7, 30, 90, 365, status.audioRetentionDays ?? 7])]
+          .sort((a, b) => a - b)
+          .map((days) => [String(days), 'After ' + days + ' days'] as const),
+      ],
+      (days) => request({ _tag: 'Retention', days: Number(days) || null }),
+    ),
+    h.p('The text always stays in History.'),
+    h.p(
+      'Choose a folder to also save each finished recording there as a WAV file. Cleanup never touches it.',
+    ),
+    status.audioExportDir ? h.p.children(h.strong(status.audioExportDir)) : null,
+    h.div
+      .class('row')
+      .children(
+        button(
+          h,
+          status.audioExportDir ? 'Change folder' : 'Choose folder',
+          request({ _tag: 'ExportFolder', enabled: true }),
+        ),
+        status.audioExportDir
+          ? button(h, 'Stop saving copies', request({ _tag: 'ExportFolder', enabled: false }))
+          : null,
+      ),
+    h.h2('Startup'),
+    h.div
+      .class('row')
+      .children(
+        button(
+          h,
+          'Start Starling when I log in',
+          request({ _tag: 'StartAtLogin', enabled: !status.startAtLogin }),
+        ).attr('aria-pressed', status.startAtLogin ? 'true' : 'false'),
+      ),
+    h.p('Starts dictation in the background, without this window.'),
+    h.h2('Floating pill'),
+    h.p([status?.pillPlacement, status?.pillPlacementReason].filter(Boolean).join(' · ')),
+    status
+      ? h.div.class('fields').children(
+          button(
+            h,
+            'Show floating pill',
+            request({ _tag: 'Pill', theme: status.pillTheme, enabled: !status.pillEnabled }),
+          ).attr('aria-pressed', status.pillEnabled ? 'true' : 'false'),
+          choose(
+            h,
+            'Pill theme',
+            status.pillTheme,
+            [
+              ['dark', 'Dark'],
+              ['light', 'Light'],
+              ['high_contrast', 'High contrast'],
+            ],
+            (theme) =>
+              request({ _tag: 'Pill', theme: theme as typeof Theme.Type, enabled: status.pillEnabled }),
+          ),
+        )
+      : null,
+  )
+}
 function setup(h: H, m: State, s: Snapshot) {
   return h.div.children(
     h.p(
       s.resident
-        ? 'Check your signal, then try a sandbox recording. Text stays in this app until you copy it.'
+        ? 'Get a model, then try a sandbox recording. Text stays in this app until you copy it.'
         : 'A one-minute check. Only the signal meter uses your microphone. Speech recognition is simulated.',
     ),
-    h.h2('1. Say a few words'),
-    mic(h, m),
-    h.h2('2. Try live text'),
+    ...(s.resident
+      ? [
+          h.h2('1. Get a speech model'),
+          firstModel(h, s.resident) ?? h.p('A speech model is installed.'),
+          h.h2('2. Say a few words'),
+        ]
+      : [h.h2('1. Say a few words'), mic(h, m), h.h2('2. Try live text')]),
     stream(h, s, 'test'),
     h.div
       .class('row')
@@ -776,6 +1019,8 @@ export function view(h: H, m: State) {
         return dictionary(h, m, s)
       case 'Models':
         return manager(h, s)
+      case 'Settings':
+        return settings(h, m, s)
       case 'Diagnostics':
         return diagnostics(h, m, s)
       case 'Quick setup':
@@ -790,6 +1035,14 @@ export function view(h: H, m: State) {
           .attr('aria-current', m.page === page ? 'page' : undefined)
           .children(icon(h, page), page),
       ),
+      s?.update
+        ? h.div
+            .class('update')
+            .children(
+              'A newer nightly is ready. ',
+              button(h, 'See what’s new', request({ _tag: 'OpenUpdate' })),
+            )
+        : null,
       h.div
         .class('status')
         .children(

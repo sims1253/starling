@@ -18,7 +18,7 @@ use starling_resident::engine_worker::{AsrLoader, LoadedAsr};
 use starling_resident::models::{BackendPreference, MODEL_COHERE2_2B, MODEL_COHERE2_NANO};
 use starling_resident::protocol::{read_frame, write_frame};
 use starling_resident::{
-    CleanupTier, DaemonConfig, DaemonPhase, DictionaryEntryDto, ResidentClient, ResidentCommand,
+    CleanupTier, DaemonConfig, DaemonPhase, DictationMode, DictionaryEntryDto, ResidentClient, ResidentCommand,
     ResidentDaemon, ResidentEvent, ResidentReply, ResidentRequest, ResidentResponse, StagedTarget,
     PROTOCOL_VERSION,
 };
@@ -169,10 +169,11 @@ fn daemon_ipc_lifecycle_subscribe_and_version_check() {
         data_dir,
         enable_pill: Some(false),
         enable_hotkeys: false,
+        enable_tray: false,
         theme: Some(PillThemeMode::Dark),
         click_through: true,
         screen_share_excluded: true,
-        mode: Some("Direct".to_string()),
+        mode: Some(DictationMode::Direct),
         allow_unverified: false,
         preview_lifecycle: true,
         ..Default::default()
@@ -185,7 +186,7 @@ fn daemon_ipc_lifecycle_subscribe_and_version_check() {
         ResidentReply::Subscribed { protocol, status } => {
             assert_eq!(protocol, PROTOCOL_VERSION);
             assert_eq!(status.phase, DaemonPhase::Idle);
-            assert_eq!(status.mode, "Direct");
+            assert_eq!(status.mode, DictationMode::Direct);
             assert!(!status.audio_attached);
         }
         other => panic!("expected Subscribed, got {other:?}"),
@@ -204,7 +205,7 @@ fn daemon_ipc_lifecycle_subscribe_and_version_check() {
     // Mode change emits ModeChanged + Announcement + StateChanged.
     match cli
         .send(ResidentCommand::SetMode {
-            mode: "Clean".to_string(),
+            mode: DictationMode::Clean,
         })
         .unwrap()
     {
@@ -274,7 +275,7 @@ fn daemon_ipc_lifecycle_subscribe_and_version_check() {
                 {
                     saw_listening = true;
                 }
-                ResidentEvent::ModeChanged { mode } if mode == "Clean" => {
+                ResidentEvent::ModeChanged { mode } if mode == DictationMode::Clean => {
                     saw_mode_clean = true;
                 }
                 _ => {}
@@ -359,7 +360,8 @@ fn end_to_end_live_wav_silero_vad_engine_cleanup_flac_delivery_and_reprocess() {
         data_dir: data_dir.clone(),
         enable_pill: Some(false),
         enable_hotkeys: false,
-        mode: Some("Direct".to_string()),
+        enable_tray: false,
+        mode: Some(DictationMode::Direct),
         idle_evict_after: Duration::from_secs(60),
         cleanup: CleanupConfig {
             enhanced_provider: Some(Arc::new(TimeoutEnhancedProvider::new())),
@@ -513,7 +515,7 @@ fn end_to_end_live_wav_silero_vad_engine_cleanup_flac_delivery_and_reprocess() {
         .send(ResidentCommand::ReprocessTake {
             capture_id: cid.clone(),
             model_id: Some(MODEL_COHERE2_2B.to_string()),
-            mode: Some("Clean".to_string()),
+            mode: Some(DictationMode::Clean),
             tier: Some(CleanupTier::Raw),
         })
         .unwrap()
@@ -630,6 +632,7 @@ fn quiet_audio_still_transcribes_and_cancel_aborts_delivery() {
         data_dir: data_dir.clone(),
         enable_pill: Some(false),
         enable_hotkeys: false,
+        enable_tray: false,
         capture_factory: Some(capture_factory),
         asr_loader: Some(Arc::new(StubLoader {
             calls: Arc::new(AtomicUsize::new(0)),
@@ -757,6 +760,7 @@ fn busy_rejects_overlapping_take_during_processing_and_config_persists_across_re
         data_dir: data_dir.clone(),
         enable_pill: Some(false),
         enable_hotkeys: false,
+        enable_tray: false,
         capture_factory: Some(Arc::new(ReplayCaptureFactory::new(vec![0.1f32; 8_000], 16_000))),
         asr_loader: Some(Arc::new(StubLoader {
             calls: Arc::new(AtomicUsize::new(0)),
@@ -770,7 +774,7 @@ fn busy_rejects_overlapping_take_during_processing_and_config_persists_across_re
 
     let mut cli = ResidentClient::connect(&socket).unwrap();
     cli.send(ResidentCommand::SetMode {
-        mode: "Notes".to_string(),
+        mode: DictationMode::Clean,
     })
     .unwrap();
     cli.send(ResidentCommand::SetPill {
@@ -802,13 +806,14 @@ fn busy_rejects_overlapping_take_during_processing_and_config_persists_across_re
         socket_path: socket.clone(),
         data_dir,
         enable_hotkeys: false,
+        enable_tray: false,
         ..Default::default()
     })
     .unwrap();
     let mut cli2 = ResidentClient::connect(&socket).unwrap();
     match cli2.send(ResidentCommand::Status).unwrap() {
         ResidentReply::Status { status } => {
-            assert_eq!(status.mode, "Notes");
+            assert_eq!(status.mode, DictationMode::Clean);
             assert!(!status.pill_enabled);
             assert_eq!(status.pill_theme, "light");
         }
@@ -816,4 +821,223 @@ fn busy_rejects_overlapping_take_during_processing_and_config_persists_across_re
     }
     let _ = cli2.send(ResidentCommand::Shutdown);
     daemon2.wait_and_cleanup();
+}
+
+#[test]
+fn settings_validate_persist_and_export_finished_takes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let socket = tmp.path().join("settings.sock");
+    let data_dir = tmp.path().join("data");
+    let export_dir = tmp.path().join("recordings");
+    std::fs::create_dir_all(data_dir.join("models")).unwrap();
+    std::fs::create_dir_all(&export_dir).unwrap();
+    std::fs::write(data_dir.join("models/cohere2-nano.gguf"), b"GGUF").unwrap();
+    let start = || {
+        ResidentDaemon::start(DaemonConfig {
+            socket_path: socket.clone(),
+            data_dir: data_dir.clone(),
+            enable_pill: Some(false),
+            enable_hotkeys: false,
+        enable_tray: false,
+            capture_factory: Some(Arc::new(ReplayCaptureFactory::new(vec![0.1f32; 8_000], 16_000))),
+            asr_loader: Some(Arc::new(StubLoader {
+                calls: Arc::new(AtomicUsize::new(0)),
+                loads: Arc::new(AtomicUsize::new(0)),
+                delay: Duration::from_millis(5),
+                text: "exported take".to_string(),
+            })),
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let error_code = |reply| match reply {
+        ResidentReply::Error { code, .. } => code,
+        other => panic!("expected Error, got {other:?}"),
+    };
+
+    let daemon = start();
+    let mut cli = ResidentClient::connect(&socket).unwrap();
+    let hotkey = |hotkey: &str| ResidentCommand::SetHotkey { hotkey: hotkey.to_string() };
+    assert_eq!(error_code(cli.send(hotkey("A")).unwrap()), "invalid_hotkey");
+    cli.send(hotkey("Alt+F9")).unwrap();
+    cli.send(ResidentCommand::SetInputDevice {
+        device: Some("usb-mic".to_string()),
+    })
+    .unwrap();
+    let folder = |path: &Path| ResidentCommand::SetAudioExportDir {
+        path: Some(path.display().to_string()),
+    };
+    let missing = folder(&tmp.path().join("missing"));
+    assert_eq!(error_code(cli.send(missing).unwrap()), "invalid_folder");
+    cli.send(folder(&export_dir)).unwrap();
+    let nothing_published = ResidentCommand::InstallModel {
+        model_id: "silero-vad".to_string(),
+        source_path: None,
+    };
+    assert_eq!(error_code(cli.send(nothing_published).unwrap()), "download_unavailable");
+
+    // Test recordings are not kept, so only the scratch take is exported.
+    for target in [StagedTarget::Test, StagedTarget::Scratch] {
+        cli.send(ResidentCommand::StartStaged { target }).unwrap();
+        wait_for_listening(&mut cli);
+        cli.send(ResidentCommand::Stop).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match cli.send(ResidentCommand::Status).unwrap() {
+                ResidentReply::Status { status }
+                    if status.phase == DaemonPhase::Idle && status.active_take.is_none() =>
+                {
+                    break
+                }
+                _ if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+                other => panic!("take did not finish: {other:?}"),
+            }
+        }
+    }
+    // Shutting down right after a take still writes its export.
+    let _ = cli.send(ResidentCommand::Shutdown);
+    daemon.wait_and_cleanup();
+    let files: Vec<_> = std::fs::read_dir(&export_dir).unwrap().flatten().collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+    let name = files[0].file_name().into_string().unwrap();
+    assert!(name.starts_with("starling-") && name.ends_with(".wav") && !name.contains(':'));
+    let wav = std::fs::read(files[0].path()).unwrap();
+    let pcm = starling_dictation::audio::decode_pcm16_wav(&wav).unwrap();
+    assert_eq!((pcm.sample_rate, pcm.channels), (16_000, 1));
+    assert!(!pcm.samples.is_empty());
+
+    let daemon = start();
+    let mut cli = ResidentClient::connect(&socket).unwrap();
+    match cli.send(ResidentCommand::Status).unwrap() {
+        ResidentReply::Status { status } => {
+            assert_eq!(status.hotkey, "Alt+F9");
+            assert_eq!(status.input_device.as_deref(), Some("usb-mic"));
+            assert_eq!(status.audio_export_dir, Some(export_dir.display().to_string()));
+        }
+        other => panic!("expected Status, got {other:?}"),
+    }
+    let _ = cli.send(ResidentCommand::Shutdown);
+    daemon.wait_and_cleanup();
+}
+
+#[test]
+fn a_silent_microphone_is_reported_and_never_transcribed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let socket = tmp.path().join("silent.sock");
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(data_dir.join("models")).unwrap();
+    std::fs::write(data_dir.join("models/cohere2-nano.gguf"), b"GGUF").unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let daemon = ResidentDaemon::start(DaemonConfig {
+        socket_path: socket.clone(),
+        data_dir: data_dir.clone(),
+        enable_pill: Some(false),
+        enable_hotkeys: false,
+        enable_tray: false,
+        capture_factory: Some(Arc::new(ReplayCaptureFactory::new(vec![0.0; 40_000], 16_000))),
+        asr_loader: Some(Arc::new(StubLoader {
+            calls: calls.clone(),
+            loads: Arc::new(AtomicUsize::new(0)),
+            delay: Duration::ZERO,
+            text: "made up".to_string(),
+        })),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut sub = ResidentClient::connect(&socket).unwrap();
+    sub.send(ResidentCommand::Subscribe).unwrap();
+    let mut cli = ResidentClient::connect(&socket).unwrap();
+    cli.send(ResidentCommand::StartStaged {
+        target: StagedTarget::Scratch,
+    })
+    .unwrap();
+
+    let mut error = |expected: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Ok(ResidentResponse::Event {
+                event: ResidentEvent::Error { code, message },
+                ..
+            }) = sub.read_event()
+            {
+                assert_eq!(code, expected);
+                assert!(message.contains("silence") && message.contains("mute switch"), "{message}");
+                return;
+            }
+        }
+        panic!("no {expected}");
+    };
+    error("microphone_silent");
+    cli.send(ResidentCommand::Stop).unwrap();
+    error("take_failed");
+
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    match cli.send(ResidentCommand::ListHistory { offset: 0, limit: 1 }).unwrap() {
+        ResidentReply::History { total, .. } => assert_eq!(total, 0),
+        other => panic!("expected History, got {other:?}"),
+    }
+    cli.send(ResidentCommand::Shutdown).unwrap();
+    daemon.wait_and_cleanup();
+}
+
+#[test]
+fn language_and_retention_settings_are_checked_and_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let socket = tmp.path().join("settings.sock");
+    let data_dir = tmp.path().join("data");
+    let start = || {
+        ResidentDaemon::start(DaemonConfig {
+            socket_path: socket.clone(),
+            data_dir: data_dir.clone(),
+            enable_pill: Some(false),
+            enable_hotkeys: false,
+            enable_tray: false,
+            preview_lifecycle: true,
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let status = |reply: ResidentReply| match reply {
+        ResidentReply::Status { status } => status,
+        other => panic!("expected Status, got {other:?}"),
+    };
+    let daemon = start();
+    let mut cli = ResidentClient::connect(&socket).unwrap();
+    let initial = status(cli.send(ResidentCommand::Status).unwrap());
+    assert_eq!((initial.language.as_deref(), initial.audio_retention_days), (Some("en"), None));
+    assert!(initial.toggle_command.ends_with("--toggle"));
+    assert!(initial.toggle_command.contains("settings.sock"));
+
+    for (command, expected) in [
+        (
+            ResidentCommand::SetLanguage {
+                language: Some("tlh".to_string()),
+            },
+            "invalid_language",
+        ),
+        (ResidentCommand::SetAudioRetention { days: Some(0) }, "invalid_retention"),
+        (
+            ResidentCommand::GetTakeAudio {
+                capture_id: "nope".to_string(),
+            },
+            "audio_unavailable",
+        ),
+    ] {
+        match cli.send(command).unwrap() {
+            ResidentReply::Error { code, .. } => assert_eq!(code, expected),
+            other => panic!("expected {expected}, got {other:?}"),
+        }
+    }
+    cli.send(ResidentCommand::SetLanguage { language: None }).unwrap();
+    let set = status(cli.send(ResidentCommand::SetAudioRetention { days: Some(30) }).unwrap());
+    assert_eq!((set.language, set.audio_retention_days), (None, Some(30)));
+    cli.send(ResidentCommand::Shutdown).unwrap();
+    daemon.wait_and_cleanup();
+
+    let daemon = start();
+    let mut cli = ResidentClient::connect(&socket).unwrap();
+    let kept = status(cli.send(ResidentCommand::Status).unwrap());
+    assert_eq!((kept.language, kept.audio_retention_days), (None, Some(30)));
+    cli.send(ResidentCommand::Shutdown).unwrap();
+    daemon.wait_and_cleanup();
 }

@@ -14,13 +14,16 @@
 //! - Focus-safe text delivery (`starling-insertion`) + clipboard restore + `LastDictation`
 //! - Dynamic `starling-pill` projection with terminal auto-dismiss & live theme updates
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex, PoisonError};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use starling_dictation::engine::download::DownloadError;
 use starling_dictation::engine::process_rss;
+use starling_dictation::microphone::{list_input_choices, InputProblem};
 use starling_engine::vad::VadConfig;
 use starling_engine::CancelToken;
 use starling_insertion::paste::ClipboardAccess;
@@ -29,11 +32,13 @@ use starling_pill::{
     create_surface, split_preview_tail, PillPhase, PillRenderer, PillState, PillSurface,
     PillSurfaceConfig, PillThemeMode,
 };
+use starling_platform::autostart;
+use starling_platform::tray::{Tray, TrayAction};
 use starling_platform::{
     default_announcer, default_mixer, evaluate, gather, recover_ducking, Activation,
     ActivationConfig, Announcement, AnnouncementPriority, AnnouncementSink, AudioMixer,
     BindingAction, BindingSet, CheckLine, DeliveryCoordinator, DuckController, Effect,
-    NativeAnnouncer, Shortcut, SystemClipboard, ThrottledAnnouncer, Verdict,
+    DesktopShortcut, GlobalHotkeyListener, ListenerEvent, NativeAnnouncer, Shortcut, ShortcutFacts, SystemClipboard, ThrottledAnnouncer, Verdict,
 };
 use starling_processing::CancelToken as ProcessingCancelToken;
 use starling_runtime_host::auth::default_policy;
@@ -41,17 +46,18 @@ use starling_runtime_host::platform::{self, Probe, TransportConn, TransportListe
 
 use crate::capture::{to_16k_mono, ActiveCapture, CaptureFactory, CpalCaptureFactory};
 use crate::cleanup::{run_cleanup, CleanupConfig};
+use crate::download::{download, total_bytes};
 use crate::engine_worker::{
     compute_stable_words, AsrLoader, EngineWorker, DEFAULT_IDLE_EVICT_AFTER,
 };
 use crate::models::{
-    count_installed_asr_models, default_data_dir, find_catalog_entry, list_model_dtos,
-    register_local_model, remove_model, resolve_model_path, BackendPreference, ResidentConfigFile,
-    MODEL_SILERO_VAD,
+    builtin_catalog, count_installed_asr_models, default_data_dir, find_catalog_entry, list_model_dtos,
+    register_local_model, remove_model, resolve_model_path, BackendPreference, EngineModelEntry,
+    ResidentConfigFile, MODEL_SILERO_VAD,
 };
 use crate::protocol::{
-    read_frame, write_frame, CheckLineDto, CleanupTier, DaemonPhase, DaemonStatus,
-    DictionaryEntryDto, ModelInstallDto, ResidentCommand, ResidentEvent, ResidentReply,
+    read_frame, write_frame, CheckLineDto, CleanupTier, DaemonPhase, DaemonStatus, DictationMode,
+    DictionaryEntryDto, InputDeviceDto, ModelInstallDto, ResidentCommand, ResidentEvent, ResidentReply,
     ResidentRequest, ResidentResponse, StagedTarget, SystemCheckDto, PROTOCOL_VERSION,
 };
 use crate::schema::export_contract_schema;
@@ -63,13 +69,17 @@ const CAPTURE_TICK_INTERVAL: Duration = Duration::from_millis(80);
 const LIVE_PREVIEW_INTERVAL: Duration = Duration::from_millis(900);
 const LIVE_PREVIEW_MIN_SAMPLES: usize = 16_000; // 1.0 s
 const LIVE_PREVIEW_WINDOW_SAMPLES: usize = 16_000 * 12; // cap preview window at 12 s
+const DOWNLOAD_EVENT_INTERVAL: Duration = Duration::from_millis(250);
+const HOTKEY_REBIND_TIMEOUT: Duration = Duration::from_secs(3);
 const IDLE_EVICT_SWEEP_INTERVAL: Duration = Duration::from_millis(250);
 const SUBSCRIBER_QUEUE: usize = 64;
 const SUBSCRIBER_TELEMETRY_RESERVE: usize = 16;
 const MAX_CONNECTIONS: usize = 32;
-const MAX_MODE_LEN: usize = 64;
 const MAX_DICTIONARY_ENTRIES: usize = 500;
 const MAX_DICTIONARY_FIELD_LEN: usize = 128;
+/// Digital silence this long into a take means the microphone is muted or blocked.
+const SILENCE_WARNING_SAMPLES: usize = 16_000 * 2;
+const UPKEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const PILL_DELIVERED_TTL: Duration = Duration::from_millis(1800);
 const PILL_FAILED_TTL: Duration = Duration::from_millis(3200);
 
@@ -105,14 +115,16 @@ pub struct DaemonConfig {
     pub click_through: bool,
     pub screen_share_excluded: bool,
     /// `Some` explicitly overrides persisted `config.json`; `None` preserves it.
-    pub mode: Option<String>,
+    pub mode: Option<DictationMode>,
     pub allow_unverified: bool,
     /// Allow IPC/pill lifecycle preview transitions without real audio capture
     /// or inference engine (deterministic headless UI/CI testing).
     pub preview_lifecycle: bool,
-    /// Optional global dictation hotkey (e.g. `"Ctrl+Shift+Space"`).
+    /// `Some` explicitly overrides persisted `config.json`; `None` preserves it.
     pub hotkey: Option<String>,
     pub enable_hotkeys: bool,
+    /// Show the notification-area icon.
+    pub enable_tray: bool,
     pub idle_evict_after: Duration,
     pub cleanup: CleanupConfig,
     /// Optional injected collaborators for tests (default to real production implementations).
@@ -136,8 +148,9 @@ impl Default for DaemonConfig {
             mode: None,
             allow_unverified: false,
             preview_lifecycle: false,
-            hotkey: Some("Ctrl+Shift+Space".to_string()),
+            hotkey: None,
             enable_hotkeys: true,
+            enable_tray: true,
             idle_evict_after: DEFAULT_IDLE_EVICT_AFTER,
             cleanup: CleanupConfig::default(),
             capture_factory: None,
@@ -159,6 +172,35 @@ struct ActiveTakeContext {
     worker: Option<JoinHandle<()>>,
 }
 
+/// A running or failed model download. Its `cancel` flag doubles as identity,
+/// so a stopped worker cannot report over the download that replaced it.
+struct Download {
+    cancel: Arc<AtomicBool>,
+    install: ModelInstallDto,
+}
+
+enum HotkeyChange {
+    Bind(BindingSet),
+    /// Open the desktop's own shortcut dialog.
+    Configure,
+}
+
+/// Asks the hotkey thread, which owns the listener, to change the shortcut.
+struct HotkeyRequest {
+    change: HotkeyChange,
+    done: mpsc::SyncSender<Result<(), String>>,
+}
+
+/// Work for the audio thread, off the delivery critical path.
+enum AudioJob {
+    /// A take was saved: export it when configured, then compress it.
+    Finished(String),
+    /// Audio became due for deletion.
+    Upkeep,
+    /// The daemon is exiting and no more takes will finish.
+    Stop,
+}
+
 struct Subscriber {
     tx: mpsc::SyncSender<ResidentResponse>,
     queued: Arc<AtomicUsize>,
@@ -177,6 +219,12 @@ struct SharedState {
     pill_enabled: bool,
     pill_theme: PillThemeMode,
     shortcut_backend: String,
+    hotkey_error: Option<String>,
+    /// The key as the desktop reports it, when the desktop owns it.
+    desktop_hotkey: Option<String>,
+    downloads: BTreeMap<&'static str, Download>,
+    start_at_login: bool,
+    toggle_command: String,
     a11y_backend: String,
     a11y_available: bool,
     allow_unverified: bool,
@@ -213,7 +261,7 @@ impl SharedState {
                 self.active_ctx.as_ref().map(|c| c.take_id)
             }),
             elapsed_ms,
-            mode: self.config.mode.clone(),
+            mode: self.config.mode,
             last_dictation_available,
             live_preview: self.live_preview.clone(),
             stable_words: self.stable_words,
@@ -224,6 +272,21 @@ impl SharedState {
             pill_enabled: self.pill_enabled,
             pill_theme: theme_to_str(self.pill_theme).to_string(),
             shortcut_backend: self.shortcut_backend.clone(),
+            hotkey: self
+                .desktop_hotkey
+                .clone()
+                .unwrap_or_else(|| self.config.hotkey.clone()),
+            hotkey_error: self.hotkey_error.clone(),
+            input_device: self.config.input_device.clone(),
+            audio_export_dir: self
+                .config
+                .audio_export_dir
+                .as_ref()
+                .map(|p| p.display().to_string()),
+            language: self.config.language.clone(),
+            audio_retention_days: self.config.audio_retention_days,
+            start_at_login: self.start_at_login,
+            toggle_command: self.toggle_command.clone(),
             a11y_backend: self.a11y_backend.clone(),
             a11y_available: self.a11y_available,
             allow_unverified: self.allow_unverified,
@@ -268,6 +331,20 @@ impl SharedState {
         });
     }
 
+    /// Reports one model's install state to every client.
+    fn broadcast_install(&mut self, engine: &EngineWorker, id: &str, install: ModelInstallDto) {
+        let eng = engine.status();
+        let active = self.config.active_model_id.as_deref() == Some(id);
+        self.broadcast(ResidentEvent::ModelStatus {
+            model_id: id.to_string(),
+            install,
+            active,
+            loaded: eng.loaded && eng.model_id.as_deref() == Some(id),
+            backend: eng.backend,
+            device: eng.device,
+        });
+    }
+
     fn reap_finished_workers(&mut self) {
         let done: Vec<JoinHandle<()>> = {
             let mut remaining = Vec::new();
@@ -308,7 +385,11 @@ struct DaemonDeps {
     click_through: bool,
     screen_share_excluded: bool,
     shutdown: Arc<AtomicBool>,
-    compression_tx: mpsc::Sender<String>,
+    audio_tx: mpsc::Sender<AudioJob>,
+    /// The command that starts this daemon again with the same endpoint and data.
+    own_command: Vec<String>,
+    /// `None` when global shortcuts are disabled for this process.
+    hotkey_tx: Option<mpsc::Sender<HotkeyRequest>>,
     /// Serializes clone -> save -> commit updates to `config.json`.
     config_mu: Mutex<()>,
 }
@@ -335,11 +416,23 @@ impl DaemonDeps {
 
     fn models_reply(&self) -> ResidentReply {
         let eng = self.engine.status();
-        let (config, active_model_id) = {
+        let (config, active_model_id, downloads) = {
             let state = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-            (state.config.clone(), state.config.active_model_id.clone())
+            let downloads: BTreeMap<_, _> = state
+                .downloads
+                .iter()
+                .map(|(id, d)| (*id, d.install.clone()))
+                .collect();
+            (state.config.clone(), state.config.active_model_id.clone(), downloads)
         };
-        let models = list_model_dtos(&self.models_dir, &config, eng.model_id.as_deref());
+        let mut models = list_model_dtos(&self.models_dir, &config, eng.model_id.as_deref());
+        for model in &mut models {
+            if model.install == ModelInstallDto::NotInstalled {
+                if let Some(install) = downloads.get(model.id.as_str()) {
+                    model.install = install.clone();
+                }
+            }
+        }
         ResidentReply::Models {
             models,
             active_model_id,
@@ -365,7 +458,7 @@ impl DaemonDeps {
             .ok_or_else(|| format!("selected model {id:?} is not in the catalog"))?;
         let path = resolve_model_path(&entry, &self.models_dir, &config).ok_or_else(|| {
             format!(
-                "model {id} is not installed; install a checkpoint via install_model or HF cache"
+                "model {id} is not installed; download it in Starling under Models"
             )
         })?;
         Ok((id, path, backend_pref))
@@ -506,14 +599,17 @@ impl ResidentDaemon {
             .map_err(|e| format!("failed to set non-blocking listener: {e}"))?;
 
         let mut persisted = ResidentConfigFile::load(&config.data_dir);
-        if let Some(mode) = config.mode.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
-            persisted.mode = mode.to_string();
+        if let Some(mode) = config.mode {
+            persisted.mode = mode;
         }
         if let Some(enabled) = config.enable_pill {
             persisted.pill_enabled = enabled;
         }
         if let Some(theme) = config.theme {
             persisted.pill_theme = theme_to_str(theme).to_string();
+        }
+        if let Some(hotkey) = config.hotkey.clone() {
+            persisted.hotkey = hotkey;
         }
         let pill_enabled = persisted.pill_enabled;
         let pill_theme = parse_theme(&persisted.pill_theme).unwrap_or(PillThemeMode::Dark);
@@ -572,7 +668,7 @@ impl ResidentDaemon {
         let capture_factory = config
             .capture_factory
             .clone()
-            .unwrap_or_else(|| Arc::new(CpalCaptureFactory::default()));
+            .unwrap_or_else(|| Arc::new(CpalCaptureFactory));
         let clipboard_factory = config
             .clipboard_factory
             .clone()
@@ -596,39 +692,21 @@ impl ResidentDaemon {
         };
 
         let audio_attached = !config.preview_lifecycle || config.capture_factory.is_some();
-        let shortcut_backend = if !config.enable_hotkeys {
-            "disabled".to_string()
-        } else if starling_platform::wayland_session() {
-            "x11-xwayland".to_string()
-        } else if cfg!(windows) {
-            "win32".to_string()
-        } else if cfg!(target_os = "macos") {
-            "macos".to_string()
+        // The listener thread replaces this once it knows.
+        let shortcut_backend = if config.enable_hotkeys {
+            "starting"
         } else {
-            "x11".to_string()
-        };
+            "disabled"
+        }
+        .to_string();
 
-        // Background FLAC compression worker (off the delivery critical path).
-        let (compression_tx, compression_rx) = mpsc::channel::<String>();
-        let store_comp = store.clone();
-        let sd_comp = shutdown.clone();
-        let comp_handle = std::thread::Builder::new()
-            .name("starling-flac-compress".into())
-            .spawn(move || {
-                while !sd_comp.load(Ordering::SeqCst) {
-                    match compression_rx.recv_timeout(Duration::from_millis(200)) {
-                        Ok(capture_id) => {
-                            if let Err(err) = store_comp.compress_unlocked(&capture_id) {
-                                log::warn!("background FLAC compression failed for {capture_id}: {err}");
-                            }
-                        }
-                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    }
-                }
-            })
-            .map_err(|e| format!("failed to spawn FLAC worker: {e}"))?;
-        threads.push(comp_handle);
+        let (audio_tx, audio_rx) = mpsc::channel::<AudioJob>();
+        let own_command = own_command(&config);
+        if own_command.len() == 1 {
+            // Only the user's regular daemon may touch their login entry.
+            autostart::repair(&[&own_command[0]]);
+        }
+        let (hotkey_tx, hotkey_rx) = mpsc::channel::<HotkeyRequest>();
 
         let shared = Arc::new(Mutex::new(SharedState {
             activation: Activation::new(ActivationConfig::default()),
@@ -643,6 +721,12 @@ impl ResidentDaemon {
             pill_enabled,
             pill_theme,
             shortcut_backend,
+            hotkey_error: (!config.enable_hotkeys)
+                .then(|| "Global shortcuts are turned off (--no-hotkeys).".to_string()),
+            desktop_hotkey: None,
+            downloads: BTreeMap::new(),
+            start_at_login: autostart::is_enabled(),
+            toggle_command: toggle_command(&config.socket_path),
             a11y_backend,
             a11y_available,
             allow_unverified: config.allow_unverified,
@@ -678,9 +762,21 @@ impl ResidentDaemon {
             click_through: config.click_through,
             screen_share_excluded: config.screen_share_excluded,
             shutdown: shutdown.clone(),
-            compression_tx,
+            audio_tx,
+            own_command,
+            hotkey_tx: config.enable_hotkeys.then_some(hotkey_tx),
             config_mu: Mutex::new(()),
         });
+
+        // Audio export, compression and deletion.
+        {
+            let deps_audio = deps.clone();
+            let handle = std::thread::Builder::new()
+                .name("starling-audio".into())
+                .spawn(move || audio_worker(audio_rx, deps_audio))
+                .map_err(|e| format!("failed to spawn audio worker: {e}"))?;
+            threads.push(handle);
+        }
 
         // Idle model eviction sweeper.
         {
@@ -705,23 +801,24 @@ impl ResidentDaemon {
             threads.push(handle);
         }
 
-        // Optional global hotkey listener thread.
+        // Global hotkey listener thread. It also runs without a usable shortcut
+        // so that a later `set_hotkey` can bind one.
         if config.enable_hotkeys {
-            if let Some(hotkey_text) = config.hotkey.clone() {
-                if let Ok(shortcut) = Shortcut::parse(&hotkey_text) {
-                    let mut set = BindingSet::new();
-                    if set.add(BindingAction::Dictate, shortcut).is_ok() {
-                        let deps_hk = deps.clone();
-                        let handle = std::thread::Builder::new()
-                            .name("starling-hotkey-dispatch".into())
-                            .spawn(move || hotkey_loop(set, deps_hk))
-                            .map_err(|e| format!("failed to spawn hotkey thread: {e}"))?;
-                        threads.push(handle);
-                    }
-                } else {
-                    log::warn!("ignoring invalid hotkey specification {hotkey_text:?}");
-                }
-            }
+            let deps_hk = deps.clone();
+            let handle = std::thread::Builder::new()
+                .name("starling-hotkey-dispatch".into())
+                .spawn(move || hotkey_loop(hotkey_rx, deps_hk))
+                .map_err(|e| format!("failed to spawn hotkey thread: {e}"))?;
+            threads.push(handle);
+        }
+
+        if config.enable_tray {
+            let deps_tray = deps.clone();
+            let handle = std::thread::Builder::new()
+                .name("starling-tray-dispatch".into())
+                .spawn(move || tray_loop(&deps_tray))
+                .map_err(|e| format!("failed to spawn tray thread: {e}"))?;
+            threads.push(handle);
         }
 
         // IPC accept loop.
@@ -768,6 +865,11 @@ impl ResidentDaemon {
         self.shutdown.store(true, Ordering::SeqCst);
         let (active_ctx, finished) = {
             let mut st = self.deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
+            // Download workers are detached: one may sit in a connect timeout,
+            // and whatever it already wrote resumes next time.
+            for download in st.downloads.values() {
+                download.cancel.store(true, Ordering::Relaxed);
+            }
             (st.active_ctx.take(), std::mem::take(&mut st.finished_workers))
         };
         if let Some(mut ctx) = active_ctx {
@@ -790,6 +892,8 @@ impl ResidentDaemon {
         for w in late_finished {
             let _ = w.join();
         }
+        // Only now has every take been queued for export.
+        let _ = self.deps.audio_tx.send(AudioJob::Stop);
         // Synchronously restore any media streams still ducked on exit.
         self.deps.duck.shutdown_join();
         let threads = {
@@ -816,6 +920,120 @@ impl ResidentDaemon {
 impl Drop for ResidentDaemon {
     fn drop(&mut self) {
         self.cleanup();
+    }
+}
+
+/// A bundled program next to this one.
+fn sibling(name: &str) -> Option<PathBuf> {
+    let path = std::env::current_exe()
+        .ok()?
+        .with_file_name(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    path.is_file().then_some(path)
+}
+
+/// The desktop app this daemon is bundled with (`resources/starlingd` lies one
+/// level below `Starling`).
+fn bundled_app() -> Option<PathBuf> {
+    let app = std::env::current_exe()
+        .ok()?
+        .parent()?
+        .parent()?
+        .join(format!("Starling{}", std::env::consts::EXE_SUFFIX));
+    app.is_file().then_some(app)
+}
+
+fn own_command(config: &DaemonConfig) -> Vec<String> {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("starlingd"));
+    let mut command = vec![exe.display().to_string()];
+    for (flag, path, default) in [
+        ("--socket", &config.socket_path, default_socket_path()),
+        ("--data-dir", &config.data_dir, default_data_dir()),
+    ] {
+        if *path != default {
+            command.extend([flag.to_string(), path.display().to_string()]);
+        }
+    }
+    command
+}
+
+/// The command a user binds to a key where Starling cannot grab one.
+fn toggle_command(socket: &Path) -> String {
+    let quote = |path: &Path| {
+        let path = path.display().to_string();
+        let plain = |c: char| c.is_alphanumeric() || "/._-+:".contains(c);
+        if cfg!(windows) {
+            format!("\"{path}\"")
+        } else if path.chars().all(plain) {
+            path
+        } else {
+            format!("'{}'", path.replace('\'', r"'\''"))
+        }
+    };
+    let cli = sibling("starling").map_or("starling".to_string(), |path| quote(&path));
+    if socket == default_socket_path() {
+        format!("{cli} --toggle")
+    } else {
+        format!("{cli} --socket {} --toggle", quote(socket))
+    }
+}
+
+fn tray_loop(deps: &Arc<DaemonDeps>) {
+    let app = bundled_app();
+    let mut menu = vec![TrayAction::ToggleDictation, TrayAction::Quit];
+    if app.is_some() {
+        menu.insert(0, TrayAction::Open);
+    }
+    let (tx, actions) = mpsc::channel();
+    let Some(mut tray) = Tray::start(menu, tx) else {
+        return;
+    };
+    while !deps.shutdown.load(Ordering::SeqCst) {
+        let phase = {
+            let st = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
+            st.phase
+        };
+        tray.set_recording(matches!(phase, DaemonPhase::Starting | DaemonPhase::Listening));
+        match actions.recv_timeout(Duration::from_millis(150)) {
+            Ok(TrayAction::Open) => {
+                if let Some(app) = &app {
+                    open_app(app);
+                }
+            }
+            Ok(TrayAction::ToggleDictation) => {
+                if let ResidentReply::Error { message, .. } =
+                    dispatch_command(&ResidentCommand::Toggle, deps)
+                {
+                    log::warn!("tray toggle: {message}");
+                }
+            }
+            Ok(TrayAction::Quit) => {
+                {
+                    let mut st = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
+                    st.broadcast(ResidentEvent::Quitting);
+                }
+                deps.shutdown.store(true, Ordering::SeqCst);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return, // This desktop has no tray.
+        }
+    }
+}
+
+/// Opens the desktop app, which brings its window forward if it already runs.
+fn open_app(app: &Path) {
+    use std::process::{Command, Stdio};
+    let child = Command::new(app)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    match child {
+        Ok(mut child) => {
+            let _ = std::thread::Builder::new()
+                .name("starling-app-wait".into())
+                .spawn(move || child.wait());
+        }
+        Err(err) => log::warn!("could not open {}: {err}", app.display()),
     }
 }
 
@@ -864,20 +1082,52 @@ fn pump_win32_messages() {
     }
 }
 
-fn hotkey_loop(set: BindingSet, deps: Arc<DaemonDeps>) {
-    let listener = starling_platform::shortcut::GlobalHotkeyListener::start(&set);
+fn dictate_binding(hotkey: &str) -> Result<BindingSet, String> {
+    BindingSet::new().with_binding(BindingAction::Dictate, Shortcut::parse(hotkey)?)
+}
+
+fn hotkey_loop(changes: mpsc::Receiver<HotkeyRequest>, deps: Arc<DaemonDeps>) {
+    let (hotkey, declined) = {
+        let st = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        (st.config.hotkey.clone(), st.config.desktop_shortcut_declined)
+    };
+    let (set, invalid) = match dictate_binding(&hotkey) {
+        Ok(set) => (set, None),
+        Err(err) => (BindingSet::new(), Some(err)),
+    };
+    let mut listener = GlobalHotkeyListener::start(&set, !declined);
+    let error = invalid.or_else(|| listener.registration.clone().err());
+    if let Some(err) = &error {
+        log::warn!("global hotkey registration limited: {err}");
+    }
     {
         let mut st = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
         st.shortcut_backend = listener.backend.to_string();
+        st.hotkey_error = error;
     }
-    if let Err(err) = &listener.registration {
-        log::warn!("global hotkey registration limited: {err}");
-    }
+    broadcast_status(&deps);
     while !deps.shutdown.load(Ordering::SeqCst) {
+        if let Ok(change) = changes.try_recv() {
+            let answered = change.done.send(match &change.change {
+                HotkeyChange::Bind(set) => listener.rebind(set),
+                HotkeyChange::Configure => listener.configure(),
+            });
+            if answered.is_err() && matches!(change.change, HotkeyChange::Bind(_)) {
+                // The caller gave up and reported failure, so keep the saved shortcut.
+                let saved = {
+                    let st = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
+                    st.config.hotkey.clone()
+                };
+                if let Err(err) = dictate_binding(&saved).and_then(|set| listener.rebind(&set)) {
+                    log::warn!("could not restore the shortcut: {err}");
+                }
+            }
+        }
         #[cfg(windows)]
         pump_win32_messages();
         match listener.events.recv_timeout(Duration::from_millis(50)) {
-            Ok(ev) => match ev.action {
+            Ok(ListenerEvent::Desktop(state)) => note_desktop_shortcut(&deps, state),
+            Ok(ListenerEvent::Key(ev)) => match ev.action {
                 BindingAction::Dictate => {
                     let effect = {
                         let mut st = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
@@ -902,11 +1152,7 @@ fn hotkey_loop(set: BindingSet, deps: Arc<DaemonDeps>) {
                 BindingAction::ToggleMode if ev.pressed => {
                     let next = {
                         let st = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
-                        if st.config.mode.eq_ignore_ascii_case("Direct") {
-                            "Clean"
-                        } else {
-                            "Direct"
-                        }
+                        st.config.mode.toggled()
                     };
                     let _ = dispatch_set_mode(&deps, next);
                 }
@@ -914,6 +1160,111 @@ fn hotkey_loop(set: BindingSet, deps: Arc<DaemonDeps>) {
             },
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
+fn broadcast_status(deps: &Arc<DaemonDeps>) {
+    let status = deps.status();
+    let mut st = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
+    st.broadcast(ResidentEvent::StateChanged { status });
+}
+
+/// Publishes what the desktop did with the shortcut it owns.
+fn note_desktop_shortcut(deps: &Arc<DaemonDeps>, state: DesktopShortcut) {
+    let mut declined = None;
+    let (keys, error) = match state {
+        DesktopShortcut::Waiting => (
+            String::new(),
+            Some("Waiting for your desktop's shortcut dialog.".to_string()),
+        ),
+        DesktopShortcut::Bound { trigger } => {
+            declined = Some(false);
+            (trigger, None)
+        }
+        DesktopShortcut::Declined => {
+            declined = Some(true);
+            (String::new(), Some("No key is assigned yet.".to_string()))
+        }
+        DesktopShortcut::Failed { reason } => {
+            log::warn!("desktop shortcut: {reason}");
+            (String::new(), Some(format!("Desktop portal: {reason}.")))
+        }
+    };
+    let guard = deps.config_mu.lock().unwrap_or_else(PoisonError::into_inner);
+    let changed = {
+        let mut st = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        st.desktop_hotkey = Some(keys);
+        st.hotkey_error = error;
+        declined.filter(|d| *d != st.config.desktop_shortcut_declined)
+    };
+    if let Some(declined) = changed {
+        let saved = update_config(deps, &guard, |c| c.desktop_shortcut_declined = declined);
+        if !matches!(saved, ResidentReply::Error { .. }) {
+            return;
+        }
+    }
+    broadcast_status(deps);
+}
+
+/// Exports and compresses finished takes, and erases audio that is due.
+fn audio_worker(jobs: mpsc::Receiver<AudioJob>, deps: Arc<DaemonDeps>) {
+    let export = |capture_id: &str| {
+        let dir = {
+            let st = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
+            st.config.audio_export_dir.clone()
+        };
+        let Some(dir) = dir else { return };
+        if let Err(err) = deps.store.export_wav(capture_id, &dir) {
+            log::warn!("audio export failed for {capture_id}: {err}");
+            let mut st = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
+            st.broadcast(ResidentEvent::Error {
+                code: "audio_export_failed".to_string(),
+                message: format!("{err}. The recording is still in History."),
+            });
+        }
+    };
+    let busy = || {
+        let st = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        st.active_ctx.is_some() || deps.shutdown.load(Ordering::SeqCst)
+    };
+    let mut next_upkeep = Instant::now();
+    loop {
+        if Instant::now() >= next_upkeep && !busy() {
+            next_upkeep = Instant::now() + UPKEEP_INTERVAL;
+            let days = {
+                let st = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
+                st.config.audio_retention_days
+            };
+            match deps.store.upkeep(days, busy) {
+                Ok(true) => {
+                    let mut st = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
+                    st.broadcast(ResidentEvent::HistoryUpdated {
+                        capture_id: String::new(),
+                        action: "audio_expired".to_string(),
+                    });
+                }
+                Ok(false) => {}
+                Err(err) => log::warn!("{err}"),
+            }
+            if busy() {
+                // A take started and cut this short.
+                next_upkeep = Instant::now() + Duration::from_secs(5);
+            }
+        }
+        match jobs.recv_timeout(Duration::from_millis(200)) {
+            Ok(AudioJob::Upkeep) => next_upkeep = Instant::now(),
+            Ok(AudioJob::Finished(capture_id)) => {
+                export(&capture_id);
+                if deps.shutdown.load(Ordering::SeqCst) {
+                    continue; // Compression can happen after a restart, an export cannot.
+                }
+                if let Err(err) = deps.store.compress_unlocked(&capture_id) {
+                    log::warn!("background FLAC compression failed for {capture_id}: {err}");
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Ok(AudioJob::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }
     }
 }
@@ -1131,6 +1482,10 @@ fn handle_connection(mut conn: Box<dyn TransportConn>, deps: Arc<DaemonDeps>) {
                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 }
             }
+            // Whatever preceded the shutdown, `quitting` above all.
+            for msg in rx.try_iter() {
+                let _ = write_frame(&mut conn, &msg);
+            }
             return;
         }
 
@@ -1164,7 +1519,15 @@ fn dispatch_command(command: &ResidentCommand, deps: &Arc<DaemonDeps>) -> Reside
             status: deps.status(),
         },
         ResidentCommand::SystemCheck => {
-            let mut report = evaluate(&gather());
+            let status = deps.status();
+            let mut facts = gather();
+            facts.shortcut = Some(ShortcutFacts {
+                backend: status.shortcut_backend,
+                keys: status.hotkey,
+                toggle_command: status.toggle_command,
+                error: status.hotkey_error,
+            });
+            let mut report = evaluate(&facts);
             append_engine_diagnostics(deps, &mut report.lines);
             let ok = !report.lines.iter().any(|l| l.verdict == Verdict::Missing);
             let dto = SystemCheckDto {
@@ -1183,7 +1546,7 @@ fn dispatch_command(command: &ResidentCommand, deps: &Arc<DaemonDeps>) -> Reside
                 message: Some("shutting down".to_string()),
             }
         }
-        ResidentCommand::SetMode { mode } => dispatch_set_mode(deps, mode),
+        ResidentCommand::SetMode { mode } => dispatch_set_mode(deps, *mode),
         ResidentCommand::SetPill { enabled, theme } => {
             let Some(parsed_theme) = parse_theme(theme) else {
                 return ResidentReply::Error {
@@ -1232,31 +1595,88 @@ fn dispatch_command(command: &ResidentCommand, deps: &Arc<DaemonDeps>) -> Reside
             ResidentReply::Status { status }
         }
         ResidentCommand::SetCleanupTier { tier } => {
-            let _cfg_guard = deps.config_mu.lock().unwrap_or_else(PoisonError::into_inner);
-            let candidate = {
-                let st = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
-                let mut c = st.config.clone();
-                c.cleanup_tier = *tier;
-                c
-            };
-            if let Err(err) = candidate.save(&deps.data_dir) {
+            let guard = deps.config_mu.lock().unwrap_or_else(PoisonError::into_inner);
+            update_config(deps, &guard, |c| c.cleanup_tier = *tier)
+        }
+        ResidentCommand::SetHotkey { hotkey } => dispatch_set_hotkey(deps, hotkey.trim()),
+        ResidentCommand::ConfigureHotkey => dispatch_configure_hotkey(deps),
+        ResidentCommand::SetInputDevice { device } => {
+            let device = device.clone().filter(|id| !id.is_empty());
+            let guard = deps.config_mu.lock().unwrap_or_else(PoisonError::into_inner);
+            update_config(deps, &guard, |c| c.input_device = device)
+        }
+        ResidentCommand::ListInputDevices => match list_input_choices() {
+            Ok(choices) => ResidentReply::InputDevices {
+                devices: choices
+                    .into_iter()
+                    .map(|c| InputDeviceDto {
+                        id: c.id,
+                        label: c.label,
+                    })
+                    .collect(),
+            },
+            Err(message) => ResidentReply::Error {
+                code: "input_devices_unavailable".to_string(),
+                message,
+            },
+        },
+        ResidentCommand::SetAudioExportDir { path } => {
+            let dir = path.as_deref().map(PathBuf::from);
+            if let Some(Err(message)) = dir.as_deref().map(check_export_dir) {
                 return ResidentReply::Error {
-                    code: "persist_failed".to_string(),
-                    message: err,
+                    code: "invalid_folder".to_string(),
+                    message,
                 };
             }
-            let last_avail = deps.delivery.last_dictation.peek().is_some();
-            let models_count = count_installed_asr_models(&deps.models_dir, &candidate);
-            let status = {
-                let mut state = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
-                state.config = candidate;
-                let status = state.status_snapshot(last_avail, &deps.engine, models_count);
-                state.broadcast(ResidentEvent::StateChanged {
-                    status: status.clone(),
-                });
-                status
+            let guard = deps.config_mu.lock().unwrap_or_else(PoisonError::into_inner);
+            update_config(deps, &guard, |c| c.audio_export_dir = dir)
+        }
+        ResidentCommand::SetLanguage { language } => {
+            let known = |code: &String| {
+                builtin_catalog().iter().any(|m| m.languages.contains(&code.as_str()))
             };
-            ResidentReply::Status { status }
+            if let Some(code) = language.as_ref().filter(|code| !known(code)) {
+                return ResidentReply::Error {
+                    code: "invalid_language".to_string(),
+                    message: format!("no model understands the language {code:?}"),
+                };
+            }
+            let guard = deps.config_mu.lock().unwrap_or_else(PoisonError::into_inner);
+            update_config(deps, &guard, |c| c.language = language.clone())
+        }
+        ResidentCommand::SetAudioRetention { days } => {
+            if *days == Some(0) {
+                return ResidentReply::Error {
+                    code: "invalid_retention".to_string(),
+                    message: "recordings must be kept for at least one day".to_string(),
+                };
+            }
+            let guard = deps.config_mu.lock().unwrap_or_else(PoisonError::into_inner);
+            let reply = update_config(deps, &guard, |c| c.audio_retention_days = *days);
+            let _ = deps.audio_tx.send(AudioJob::Upkeep);
+            reply
+        }
+        ResidentCommand::SetStartAtLogin { enabled } => {
+            let command: Vec<&str> = deps.own_command.iter().map(String::as_str).collect();
+            let changed = if *enabled {
+                autostart::enable(&command)
+            } else {
+                autostart::disable()
+            };
+            if let Err(err) = changed {
+                return ResidentReply::Error {
+                    code: "autostart_failed".to_string(),
+                    message: format!("Could not change start at login: {err}."),
+                };
+            }
+            {
+                let mut st = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
+                st.start_at_login = *enabled;
+            }
+            broadcast_status(deps);
+            ResidentReply::Status {
+                status: deps.status(),
+            }
         }
         ResidentCommand::GetDictionary => {
             let entries = deps
@@ -1401,13 +1821,9 @@ fn dispatch_command(command: &ResidentCommand, deps: &Arc<DaemonDeps>) -> Reside
                 };
             };
             let Some(src) = source_path.as_deref().filter(|s| !s.trim().is_empty()) else {
-                return ResidentReply::Error {
-                    code: "download_not_pinned".to_string(),
-                    message: format!(
-                        "automatic download for {model_id} has no pinned SHA-256 yet; pass sourcePath to register a local .gguf or HF snapshot directory"
-                    ),
-                };
+                return start_download(deps, entry);
             };
+            stop_download(deps, entry.id);
             let _cfg_guard = deps.config_mu.lock().unwrap_or_else(PoisonError::into_inner);
             let mut candidate = deps
                 .shared
@@ -1447,7 +1863,26 @@ fn dispatch_command(command: &ResidentCommand, deps: &Arc<DaemonDeps>) -> Reside
                 },
             }
         }
+        ResidentCommand::CancelDownload { model_id } => {
+            if !stop_download(deps, model_id) {
+                return ResidentReply::Error {
+                    code: "no_download".to_string(),
+                    message: format!("{model_id} is not downloading"),
+                };
+            }
+            deps.models_reply()
+        }
         ResidentCommand::DeleteModel { model_id } => {
+            stop_download(deps, model_id);
+            // A model stays loaded for a while after another one is selected.
+            if deps.engine.status().model_id.as_deref() == Some(model_id.as_str()) {
+                if !deps.engine.unload_if_idle() {
+                    return ResidentReply::Error {
+                        code: "delete_failed".to_string(),
+                        message: "this model is in use; try again when it is idle".to_string(),
+                    };
+                }
+            }
             let _cfg_guard = deps.config_mu.lock().unwrap_or_else(PoisonError::into_inner);
             let mut candidate = deps
                 .shared
@@ -1464,6 +1899,7 @@ fn dispatch_command(command: &ResidentCommand, deps: &Arc<DaemonDeps>) -> Reside
                         .is_some_and(|e| resolve_model_path(&e, &deps.models_dir, &candidate).is_some());
                     {
                         let mut state = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
+                        let active = candidate.active_model_id.as_deref() == Some(model_id.as_str());
                         state.config = candidate;
                         if model_id == MODEL_SILERO_VAD && !still_installed {
                             state.vad_backend = "energy-fallback".to_string();
@@ -1475,7 +1911,7 @@ fn dispatch_command(command: &ResidentCommand, deps: &Arc<DaemonDeps>) -> Reside
                             } else {
                                 ModelInstallDto::NotInstalled
                             },
-                            active: false,
+                            active,
                             loaded: false,
                             backend: eng.backend,
                             device: eng.device,
@@ -1557,9 +1993,10 @@ fn dispatch_command(command: &ResidentCommand, deps: &Arc<DaemonDeps>) -> Reside
             model_id,
             mode,
             tier,
-        } => dispatch_reprocess(deps, capture_id, model_id.as_deref(), mode.as_deref(), *tier),
+        } => dispatch_reprocess(deps, capture_id, model_id.as_deref(), *mode, *tier),
         ResidentCommand::DeleteTake { capture_id } => match deps.store.delete_take(capture_id) {
             Ok(()) => {
+                let _ = deps.audio_tx.send(AudioJob::Upkeep);
                 let mut state = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
                 if state.last_capture_id.as_deref() == Some(capture_id.as_str()) {
                     state.last_capture_id = None;
@@ -1576,6 +2013,15 @@ fn dispatch_command(command: &ResidentCommand, deps: &Arc<DaemonDeps>) -> Reside
             }
             Err(err) => ResidentReply::Error {
                 code: "delete_failed".to_string(),
+                message: err,
+            },
+        },
+        ResidentCommand::GetTakeAudio { capture_id } => match deps.store.playback_wav(capture_id) {
+            Ok(path) => ResidentReply::TakeAudio {
+                path: path.display().to_string(),
+            },
+            Err(err) => ResidentReply::Error {
+                code: "audio_unavailable".to_string(),
                 message: err,
             },
         },
@@ -1694,24 +2140,237 @@ fn dispatch_cancel(deps: &Arc<DaemonDeps>) -> ResidentReply {
     }
 }
 
-fn dispatch_set_mode(deps: &Arc<DaemonDeps>, mode: &str) -> ResidentReply {
-    let trimmed = mode.trim();
-    if trimmed.is_empty()
-        || trimmed.chars().count() > MAX_MODE_LEN
-        || trimmed.chars().any(char::is_control)
-    {
+/// Applies `edit` to the configuration, persists it, and tells every client.
+/// Takes the `config_mu` guard so that callers can order other effects with it.
+fn update_config(
+    deps: &Arc<DaemonDeps>,
+    _guard: &MutexGuard<'_, ()>,
+    edit: impl FnOnce(&mut ResidentConfigFile),
+) -> ResidentReply {
+    let mut candidate = {
+        let st = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        st.config.clone()
+    };
+    edit(&mut candidate);
+    if let Err(message) = candidate.save(&deps.data_dir) {
         return ResidentReply::Error {
-            code: "invalid_mode".to_string(),
+            code: "persist_failed".to_string(),
+            message,
+        };
+    }
+    let last_avail = deps.delivery.last_dictation.peek().is_some();
+    let models_count = count_installed_asr_models(&deps.models_dir, &candidate);
+    let mut state = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
+    state.config = candidate;
+    let status = state.status_snapshot(last_avail, &deps.engine, models_count);
+    state.broadcast(ResidentEvent::StateChanged {
+        status: status.clone(),
+    });
+    ResidentReply::Status { status }
+}
+
+fn request_hotkey(
+    tx: &mpsc::Sender<HotkeyRequest>,
+    change: HotkeyChange,
+) -> Result<(), String> {
+    let (done, result) = mpsc::sync_channel(1);
+    tx.send(HotkeyRequest { change, done })
+        .map_err(|_| "the shortcut listener is not running".to_string())?;
+    result
+        .recv_timeout(HOTKEY_REBIND_TIMEOUT)
+        .map_err(|_| "the shortcut listener did not answer".to_string())?
+}
+
+fn dispatch_configure_hotkey(deps: &Arc<DaemonDeps>) -> ResidentReply {
+    let opened = match &deps.hotkey_tx {
+        Some(tx) => request_hotkey(tx, HotkeyChange::Configure),
+        None => Err("global shortcuts are turned off".to_string()),
+    };
+    match opened {
+        Ok(()) => ResidentReply::Status {
+            status: deps.status(),
+        },
+        Err(err) => ResidentReply::Error {
+            code: "hotkey_unavailable".to_string(),
+            message: format!("Could not open the shortcut dialog: {err}."),
+        },
+    }
+}
+
+fn dispatch_set_hotkey(deps: &Arc<DaemonDeps>, hotkey: &str) -> ResidentReply {
+    let set = match dictate_binding(hotkey) {
+        Ok(set) => set,
+        Err(message) => {
+            return ResidentReply::Error {
+                code: "invalid_hotkey".to_string(),
+                message,
+            }
+        }
+    };
+    let rebind = |set: BindingSet| match &deps.hotkey_tx {
+        Some(tx) => request_hotkey(tx, HotkeyChange::Bind(set)),
+        None => Ok(()), // Persisted for the next start with shortcuts on.
+    };
+    let guard = deps.config_mu.lock().unwrap_or_else(PoisonError::into_inner);
+    let (previous, previous_error) = {
+        let st = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        (st.config.hotkey.clone(), st.hotkey_error.clone())
+    };
+    if let Err(err) = rebind(set) {
+        return ResidentReply::Error {
+            code: "hotkey_unavailable".to_string(),
+            message: format!("Could not register this shortcut ({err}). {previous} is unchanged."),
+        };
+    }
+    let set_error = |error| {
+        let mut st = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        st.hotkey_error = error;
+    };
+    if deps.hotkey_tx.is_some() {
+        set_error(None);
+    }
+    let reply = update_config(deps, &guard, |c| c.hotkey = hotkey.to_string());
+    if matches!(reply, ResidentReply::Error { .. }) {
+        let _ = dictate_binding(&previous).and_then(rebind);
+        set_error(previous_error);
+    }
+    reply
+}
+
+/// Checks up front that takes can be exported to `dir`.
+fn check_export_dir(dir: &Path) -> Result<(), String> {
+    if !dir.is_absolute() || !dir.is_dir() {
+        return Err(format!("{} is not an existing folder", dir.display()));
+    }
+    let probe = dir.join(format!(".starling-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::write(&probe, b"")
+        .and_then(|()| std::fs::remove_file(&probe))
+        .map_err(|e| format!("Starling cannot write to {}: {e}", dir.display()))
+}
+
+fn start_download(deps: &Arc<DaemonDeps>, entry: EngineModelEntry) -> ResidentReply {
+    if entry.download.is_empty() {
+        return ResidentReply::Error {
+            code: "download_unavailable".to_string(),
             message: format!(
-                "mode name must be 1..={MAX_MODE_LEN} printable characters"
+                "no download is published for {}; choose a local checkpoint instead",
+                entry.label
             ),
         };
     }
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut state = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        let running = state
+            .downloads
+            .get(entry.id)
+            .is_some_and(|d| matches!(d.install, ModelInstallDto::Downloading { .. }));
+        if !running && resolve_model_path(&entry, &deps.models_dir, &state.config).is_none() {
+            let install = ModelInstallDto::Downloading {
+                done: 0,
+                total: total_bytes(entry.download),
+            };
+            let spawned = {
+                let (deps, entry, cancel) = (deps.clone(), entry.clone(), cancel.clone());
+                std::thread::Builder::new()
+                    .name("starling-model-download".into())
+                    .spawn(move || run_download(&deps, &entry, &cancel))
+            };
+            if let Err(err) = spawned {
+                return ResidentReply::Error {
+                    code: "download_failed".to_string(),
+                    message: format!("could not start the download: {err}"),
+                };
+            }
+            state.downloads.insert(
+                entry.id,
+                Download {
+                    cancel,
+                    install: install.clone(),
+                },
+            );
+            state.broadcast_install(&deps.engine, entry.id, install);
+        }
+    }
+    deps.models_reply()
+}
+
+/// Stops a running download. Returns whether there was one.
+fn stop_download(deps: &Arc<DaemonDeps>, model_id: &str) -> bool {
+    let mut state = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(download) = state.downloads.remove(model_id) else {
+        return false;
+    };
+    download.cancel.store(true, Ordering::Relaxed);
+    state.broadcast_install(&deps.engine, model_id, ModelInstallDto::NotInstalled);
+    matches!(download.install, ModelInstallDto::Downloading { .. })
+}
+
+fn run_download(deps: &Arc<DaemonDeps>, entry: &EngineModelEntry, cancel: &Arc<AtomicBool>) {
+    let total = total_bytes(entry.download);
+    // Applies only while this worker's download is still the current one.
+    let report = |install: ModelInstallDto| {
+        let mut state = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        match state.downloads.get_mut(entry.id) {
+            Some(d) if Arc::ptr_eq(&d.cancel, cancel) => d.install = install.clone(),
+            _ => return,
+        }
+        state.broadcast_install(&deps.engine, entry.id, install);
+    };
+    let last = std::cell::Cell::new(None::<Instant>);
+    let progress = |done| {
+        if last.get().is_none_or(|at| at.elapsed() >= DOWNLOAD_EVENT_INTERVAL) {
+            last.set(Some(Instant::now()));
+            report(ModelInstallDto::Downloading { done, total });
+        }
+    };
+    match download(entry.download, &deps.models_dir, &progress, cancel) {
+        Ok(()) => {}
+        Err(DownloadError::Cancelled) => return,
+        Err(err) => {
+            log::warn!("download of {} failed: {err}", entry.id);
+            return report(ModelInstallDto::Failed {
+                message: err.to_string(),
+            });
+        }
+    }
+    let guard = deps.config_mu.lock().unwrap_or_else(PoisonError::into_inner);
+    let select = {
+        let mut state = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        let current = state
+            .downloads
+            .get(entry.id)
+            .is_some_and(|d| Arc::ptr_eq(&d.cancel, cancel));
+        if !current {
+            return;
+        }
+        state.downloads.remove(entry.id);
+        state.broadcast_install(&deps.engine, entry.id, ModelInstallDto::Installed);
+        // A download must leave Starling able to dictate: select this model
+        // unless the current selection already works.
+        !state
+            .config
+            .active_model_id
+            .as_deref()
+            .and_then(find_catalog_entry)
+            .is_some_and(|e| resolve_model_path(&e, &deps.models_dir, &state.config).is_some())
+    };
+    let reply = update_config(deps, &guard, |c| {
+        if select {
+            c.active_model_id = Some(entry.id.to_string());
+        }
+    });
+    if let ResidentReply::Error { message, .. } = reply {
+        log::warn!("could not select {}: {message}", entry.id);
+    }
+}
+
+fn dispatch_set_mode(deps: &Arc<DaemonDeps>, mode: DictationMode) -> ResidentReply {
     let _cfg_guard = deps.config_mu.lock().unwrap_or_else(PoisonError::into_inner);
     let candidate = {
         let st = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
         let mut c = st.config.clone();
-        c.mode = trimmed.to_string();
+        c.mode = mode;
         c
     };
     if let Err(err) = candidate.save(&deps.data_dir) {
@@ -1721,16 +2380,14 @@ fn dispatch_set_mode(deps: &Arc<DaemonDeps>, mode: &str) -> ResidentReply {
         };
     }
     let event = Announcement::ModeChanged {
-        mode: trimmed.to_string(),
+        mode: mode.as_str().to_string(),
     };
     let _ = deps.announcer.emit(&event);
     let last_avail = deps.delivery.last_dictation.peek().is_some();
     let models_count = count_installed_asr_models(&deps.models_dir, &candidate);
     let mut state = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
     state.config = candidate;
-    state.broadcast(ResidentEvent::ModeChanged {
-        mode: trimmed.to_string(),
-    });
+    state.broadcast(ResidentEvent::ModeChanged { mode });
     state.broadcast(ResidentEvent::Announcement {
         message: event.message(),
         priority: "polite".to_string(),
@@ -1739,7 +2396,7 @@ fn dispatch_set_mode(deps: &Arc<DaemonDeps>, mode: &str) -> ResidentReply {
     state.broadcast(ResidentEvent::StateChanged { status });
     ResidentReply::Ack {
         ok: true,
-        message: Some(format!("mode set to {trimmed}")),
+        message: Some(format!("mode set to {}", mode.as_str())),
     }
 }
 
@@ -1789,19 +2446,9 @@ fn dispatch_reprocess(
     deps: &Arc<DaemonDeps>,
     capture_id: &str,
     model_id_override: Option<&str>,
-    mode_override: Option<&str>,
+    mode_override: Option<DictationMode>,
     tier_override: Option<CleanupTier>,
 ) -> ResidentReply {
-    if let Some(m) = mode_override {
-        let t = m.trim();
-        if t.is_empty() || t.chars().count() > MAX_MODE_LEN || t.chars().any(char::is_control) {
-            return ResidentReply::Error {
-                code: "invalid_mode".to_string(),
-                message: format!("mode name must be 1..={MAX_MODE_LEN} printable characters"),
-            };
-        }
-    }
-
     let pcm_16k = match deps.store.load_audio_16k(capture_id) {
         Ok(pcm) => pcm,
         Err(err) => {
@@ -1818,9 +2465,7 @@ fn dispatch_reprocess(
             state.config.active_model_id.clone(),
             state.config.backend,
             state.config.clone(),
-            mode_override
-                .map(|s| s.trim().to_string())
-                .unwrap_or_else(|| state.config.mode.clone()),
+            mode_override.unwrap_or(state.config.mode),
             tier_override.unwrap_or(state.config.cleanup_tier),
             state.config.dictionary.clone(),
         )
@@ -1871,8 +2516,7 @@ fn dispatch_reprocess(
     if deps.shutdown.load(Ordering::SeqCst) {
         cancel.cancel();
     }
-    let raw_text = match lease.transcribe(&pcm_16k, &mode, deps.cleanup_cfg.language.clone(), &cancel)
-    {
+    let raw_text = match lease.transcribe(&pcm_16k, mode, config.language.clone(), &cancel) {
         Ok(t) => t,
         Err(err) => {
             return ResidentReply::Error {
@@ -1888,10 +2532,18 @@ fn dispatch_reprocess(
     if deps.shutdown.load(Ordering::SeqCst) {
         p_cancel.cancel();
     }
-    let cleanup = run_cleanup(&raw_text, tier, &dictionary, &mode, &deps.cleanup_cfg, &p_cancel);
+    let cleanup = run_cleanup(
+        &raw_text,
+        tier,
+        &dictionary,
+        mode,
+        config.language.as_deref(),
+        &deps.cleanup_cfg,
+        &p_cancel,
+    );
     match deps
         .store
-        .record_reprocess(capture_id, &model_id, &backend, &mode, &cleanup)
+        .record_reprocess(capture_id, &model_id, &backend, mode.as_str(), &cleanup)
     {
         Ok(take) => {
             let mut state = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1962,7 +2614,7 @@ fn append_engine_diagnostics(deps: &Arc<DaemonDeps>, lines: &mut Vec<CheckLine>)
             )
         },
         fix: (!selected_installed).then(|| {
-            "Register a local checkpoint with `starling install-model cohere2-nano <path>` or download into the HuggingFace cache.".to_string()
+            "Download a model in Starling under Models, or run `starling install-model cohere2-nano`.".to_string()
         }),
     });
     lines.push(CheckLine {
@@ -2111,7 +2763,7 @@ fn apply_effect(
                     status: status.clone(),
                 });
                 (
-                    state.config.mode.clone(),
+                    state.config.mode,
                     state.config.cleanup_tier,
                     state.pill_theme,
                     preview_only,
@@ -2126,7 +2778,7 @@ fn apply_effect(
                 } else {
                     PillPhase::Starting
                 },
-                mode_badge: mode.clone(),
+                mode_badge: mode.as_str().to_string(),
                 context_badge: badge.clone(),
                 click_through: deps.click_through,
                 screen_share_excluded: deps.screen_share_excluded,
@@ -2267,7 +2919,8 @@ impl PreviewHandle {
     fn spawn(
         deps: Arc<DaemonDeps>,
         take_id: u64,
-        mode: String,
+        mode: DictationMode,
+        language: Option<String>,
         cancel: CancelToken,
         pill_base: PillState,
     ) -> Self {
@@ -2299,8 +2952,8 @@ impl PreviewHandle {
                     };
                     if let Ok(text) = lease.transcribe(
                         &pcm,
-                        &mode,
-                        deps.cleanup_cfg.language.clone(),
+                        mode,
+                        language.clone(),
                         &c_clone,
                     ) {
                         if c_clone.is_cancelled() || text.trim().is_empty() {
@@ -2349,13 +3002,19 @@ impl PreviewHandle {
     }
 }
 
+/// Whether `samples` hold anything but digital silence. Even a quiet room is
+/// not exactly zero; a muted or blocked microphone is.
+fn has_sound(samples: &[f32]) -> bool {
+    samples.iter().any(|s| *s != 0.0)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_take_worker(
     deps: Arc<DaemonDeps>,
     take_id: u64,
     staged_target: Option<StagedTarget>,
     capture_record: Option<starling_platform::CaptureRecord>,
-    mode: String,
+    mode: DictationMode,
     cleanup_tier: CleanupTier,
     context_badge: Option<String>,
     cancel: CancelToken,
@@ -2369,13 +3028,29 @@ fn run_take_worker(
     } else {
         Some(deps.store.journals_dir())
     };
-    let active_capture: Box<dyn ActiveCapture> = match deps.capture_factory.start(journals_dir) {
+    let (input_device, language) = {
+        let st = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        (st.config.input_device.clone(), st.config.language.clone())
+    };
+    let active_capture: Box<dyn ActiveCapture> = match deps
+        .capture_factory
+        .start(journals_dir, input_device.as_deref())
+    {
         Ok(cap) => cap,
         Err(err) => {
             fail_take(&deps, take_id, &format!("capture start failed: {err}"));
             return;
         }
     };
+
+    if let Some(message) = input_device.and_then(|_| active_capture.route_notice()) {
+        log::warn!("{message}");
+        let mut st = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        st.broadcast(ResidentEvent::Announcement {
+            message,
+            priority: "polite".to_string(),
+        });
+    }
 
     // Opt-in dB-space smootherstep media ducking via daemon-owned serialized controller.
     let duck_cfg = {
@@ -2425,7 +3100,7 @@ fn run_take_worker(
 
     let mut pill_state = PillState {
         phase: PillPhase::Listening,
-        mode_badge: mode.clone(),
+        mode_badge: mode.as_str().to_string(),
         context_badge: context_badge.clone(),
         click_through: deps.click_through,
         screen_share_excluded: deps.screen_share_excluded,
@@ -2441,11 +3116,19 @@ fn run_take_worker(
     let preview = PreviewHandle::spawn(
         deps.clone(),
         take_id,
-        mode.clone(),
+        mode,
+        language.clone(),
         preview_cancel.clone(),
         pill_state.clone(),
     );
 
+    let silent_mic = InputProblem::Silent {
+        device: active_capture
+            .device()
+            .unwrap_or_else(|| "Your microphone".to_string()),
+    };
+    let mut heard = false;
+    let mut silence_reported = false;
     let mut accumulated_16k: Vec<f32> = Vec::new();
     let mut last_preview_at = Instant::now();
     let mut last_vad_reported = false;
@@ -2504,6 +3187,19 @@ fn run_take_worker(
             }
             let step = vad.process_16k(&chunk_16k);
             accumulated_16k.extend_from_slice(&chunk_16k);
+            heard |= has_sound(&chunk_16k);
+            if !heard && !silence_reported && accumulated_16k.len() >= SILENCE_WARNING_SAMPLES {
+                silence_reported = true;
+                log::warn!("take {take_id}: {}", silent_mic.message());
+                pill_state.detail = Some("No sound from the microphone".to_string());
+                let mut st = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
+                st.broadcast(ResidentEvent::Error {
+                    code: "microphone_silent".to_string(),
+                    message: format!("{} {}", silent_mic.message(), silent_mic.recovery()),
+                });
+            } else if heard {
+                pill_state.detail = None;
+            }
 
             pill_state.push_level(step.level);
             pill_state.elapsed_ms = active_capture.elapsed().as_millis() as u64;
@@ -2586,6 +3282,7 @@ fn run_take_worker(
 
     if !tail_samples.is_empty() {
         if let Ok(tail_16k) = to_16k_mono(&tail_samples, sample_rate) {
+            heard |= has_sound(&tail_16k);
             accumulated_16k.extend_from_slice(&tail_16k);
         }
     }
@@ -2593,6 +3290,14 @@ fn run_take_worker(
     if accumulated_16k.is_empty() {
         deps.store.discard_cancelled_journal(journal_report.as_ref());
         finish_idle(&deps, take_id, None);
+        return;
+    }
+
+    if !heard {
+        // The model would make up words for this.
+        deps.store.discard_cancelled_journal(journal_report.as_ref());
+        let reason = format!("{} {}", silent_mic.message(), silent_mic.recovery());
+        fail_take(&deps, take_id, &reason);
         return;
     }
 
@@ -2619,8 +3324,8 @@ fn run_take_worker(
     let backend_name = lease.backend.clone();
     let raw_text = match lease.transcribe(
         &accumulated_16k,
-        &mode,
-        deps.cleanup_cfg.language.clone(),
+        mode,
+        language.clone(),
         &cancel,
     ) {
         Ok(t) => t,
@@ -2653,7 +3358,8 @@ fn run_take_worker(
         &raw_text,
         cleanup_tier,
         &dictionary,
-        &mode,
+        mode,
+        language.as_deref(),
         &deps.cleanup_cfg,
         &processing_cancel,
     );
@@ -2672,7 +3378,7 @@ fn run_take_worker(
             16_000,
             &model_id,
             &backend_name,
-            &mode,
+            mode.as_str(),
             &cleanup,
             final_device_fault,
         ) {
@@ -2723,7 +3429,7 @@ fn run_take_worker(
             tier_used: cleanup.used_tier,
             fallback_reason: cleanup.fallback_reason.clone(),
             model_id: Some(model_id.clone()),
-            mode: mode.clone(),
+            mode,
             backend: backend_name,
         });
     }
@@ -2731,7 +3437,7 @@ fn run_take_worker(
     // Schedule FLAC compression OFF the delivery critical path!
     let enqueue_compress = |cid: &Option<String>| {
         if let Some(id) = cid {
-            let _ = deps.compression_tx.send(id.clone());
+            let _ = deps.audio_tx.send(AudioJob::Finished(id.clone()));
         }
     };
 
@@ -2772,7 +3478,7 @@ fn run_take_worker(
                 &record,
                 &cleanup.selected_text,
                 capture_id.clone(),
-                Some(mode),
+                Some(mode.as_str().to_string()),
                 deps.allow_unverified,
                 Some(clipboard.as_ref()),
             ) {
