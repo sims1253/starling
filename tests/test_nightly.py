@@ -90,3 +90,45 @@ def test_fail_closed_before_publishing(publish, monkeypatch, failure):
     with pytest.raises(ValueError):
         nightly.main()
     publish.assert_not_called()
+
+
+def test_macos_adhoc_sign_inside_out_order(monkeypatch, tmp_path):
+    desk_spec = importlib.util.spec_from_file_location("nightly_desktop", ROOT / "scripts/nightly/desktop.py")
+    desktop = importlib.util.module_from_spec(desk_spec)
+    desk_spec.loader.exec_module(desktop)
+
+    app = tmp_path / "Starling.app"
+    (app / "Contents/Resources").mkdir(parents=True)
+    for name in ("starlingd", "starling"):
+        (app / "Contents/Resources" / name).write_bytes(b"\xcf\xfa\xed\xfe" + b"\0" * 12)
+
+    efw = app / "Contents/Frameworks/Electron Framework.framework"
+    ver = efw / "Versions/A"
+    (ver / "Libraries").mkdir(parents=True)
+    (ver / "Helpers").mkdir(parents=True)
+    (ver / "Resources").mkdir(parents=True)
+    dylib = ver / "Libraries/libffmpeg.dylib"
+    dylib.write_bytes(b"\xcf\xfa\xed\xfe" + b"\0" * 12)
+    crashpad = ver / "Helpers/chrome_crashpad_handler"
+    crashpad.write_bytes(b"\xca\xfe\xba\xbf" + b"\0" * 12)  # 64-bit FAT Mach-O
+    txt = ver / "Resources/note.txt"
+    txt.write_text("not a binary")
+    (efw / "Versions/Current").symlink_to("A")
+
+    helper = app / "Contents/Frameworks/Electron Helper (Renderer).app"
+    (helper / "Contents/MacOS").mkdir(parents=True)
+
+    calls = []
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: calls.append(cmd))
+    desktop.adhoc_sign_macos(app)
+
+    assert calls[-1] == ["codesign", "--verify", "--deep", "--strict", str(app)]
+    signed = [cmd[-1] for cmd in calls[:-1]]
+    assert all(cmd[:4] == ["codesign", "--force", "--sign", "-"] for cmd in calls[:-1])
+    assert str(txt) not in signed
+    assert str(efw / "Versions/Current") not in signed
+    assert signed.index(str(dylib)) < signed.index(str(efw))
+    assert signed.index(str(crashpad)) < signed.index(str(efw))
+    assert signed.index(str(efw)) < signed.index(str(helper))
+    assert signed.index(str(helper)) < signed.index(str(app))
+    assert signed[-1] == str(app)

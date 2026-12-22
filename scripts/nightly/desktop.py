@@ -15,6 +15,57 @@ ELECTRON = MODULES / "electron/dist"
 WORKSPACE = ROOT / "apps/desktop-gpui"
 
 
+MACHO_MAGICS = {
+    b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe",
+    b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe",
+    b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca",
+    b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca",
+}
+
+
+def is_macho(path: Path) -> bool:
+    try:
+        with path.open("rb") as fh:
+            return fh.read(4) in MACHO_MAGICS
+    except OSError:
+        return False
+
+
+def adhoc_sign_macos(bundle: Path) -> None:
+    """Ad-hoc sign nested Mach-O binaries, frameworks, helper apps, and the outer bundle inside-out."""
+    def sign(target: Path) -> None:
+        subprocess.run(["codesign", "--force", "--sign", "-", str(target)], check=True)
+
+    for name in ("starlingd", "starling"):
+        sign(bundle / "Contents/Resources" / name)
+
+    frameworks = bundle / "Contents/Frameworks"
+    if frameworks.is_dir():
+        nested_files: list[Path] = []
+        nested_bundles: list[Path] = []
+        for path in frameworks.rglob("*"):
+            if path.is_symlink():
+                continue
+            if path.is_dir() and path.suffix in (".framework", ".app"):
+                nested_bundles.append(path)
+            elif path.is_file() and (
+                path.suffix in (".dylib", ".so")
+                or (path.parent.name in ("Helpers", "Resources") and is_macho(path))
+            ):
+                nested_files.append(path)
+
+        for target in sorted(nested_files, key=lambda p: (-len(p.parts), str(p))):
+            sign(target)
+        for target in sorted(
+            nested_bundles,
+            key=lambda p: (-len(p.parts), p.suffix != ".framework", str(p)),
+        ):
+            sign(target)
+
+    sign(bundle)
+    subprocess.run(["codesign", "--verify", "--deep", "--strict", str(bundle)], check=True)
+
+
 def assemble(staging: Path, binaries: Path) -> Path:
     mac = sys.platform == "darwin"
     ext = ".exe" if sys.platform == "win32" else ""
@@ -66,8 +117,7 @@ def assemble(staging: Path, binaries: Path) -> Path:
     subprocess.run([sys.executable, ROOT / "scripts/licenses/notices.py", "--root-crate",
                     "starling-resident", "--crates-only", "--out", notices / "rust.json"], check=True)
     if mac:
-        subprocess.run(["codesign", "--force", "--sign", "-", bundle], check=True)
-        subprocess.run(["codesign", "--verify", "--deep", "--strict", bundle], check=True)
+        adhoc_sign_macos(bundle)
     return bundle
 
 
