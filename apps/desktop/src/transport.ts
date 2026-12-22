@@ -28,7 +28,8 @@ export function endpoint() {
   if (process.platform === 'win32') {
     // host::platform::endpoint_stem(Path::new("resident:<USERNAME>"))
     let hash = 0xcbf29ce484222325n
-    for (const byte of Buffer.from('resident:' + (process.env.USERNAME ?? 'user')))
+    const user = (process.env.USERNAME ?? 'user').replace(/[A-Z]/g, (c) => c.toLowerCase())
+    for (const byte of Buffer.from('resident:' + user))
       hash = BigInt.asUintN(64, (hash ^ BigInt(byte)) * 0x100000001b3n)
     return '\\\\.\\pipe\\starling-runtime-' + hash.toString(16).padStart(16, '0')
   }
@@ -116,7 +117,9 @@ export function exchange(path: string, signal: AbortSignal, command: Command, su
     header.writeUInt32BE(body.length)
     const socket = new Socket({ signal })
     let subscribed = false
-    const slow = ['reprocess_take', 'install_model', 'load_model', 'select_model'].includes(command.type)
+    const slow = ['reprocess_take', 'install_model', 'load_model', 'select_model', 'get_take_audio'].includes(
+      command.type,
+    )
     const timer = setTimeout(
       () => fail(new ResidentError('timeout', 'No receipt from starlingd.')),
       slow ? 120000 : 4500,

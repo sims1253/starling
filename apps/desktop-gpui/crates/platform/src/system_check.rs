@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::portal::PortalStatus;
 
 /// Maximum duration for any single live probe.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -47,17 +46,16 @@ impl SessionFacts {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// The dictation shortcut as its listener reports it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PortalFacts {
-    pub interfaces: Vec<String>,
-    pub global_shortcuts_version: Option<u32>,
-}
-
-impl PortalFacts {
-    pub fn has(&self, interface: &str) -> bool {
-        self.interfaces.iter().any(|name| name == interface)
-    }
+pub struct ShortcutFacts {
+    /// `GlobalHotkeyListener::backend`.
+    pub backend: String,
+    pub keys: String,
+    /// Shell command that toggles dictation.
+    pub toggle_command: String,
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,13 +85,12 @@ pub struct MacOsPermissionFacts {
 #[serde(rename_all = "camelCase")]
 pub struct Facts {
     pub session: SessionFacts,
-    pub portal: Option<Result<PortalFacts, String>>,
     pub insertion: Vec<InsertionFacts>,
     pub atspi: Option<Result<(), String>>,
     pub speech_dispatcher: Option<bool>,
     pub audio: Option<Result<AudioFacts, String>>,
-    pub shortcut_registration: Option<Result<(), String>>,
-    pub portal_status: Option<PortalStatus>,
+    /// The process that owns the shortcut fills this in; `gather` cannot see it.
+    pub shortcut: Option<ShortcutFacts>,
     pub macos_permissions: Option<MacOsPermissionFacts>,
 }
 
@@ -213,60 +210,33 @@ pub fn evaluate(facts: &Facts) -> SystemCheckReport {
     }
 
     // 2. Global shortcuts
-    if facts.session.wayland() {
-        let portal_ok = facts
-            .portal
-            .as_ref()
-            .and_then(|r| r.as_ref().ok())
-            .and_then(|p| p.global_shortcuts_version);
-        match (portal_ok, &facts.portal_status) {
-            (Some(ver), Some(status @ PortalStatus::Bound { .. })) => lines.push(line(
-                "System-wide shortcut",
-                Verdict::Ok,
-                format!("GlobalShortcuts portal v{ver}. {}", status.describe()),
-                None,
-            )),
-            (Some(ver), Some(status)) => lines.push(line(
-                "System-wide shortcut",
-                Verdict::Limited,
-                format!("GlobalShortcuts portal v{ver}: {}", status.describe()),
-                Some("Complete desktop shortcut binding or bind a compositor hotkey to `starling --toggle`."),
-            )),
-            (Some(ver), None) => lines.push(line(
-                "System-wide shortcut",
-                Verdict::Limited,
-                format!("GlobalShortcuts portal v{ver} present, not yet bound."),
-                Some("Run shortcut setup or bind a compositor hotkey to `starling --toggle`."),
-            )),
-            (None, _) => lines.push(line(
-                "System-wide shortcut",
-                Verdict::Missing,
-                format!("{desktop} exposes no usable GlobalShortcuts portal."),
-                Some("Bind a compositor shortcut directly to `starling --toggle` (hold/tap works via CLI or XWayland)."),
-            )),
-        }
-    } else {
-        match &facts.shortcut_registration {
-            Some(Ok(())) => lines.push(line(
-                "System-wide shortcut",
-                Verdict::Ok,
-                "Global hotkey registered.",
-                None,
-            )),
-            Some(Err(reason)) => lines.push(line(
-                "System-wide shortcut",
-                Verdict::Missing,
-                format!("Global hotkey registration failed: {reason}"),
-                Some("Choose another shortcut not held by another app."),
-            )),
-            None => lines.push(line(
-                "System-wide shortcut",
-                Verdict::Info,
-                "Global hotkey registration not checked.",
-                None,
-            )),
-        }
-    }
+    let topic = "System-wide shortcut";
+    lines.push(match &facts.shortcut {
+        None => line(topic, Verdict::Info, "Not checked.", None),
+        Some(ShortcutFacts { error: Some(reason), .. }) => line(
+            topic,
+            Verdict::Missing,
+            format!("Not active: {reason}"),
+            Some("Set the shortcut up again under Settings."),
+        ),
+        Some(s) if s.backend == "x11-xwayland" => line(
+            topic,
+            Verdict::Missing,
+            format!("{desktop} has no GlobalShortcuts portal, so {} only works while an X11 app is focused.", s.keys),
+            Some(&format!("Bind this command to a key in your desktop's own shortcut settings: {}", s.toggle_command)),
+        ),
+        Some(s) if s.backend == "portal" => line(
+            topic,
+            Verdict::Ok,
+            if s.keys.is_empty() {
+                "Set through your desktop's GlobalShortcuts portal.".to_string()
+            } else {
+                format!("{}, through your desktop's GlobalShortcuts portal.", s.keys)
+            },
+            None,
+        ),
+        Some(s) => line(topic, Verdict::Ok, format!("{} is registered.", s.keys), None),
+    });
 
     // 3. Insertion backends
     let active = facts.insertion.iter().find(|b| b.available);
@@ -376,7 +346,7 @@ pub fn gather() -> Facts {
     #[cfg(target_os = "macos")]
     let macos_permissions = Some(MacOsPermissionFacts {
         accessibility: insertion.iter().any(|b| b.available),
-        input_monitoring: crate::shortcut::macos_tap::has_input_monitoring_access(),
+        input_monitoring: crate::shortcut::has_input_monitoring_access(),
     });
     #[cfg(not(target_os = "macos"))]
     let macos_permissions = None;
@@ -395,21 +365,15 @@ pub fn gather() -> Facts {
     #[cfg(not(target_os = "linux"))]
     let audio = None;
 
-    let (portal, atspi) = std::thread::scope(|s| {
-        let p = s.spawn(probe_portal);
-        let a = s.spawn(probe_atspi);
-        (p.join().unwrap_or(None), a.join().unwrap_or(None))
-    });
+    let atspi = probe_atspi();
 
     Facts {
         session,
-        portal,
         insertion,
         atspi,
         speech_dispatcher,
         audio,
-        shortcut_registration: None,
-        portal_status: None,
+        shortcut: None,
         macos_permissions,
     }
 }
@@ -440,56 +404,6 @@ fn probe_layer_shell() -> Option<bool> {
 
 #[cfg(not(target_os = "linux"))]
 fn probe_layer_shell() -> Option<bool> {
-    None
-}
-
-#[cfg(target_os = "linux")]
-fn probe_portal() -> Option<Result<PortalFacts, String>> {
-    if !crate::shortcut::wayland_session() {
-        return None;
-    }
-    let (tx, rx) = std::sync::mpsc::channel();
-    let _ = std::thread::Builder::new()
-        .name("starling-portal-probe".into())
-        .spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build();
-            let res = match rt {
-                Ok(rt) => rt.block_on(async {
-                    let conn = zbus::Connection::session()
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    let proxy = zbus::Proxy::new(
-                        &conn,
-                        "org.freedesktop.portal.Desktop",
-                        "/org/freedesktop/portal/desktop",
-                        "org.freedesktop.portal.GlobalShortcuts",
-                    )
-                    .await
-                    .map_err(|e| e.to_string())?;
-                    let ver: Option<u32> = proxy.get_property("version").await.ok();
-                    let mut interfaces = Vec::new();
-                    if ver.is_some() {
-                        interfaces.push("org.freedesktop.portal.GlobalShortcuts".to_string());
-                    }
-                    Ok(PortalFacts {
-                        interfaces,
-                        global_shortcuts_version: ver,
-                    })
-                }),
-                Err(e) => Err(e.to_string()),
-            };
-            let _ = tx.send(res);
-        });
-    match rx.recv_timeout(PROBE_TIMEOUT) {
-        Ok(res) => Some(res),
-        Err(_) => Some(Err("portal probe timed out".to_string())),
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn probe_portal() -> Option<Result<PortalFacts, String>> {
     None
 }
 
@@ -551,7 +465,12 @@ mod tests {
                 desktop: Some("GNOME".into()),
                 layer_shell_supported: Some(false),
             },
-            portal: Some(Ok(PortalFacts::default())),
+            shortcut: Some(ShortcutFacts {
+                backend: "x11-xwayland".into(),
+                keys: "Ctrl+Shift+Space".into(),
+                toggle_command: "/opt/starling --toggle".into(),
+                error: None,
+            }),
             insertion: vec![InsertionFacts {
                 scheme: "x11".into(),
                 verifies_target: true,
@@ -571,6 +490,9 @@ mod tests {
         let pill = report.lines.iter().find(|l| l.topic == "Floating pill").unwrap();
         assert_eq!(pill.verdict, Verdict::Limited);
         assert!(pill.summary.contains("compositor-managed"));
+        let shortcut = report.lines.iter().find(|l| l.topic == "System-wide shortcut").unwrap();
+        assert_eq!(shortcut.verdict, Verdict::Missing);
+        assert!(shortcut.fix.as_deref().unwrap().contains("/opt/starling --toggle"));
         let ins = report.lines.iter().find(|l| l.topic == "Text insertion").unwrap();
         assert_eq!(ins.verdict, Verdict::Limited);
         assert!(ins.summary.contains("XWayland"));

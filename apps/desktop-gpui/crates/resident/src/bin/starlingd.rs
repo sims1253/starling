@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use starling_pill::PillThemeMode;
 use starling_resident::models::default_data_dir;
-use starling_resident::{default_socket_path, export_contract_schema, DaemonConfig, ResidentDaemon};
+use starling_resident::{default_socket_path, export_contract_schema, DaemonConfig, DictationMode, ResidentDaemon};
 
 static EXIT: AtomicBool = AtomicBool::new(false);
 
@@ -45,8 +45,9 @@ fn print_help() {
 
 USAGE:
     starlingd [--socket <path>] [--data-dir <path>] [--no-pill]
-              [--theme <dark|light|high-contrast>] [--mode <name>]
-              [--hotkey <spec>] [--no-hotkeys] [--idle-evict-secs <secs>]
+              [--theme <dark|light|high-contrast>] [--mode <direct|clean>]
+              [--hotkey <spec>] [--no-hotkeys] [--no-tray]
+              [--idle-evict-secs <secs>]
               [--allow-unverified] [--preview-lifecycle]
               [--probe-gpu [--backend <name>]] [--export-schema] [--help] [--version]",
         env!("CARGO_PKG_VERSION")
@@ -60,9 +61,10 @@ fn main() {
     let mut data_dir: Option<PathBuf> = None;
     let mut enable_pill: Option<bool> = None;
     let mut theme_opt: Option<String> = None;
-    let mut mode: Option<String> = None;
-    let mut hotkey: Option<String> = Some("Ctrl+Shift+Space".to_string());
+    let mut mode: Option<DictationMode> = None;
+    let mut hotkey: Option<String> = None;
     let mut enable_hotkeys = true;
+    let mut enable_tray = true;
     let mut idle_evict_secs: u64 = 5 * 60;
     let mut allow_unverified = false;
     let mut preview_lifecycle = false;
@@ -97,10 +99,14 @@ fn main() {
             }
             "--mode" => {
                 let Some(val) = args.next() else {
-                    eprintln!("starlingd: --mode requires a mode name");
+                    eprintln!("starlingd: --mode requires direct or clean");
                     std::process::exit(2);
                 };
-                mode = Some(val);
+                mode = DictationMode::parse(&val);
+                if mode.is_none() {
+                    eprintln!("starlingd: invalid --mode {val:?}; expected direct or clean");
+                    std::process::exit(2);
+                }
             }
             "--hotkey" => {
                 let Some(val) = args.next() else {
@@ -110,6 +116,7 @@ fn main() {
                 hotkey = Some(val);
             }
             "--no-hotkeys" => enable_hotkeys = false,
+            "--no-tray" => enable_tray = false,
             "--idle-evict-secs" => {
                 let Some(val) = args.next() else {
                     eprintln!("starlingd: --idle-evict-secs requires a number");
@@ -233,6 +240,7 @@ fn main() {
         preview_lifecycle,
         hotkey,
         enable_hotkeys,
+        enable_tray,
         idle_evict_after: Duration::from_secs(idle_evict_secs),
         ..Default::default()
     };

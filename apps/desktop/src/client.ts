@@ -8,6 +8,7 @@ export const pages = [
   'Modes',
   'Dictionary',
   'Models',
+  'Settings',
   'Diagnostics',
   'Quick setup',
 ] as const
@@ -40,6 +41,7 @@ export const State = S.Struct({
   time: S.Number,
   playing: S.Boolean,
   mic: S.Boolean,
+  capturing: S.Boolean,
   level: S.Number,
   permission: S.String,
   paste: S.String,
@@ -68,11 +70,30 @@ export const Msg = UiSchema.TaggedEnum({
   Playback: { time: S.Number, playing: S.Boolean },
   Control: { seek: S.NullOr(S.Number) },
   Mic: {},
+  Capture: { on: S.Boolean },
   Reading: { level: S.Number, permission: S.String, done: S.Boolean },
   Paste: { value: S.String },
   Focus: { focused: S.Boolean },
 })
 export type Msg = typeof Msg.Type
+
+// global-hotkey resolves letters through the keyboard layout on X11 and
+// Windows, but by physical position on macOS.
+const mac = navigator.platform.startsWith('Mac')
+export function shortcut(e: {
+  key: string
+  code: string
+  ctrl: boolean
+  alt: boolean
+  shift: boolean
+  meta: boolean
+}) {
+  if (!e.code || ['Control', 'Alt', 'AltGraph', 'Shift', 'Meta'].includes(e.key)) return
+  const key = !mac && /^[a-z]$/i.test(e.key) ? e.key.toUpperCase() : e.code.replace(/^(Key|Digit)(?=.$)/, '')
+  return [e.ctrl && 'Ctrl', e.alt && 'Alt', e.shift && 'Shift', e.meta && (mac ? 'Cmd' : 'Super'), key]
+    .filter(Boolean)
+    .join('+')
+}
 
 export class Desktop extends Context.Service<Desktop, Bridge>()('starling/Desktop') {}
 export const connection = Layer.succeed(Desktop, window.starling)
@@ -110,7 +131,13 @@ export class Send extends Command.Service<Send>()('starling/Send', {
       const service = yield* Desktop
       return ({ intent }) =>
         Effect.tryPromise(() => service.send(intent)).pipe(
-          Effect.timeout(['Register', 'Catalog', 'Load', 'Reprocess'].includes(intent._tag) ? 300000 : 5000),
+          Effect.timeout(
+            ['Register', 'ExportFolder', 'Catalog', 'Load', 'Reprocess', 'Retention', 'DeleteTake'].includes(
+              intent._tag,
+            )
+              ? 300000
+              : 5000,
+          ),
           Effect.match({
             onSuccess: ({ notice, data, savedModeId, error }) =>
               Msg.Result({
@@ -149,13 +176,15 @@ export const WatchAudio = Mount.makeStream('WatchAudio', {}, (audio: HTMLAudioEl
 export const Control = Command.make('Control', { args: { seek: S.NullOr(S.Number) } }, ({ seek }) =>
   Effect.tryPromise(async () => {
     const audio = document.querySelector('audio')
-    if (!audio) return
+    if (!audio) return Component.noop
     if (seek !== null) audio.currentTime = seek
     else if (audio.paused) await audio.play()
     else audio.pause()
+    // An audio element that has not loaded yet moves without an event.
+    return Msg.Playback({ time: audio.currentTime, playing: !audio.paused })
   }).pipe(
     Effect.match({
-      onSuccess: () => Component.noop,
+      onSuccess: (message) => message,
       onFailure: () => Msg.Announce({ notice: 'Playback unavailable.' }),
     }),
   ),

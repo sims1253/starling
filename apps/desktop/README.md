@@ -46,10 +46,50 @@ install optional `espeak` before building to synthesize the other six clips.
 - Scratchpad and Quick setup use staged capture so test text is never pasted
   into another app. Final text stays separate from the live tail. Draft edits,
   undo, redo, and sandbox delivery stay local to the Electron session. Copy
-  writes to the clipboard, and the six-second microphone meter discards its
-  audio samples.
-- Pill controls live under Diagnostics. History searches the current page; live
-  audio playback is not yet part of Resident IPC v1.
+  writes to the clipboard, and a microphone test is never stored.
+- History searches the current page. To play a recording, `starlingd` writes a
+  temporary WAV, which Electron main reads, deletes, and serves to the page from
+  memory as `starling-take://history/<id>`.
+- `starlingd` owns the tray icon, because Electron exits with its window. A
+  second launch focuses the open window.
+
+## Models and settings
+
+- **Download** on the Models page, or on the card shown while no speech model is
+  installed, fetches the pinned files from Hugging Face into the managed models
+  directory. `starlingd` checks size and SHA-256, resumes after a pause or
+  restart, and selects the model if none is usable yet. Silero VAD has no
+  published checkpoint, so it can only be added from a file. **Remove** also
+  deletes the GPU weight cache, which can be several times the model's size.
+- **Dictation shortcut** depends on who owns the keys:
+
+  | Session | Mechanism | Changed in |
+  |---|---|---|
+  | X11, Windows, macOS | Key grab | Starling |
+  | Wayland with a GlobalShortcuts portal (KDE, GNOME 48+, Hyprland) | Portal | The desktop's dialog |
+  | Other Wayland desktops (COSMIC) | X11 grab through XWayland, only while an X11 app is focused | Starling; or bind the command shown in Settings in the desktop's own shortcut settings |
+
+  The portal needs a desktop entry, so `starlingd` writes a hidden
+  `dev.starling.Starling.desktop` to the user's applications directory if none
+  is installed. It does this only when the portal exists.
+- **Microphone** lists PulseAudio and PipeWire sources, or ALSA devices without
+  a sound server. Starling uses the system default while a chosen microphone is
+  unplugged. If the first two seconds are completely silent, it warns that the
+  microphone may be muted.
+- **Language** is the language you speak, from those the selected model supports.
+- **Recordings** can delete audio from History after a set time; the text stays.
+  It can also save each finished recording as a 16 kHz WAV in a folder you
+  choose. The cleanup never touches those copies.
+- **Start Starling when I log in** starts `starlingd` without a window. It uses
+  an XDG autostart entry on Linux, a LaunchAgent on macOS, and the user's `Run`
+  registry key on Windows.
+- **Tray icon** opens Starling, starts or stops dictation, and quits both
+  processes. It works on Windows and on Linux desktops that show
+  StatusNotifierItem icons (KDE and COSMIC do; GNOME needs an extension). macOS
+  has no tray icon yet. Pass `--no-tray` to `starlingd` to turn it off.
+- **Update notice**: packaged nightly builds ask GitHub whether a newer nightly
+  exists and link to it. They never install it. Set `STARLING_UPDATE_CHECK=0` to
+  turn the check off; other builds never check.
 
 ## Test
 
@@ -58,7 +98,7 @@ Close any running Starling Desktop window, then run `npm test` (or
 tests). The suite type-checks, builds, runs mock and framed-transcript tests,
 compiles `starlingd` and `starling`, and launches real Electron against a
 temporary preview daemon to check events, commands, reconnection, clean exit,
-and `axe-core` accessibility on all seven views.
+and `axe-core` accessibility on every view.
 
 Run `npm run test:desktop` for the standalone UI suite without Rust. Set
 `STARLING_SHOTS=1` to write mock view screenshots into `/tmp`.

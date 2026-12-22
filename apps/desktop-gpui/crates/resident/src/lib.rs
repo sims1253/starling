@@ -12,6 +12,7 @@
 //! - [`capture`] — `cpal` 16 kHz capture + fsynced journaling abstraction.
 //! - [`cleanup`] — 3-tier non-destructive Raw / Polish / Enhanced pipeline.
 //! - [`store`] — crash-safe `store_v2` history + FLAC persistence facade.
+//! - [`download`] — verified, resumable model downloads.
 //! - [`daemon`] — always-on OS-local IPC daemon (`starlingd`).
 //! - [`client`] — synchronous IPC client used by `starling` CLI and tests.
 
@@ -19,6 +20,7 @@ pub mod capture;
 pub mod cleanup;
 pub mod client;
 pub mod daemon;
+pub mod download;
 pub mod engine_worker;
 pub mod gpu_probe;
 pub mod models;
@@ -30,8 +32,8 @@ pub mod vad;
 pub use client::ResidentClient;
 pub use daemon::{default_socket_path, DaemonConfig, ResidentDaemon};
 pub use protocol::{
-    CleanupTier, DaemonPhase, DaemonStatus, DictionaryEntryDto, HistoryTakeDto, ModelInfoDto,
-    ModelInstallDto, ResidentCommand, ResidentEvent, ResidentReply, ResidentRequest,
+    CleanupTier, DaemonPhase, DaemonStatus, DictationMode, DictionaryEntryDto, HistoryTakeDto, InputDeviceDto,
+    ModelInfoDto, ModelInstallDto, ResidentCommand, ResidentEvent, ResidentReply, ResidentRequest,
     ResidentResponse, StagedTarget, TakeVersionDto, MAX_FRAME_BYTES, PROTOCOL_VERSION,
 };
 pub use schema::export_contract_schema;

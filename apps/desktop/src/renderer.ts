@@ -23,6 +23,7 @@ const DesktopApp = Html.component({ name: 'DesktopApp', model: State, message: M
     time: 0,
     playing: false,
     mic: false,
+    capturing: false,
     permission: 'Not tested',
     level: 0,
     paste: '',
@@ -49,13 +50,19 @@ const DesktopApp = Html.component({ name: 'DesktopApp', model: State, message: M
         time: 0,
         playing: false,
         mic: false,
+        capturing: false,
         permission: $.model.mic ? 'Check stopped' : $.model.permission,
       }).run(HtmlCommand.focus(heading, () => Component.noop))
-      if (page === 'Diagnostics' && $.model.data?.resident?.status)
-        return step.run(Send.make({ intent: { _tag: 'Check' } }))
-      return !$.model.data?.resident && ($.model.page === 'Scratchpad' || $.model.page === 'Quick setup')
-        ? step.run(Send.make({ intent: { _tag: 'Cancel' } }))
-        : step
+      const resident = $.model.data?.resident
+      const cancel = Send.make({ intent: { _tag: 'Cancel' } })
+      if (!resident)
+        return $.model.page === 'Scratchpad' || $.model.page === 'Quick setup' ? step.run(cancel) : step
+      // A test recording is only visible on its own page. Never leave it running.
+      const left = resident.status?.stagedTarget === 'test' ? step.run(cancel) : step
+      if (page === 'Diagnostics' && resident.status) return left.run(Send.make({ intent: { _tag: 'Check' } }))
+      if (page === 'Settings' && resident.status)
+        return left.run(Send.make({ intent: { _tag: 'Microphones' } }))
+      return left
     },
     Focus: ($, { focused }) => $.evolve({ focused }),
     Search: ($, { value }) => $.evolve({ search: value, id: '', version: -1 }),
@@ -69,8 +76,10 @@ const DesktopApp = Html.component({ name: 'DesktopApp', model: State, message: M
       $.run(HtmlCommand.focus(sampleControl, () => Component.noop)).run(
         Send.make({ intent: { _tag: 'Cancel' } }),
       ),
+    Capture: ($, { on }) => $.evolve({ capturing: on }),
     Request: ($, { intent }) =>
       $.evolve({
+        capturing: false,
         notice: intent._tag === 'Clean' ? 'Preparing draft…' : '',
         noticeId: $.model.noticeId + 1,
         version: intent._tag === 'Process' || intent._tag === 'Reprocess' ? -1 : $.model.version,

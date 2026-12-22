@@ -19,6 +19,14 @@ pub trait ActiveCapture: Send {
     fn drain_chunks(&self) -> Vec<Vec<f32>>;
     fn latest_window(&self, n: usize) -> Vec<f32>;
     fn capture_fault(&self) -> Option<RecorderFault>;
+    /// Why this take records from another device than the preferred one.
+    fn route_notice(&self) -> Option<String> {
+        None
+    }
+    /// Name of the device in use, when the backend knows it.
+    fn device(&self) -> Option<String> {
+        None
+    }
     fn acknowledged_samples(&self) -> u64;
     fn elapsed(&self) -> Duration;
     fn stop(self: Box<Self>) -> Result<CapturedTake, RecorderError>;
@@ -26,31 +34,26 @@ pub trait ActiveCapture: Send {
 
 /// Factory creating a new [`ActiveCapture`] at take start.
 pub trait CaptureFactory: Send + Sync {
-    fn start(&self, journals_dir: Option<&Path>) -> Result<Box<dyn ActiveCapture>, String>;
+    /// `preferred_device` is an `InputChoice::id`; `None` follows the system default.
+    fn start(
+        &self,
+        journals_dir: Option<&Path>,
+        preferred_device: Option<&str>,
+    ) -> Result<Box<dyn ActiveCapture>, String>;
 }
 
 /// Production `cpal` capture factory with crash-safe fsynced audio journaling.
-pub struct CpalCaptureFactory {
-    preferred_device: Option<String>,
-}
-
-impl CpalCaptureFactory {
-    pub fn new(preferred_device: Option<String>) -> Self {
-        Self { preferred_device }
-    }
-}
-
-impl Default for CpalCaptureFactory {
-    fn default() -> Self {
-        Self::new(None)
-    }
-}
+pub struct CpalCaptureFactory;
 
 impl CaptureFactory for CpalCaptureFactory {
-    fn start(&self, journals_dir: Option<&Path>) -> Result<Box<dyn ActiveCapture>, String> {
+    fn start(
+        &self,
+        journals_dir: Option<&Path>,
+        preferred_device: Option<&str>,
+    ) -> Result<Box<dyn ActiveCapture>, String> {
         let handle = start_capture(CaptureRequest {
             journals_dir,
-            preferred_device: self.preferred_device.as_deref(),
+            preferred_device,
             disk_watch: None,
         })
         .map_err(|err| err.problem.message())?;
@@ -75,6 +78,14 @@ impl ActiveCapture for CpalCapture {
 
     fn capture_fault(&self) -> Option<RecorderFault> {
         self.0.capture_fault()
+    }
+
+    fn route_notice(&self) -> Option<String> {
+        self.0.input_route()?.notice()
+    }
+
+    fn device(&self) -> Option<String> {
+        Some(self.0.input_route()?.device.clone())
     }
 
     fn acknowledged_samples(&self) -> u64 {
@@ -137,7 +148,11 @@ impl ReplayCaptureFactory {
 }
 
 impl CaptureFactory for ReplayCaptureFactory {
-    fn start(&self, journals_dir: Option<&Path>) -> Result<Box<dyn ActiveCapture>, String> {
+    fn start(
+        &self,
+        journals_dir: Option<&Path>,
+        _preferred_device: Option<&str>,
+    ) -> Result<Box<dyn ActiveCapture>, String> {
         let journal = match journals_dir {
             Some(dir) => Some(
                 JournalWriter::create(dir, self.sample_rate)

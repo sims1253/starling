@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use starling_resident::{
-    default_socket_path, export_contract_schema, CleanupTier, ResidentClient, ResidentCommand,
+    default_socket_path, export_contract_schema, CleanupTier, DictationMode, ResidentClient, ResidentCommand,
     ResidentReply, StagedTarget,
 };
 
@@ -16,7 +16,7 @@ USAGE:
     starling [--socket <path>] --start-staged <scratch|test>
     starling [--socket <path>] status [--json]
     starling [--socket <path>] check [--json]
-    starling [--socket <path>] mode <name>
+    starling [--socket <path>] mode <direct|clean>
     starling [--socket <path>] tier <raw|polish|enhanced>
     starling [--socket <path>] pill <on|off> [dark|light|high_contrast]
     starling [--socket <path>] models [--json]
@@ -29,7 +29,7 @@ USAGE:
     starling [--socket <path>] delete-take <capture-id>
     starling [--socket <path>] dictionary [--json]
     starling suggest-vocab [path] [--limit N] [--json]
-    starling [--socket <path>] reprocess <capture-id> [--model <id>] [--mode <name>] [--tier <raw|polish|enhanced>] [--json]
+    starling [--socket <path>] reprocess <capture-id> [--model <id>] [--mode <direct|clean>] [--tier <raw|polish|enhanced>] [--json]
     starling [--socket <path>] schema
     starling [--socket <path>] shutdown",
         env!("CARGO_PKG_VERSION")
@@ -48,7 +48,7 @@ fn main() {
     let mut json_out = false;
     let mut opt_backend: Option<String> = None;
     let mut opt_model: Option<String> = None;
-    let mut opt_mode: Option<String> = None;
+    let mut opt_mode: Option<DictationMode> = None;
     let mut opt_tier: Option<CleanupTier> = None;
     let mut opt_offset: usize = 0;
     let mut opt_limit: Option<usize> = None;
@@ -74,7 +74,8 @@ fn main() {
                 opt_model = Some(args.next().unwrap_or_else(|| die("--model requires an id")));
             }
             "--mode" => {
-                opt_mode = Some(args.next().unwrap_or_else(|| die("--mode requires a mode name")));
+                let raw = args.next().unwrap_or_else(|| die("--mode requires direct or clean"));
+                opt_mode = Some(DictationMode::parse(&raw).unwrap_or_else(|| die(&format!("invalid --mode {raw:?}"))));
             }
             "--tier" => {
                 let raw = args.next().unwrap_or_else(|| die("--tier requires raw, polish, or enhanced"));
@@ -126,8 +127,9 @@ fn main() {
             None | Some("status") => ResidentCommand::Status,
             Some("check") => ResidentCommand::SystemCheck,
             Some("mode") => {
-                let mode = positional.get(1).unwrap_or_else(|| die("`mode` requires a mode name"));
-                ResidentCommand::SetMode { mode: mode.clone() }
+                let raw = positional.get(1).unwrap_or_else(|| die("`mode` requires direct or clean"));
+                let mode = DictationMode::parse(raw).unwrap_or_else(|| die(&format!("invalid mode {raw:?}")));
+                ResidentCommand::SetMode { mode }
             }
             Some("tier") => {
                 let raw = positional.get(1).unwrap_or_else(|| die("`tier` requires raw, polish, or enhanced"));
@@ -306,7 +308,7 @@ fn main() {
                     println!(
                         "phase: {} | mode: {} | tier: {} | model: {} ({}) | backend: {} | vad: {} | pill: {} ({}) | a11y: {} ({}) | rss: {} | pid: {}",
                         status.phase.as_str(),
-                        status.mode,
+                        status.mode.as_str(),
                         status.cleanup_tier.as_str(),
                         status.active_model_id.as_deref().unwrap_or("none"),
                         if status.model_loaded { "loaded" } else { "unloaded" },

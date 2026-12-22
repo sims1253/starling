@@ -8,10 +8,10 @@
 //!   (hold-to-talk, tap-toggle, double-tap hands-free, hold-or-toggle,
 //!   multi-binding actions).
 //! - [`shortcut`] — multi-binding shortcut parsing, validation, XDG
-//!   trigger formatting, `SourceGate`, and platform global hotkey listeners
-//!   (X11, Win32, macOS `CGEventTap` + Carbon fallback).
-//! - [`portal`] — Wayland `org.freedesktop.portal.GlobalShortcuts` worker
-//!   and pure `PortalKeys` edge tracker.
+//!   trigger formatting, and one global hotkey listener over the Wayland
+//!   GlobalShortcuts portal and X11, Win32 and macOS grabs.
+//! - [`autostart`] — starting at login through each OS's own mechanism.
+//! - [`tray`] — the notification-area icon (Linux and Windows).
 //! - [`active_app`] — active-app metadata (`app_id` + `window_title` only,
 //!   never screenshots).
 //! - [`system_check`] — honest cross-OS diagnostics (compositor, portal,
@@ -29,13 +29,20 @@
 
 pub mod a11y;
 pub mod activation;
+pub mod autostart;
 pub mod active_app;
 pub mod clipboard;
 pub mod delivery;
 pub mod ducking;
-pub mod portal;
+#[cfg(target_os = "linux")]
+mod portal;
 pub mod shortcut;
 pub mod system_check;
+pub mod tray;
+#[cfg(all(test, target_os = "linux"))]
+mod test_bus;
+#[cfg(target_os = "linux")]
+mod xdg_entry;
 
 pub use a11y::{
     default_announcer, Announcement, AnnouncementPriority, AnnouncementSink, NativeAnnouncer,
@@ -56,11 +63,10 @@ pub use ducking::{
     scale_pa_volume, smootherstep, AudioMixer, DuckController, MediaStream, NoopMixer,
     DEFAULT_DUCK_DB, DUCK_DOWN_DURATION, DUCK_RESTORE_FILENAME, DUCK_UP_DURATION, PA_VOLUME_NORM,
 };
-pub use portal::{PortalKeys, PortalShortcuts, PortalSignal, PortalStatus, APP_ID};
 pub use shortcut::{
-    wayland_session, BindingAction, BindingSet, GlobalEvent, GlobalHotkeyEvent, Shortcut,
-    SourceGate,
+    wayland_session, BindingAction, BindingSet, DesktopShortcut, GlobalHotkeyEvent,
+    GlobalHotkeyListener, ListenerEvent, Shortcut,
 };
 pub use system_check::{
-    evaluate, gather, CheckLine, Facts, SystemCheckReport, Verdict, PROBE_TIMEOUT,
+    evaluate, gather, CheckLine, Facts, ShortcutFacts, SystemCheckReport, Verdict, PROBE_TIMEOUT,
 };

@@ -48,6 +48,7 @@ test('Starling desktop', { timeout: 90000 }, async (t) => {
         'Modes',
         'Dictionary',
         'Models',
+        'Settings',
         'Diagnostics',
         'Quick setup',
       ]) {

@@ -167,6 +167,43 @@ pub fn default_cache_path_for(
     PathBuf::from(os)
 }
 
+/// Every cache file on disk for the weights file `source_path`: any policy, any
+/// GPU, and what an interrupted write left behind. Works while the source still
+/// exists, since [`default_cache_path`] resolves links in its path.
+pub fn cache_files(source_path: &Path) -> Vec<PathBuf> {
+    let unkeyed = default_cache_path(source_path);
+    let (Some(dir), Some(name)) = (unkeyed.parent(), unkeyed.file_name()) else {
+        return Vec::new();
+    };
+    let name = name.to_string_lossy();
+    let stem = name.strip_suffix(".wcache").unwrap_or(&name);
+    // An empty parent means a bare file name in the current directory.
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let Some((base, rest)) = name.to_str().and_then(|n| n.split_once(".wcache")) else {
+                return false;
+            };
+            let Some(key) = base.strip_prefix(stem) else {
+                return false;
+            };
+            let keyed = key.starts_with(".p") || key.starts_with("-p");
+            (key.is_empty() || (keyed && key.contains("-c")))
+                && (rest.is_empty() || rest.ends_with(".tmp"))
+        })
+        .map(|entry| entry.path())
+        .collect()
+}
+
 /// Encodes `GpuQuantPolicy` to a stable integer tag for the cache header.
 pub fn quant_policy_code(policy: GpuQuantPolicy) -> u32 {
     match policy {
@@ -813,6 +850,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn cache_files_finds_every_cache_of_one_source_only() {
+        let dir = temp_dir("list");
+        let src = dir.join("nano.gguf");
+        let own = [
+            default_cache_path(&src),
+            default_cache_path_for(&src, GpuQuantPolicy::F16, 7),
+            default_cache_path_for(&src, GpuQuantPolicy::Bf16, 0),
+            dir.join("nano.gguf.p1-c7.wcache.42.0.tmp"),
+        ];
+        let other = [
+            src.clone(),
+            default_cache_path(&dir.join("nano.gguf.bak")),
+            default_cache_path_for(&dir.join("big-nano.gguf"), GpuQuantPolicy::F16, 7),
+        ];
+        for path in own.iter().chain(&other) {
+            std::fs::write(path, b"x").unwrap();
+        }
+        let mut found = cache_files(&src);
+        found.sort();
+        let mut own = own.to_vec();
+        own.sort();
+        assert_eq!(found, own);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
