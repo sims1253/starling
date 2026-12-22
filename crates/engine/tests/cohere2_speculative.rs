@@ -1,10 +1,9 @@
 //! Parity tests for Cohere Transcribe 2 batched speculative verification
-//! (`Cohere2Decoder::decode_speculative`) and CTC self-drafting
-//! (`collapse_ctc_to_decoder_ids` + `CtcCopyDrafter`).
+//! (`Cohere2Decoder::decode_speculative`) and CTC self-drafting (`CopyDrafter`).
 //! Mirrors `cpp/tests/cohere2_speculative_test.cpp`.
 
 use starling_engine::backend::CpuSimdBackend;
-use starling_engine::cohere2::ctc_draft::{CtcCopyDrafter, collapse_ctc_to_decoder_ids};
+use starling_engine::cohere2::ctc_draft::CopyDrafter;
 use starling_engine::cohere2::decoder::{
     Cohere2Decoder, DecoderConfig, DecoderLayer, SpeculativeOptions,
 };
@@ -99,15 +98,7 @@ fn speculative_verifier_matches_greedy_across_draft_modes() {
         .unwrap();
     assert!(!greedy.is_empty(), "greedy decoder must produce tokens");
 
-    // 1. CTC collapse unit test.
-    let align_to_dec = [-1, 10, 20, -1, 30];
-    let frames = [0, 0, 1, 1, 0, 2, 2, 2, 3, 4, 4, 0, 1];
-    assert_eq!(
-        collapse_ctc_to_decoder_ids(&frames, 0, &align_to_dec),
-        vec![10, 20, 30, 10]
-    );
-
-    // 2. Perfect oracle draft: 100% acceptance, strictly fewer steps, bit-exact.
+    // 1. Perfect oracle draft: 100% acceptance, strictly fewer steps, bit-exact.
     {
         let mut propose = |prefix: &[i32], cap: usize| {
             let off = prefix.len().min(greedy.len());
@@ -170,13 +161,13 @@ fn speculative_verifier_matches_greedy_across_draft_modes() {
         assert!(stats.single_steps > 0);
     }
 
-    // 5. CtcCopyDrafter with spurious inserted token re-syncs and matches greedy.
+    // 4. CopyDrafter with spurious inserted token re-syncs and matches greedy.
     {
         let mut ctc_source = greedy.clone();
         if ctc_source.len() > 3 {
             ctc_source.insert(2, 12);
         }
-        let mut drafter = CtcCopyDrafter::with_defaults(ctc_source);
+        let mut drafter = CopyDrafter::with_ctc_defaults(ctc_source);
         let mut propose = |prefix: &[i32], cap: usize| drafter.propose(prefix, cap);
         let mut spec = SpeculativeOptions {
             max_draft: 6,

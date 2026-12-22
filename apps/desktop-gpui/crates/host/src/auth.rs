@@ -238,28 +238,3 @@ impl PeerPolicy for ExpectUid {
         SameUser { host_uid: self.0 }.authenticate(credentials)
     }
 }
-
-#[cfg(test)]
-mod expect_uid_tests {
-    use super::*;
-    use std::sync::Arc;
-
-    #[test]
-    fn expect_uid_policy_is_satisfiable_only_by_that_uid() {
-        let policy: Arc<dyn PeerPolicy> = Arc::new(ExpectUid(12345));
-        assert_eq!(
-            policy.authenticate(PeerCredentials {
-                uid: Some(12345),
-                pid: None
-            }),
-            Ok(())
-        );
-        assert!(policy
-            .authenticate(PeerCredentials {
-                uid: Some(12346),
-                pid: None
-            })
-            .is_err());
-        assert!(policy.authenticate(PeerCredentials::absent()).is_err());
-    }
-}

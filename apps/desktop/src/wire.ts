@@ -37,16 +37,15 @@ export const Status = S.Struct({
   a11yAvailable: S.Boolean,
   pillPlacement: S.String,
   pillPlacementReason: optionalText,
-  // Foundation v1 predates staged capture and the desktop catalog.
-  pillEnabled: S.optionalKey(S.Boolean),
-  pillTheme: S.optionalKey(Theme),
-  stagedTarget: S.optionalKey(S.NullOr(Target)),
-  cleanupTier: S.optionalKey(Cleanup),
-  activeModelId: S.optionalKey(optionalText),
-  modelLoaded: S.optionalKey(S.Boolean),
-  engineBackend: S.optionalKey(S.String),
-  engineDevice: S.optionalKey(optionalText),
-  vadBackend: S.optionalKey(S.String),
+  pillEnabled: S.Boolean,
+  pillTheme: Theme,
+  stagedTarget: S.NullOr(Target),
+  cleanupTier: Cleanup,
+  activeModelId: optionalText,
+  modelLoaded: S.Boolean,
+  engineBackend: S.String,
+  engineDevice: optionalText,
+  vadBackend: S.String,
 })
 export type Status = typeof Status.Type
 const Report = S.Struct({

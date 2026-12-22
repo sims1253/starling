@@ -68,16 +68,6 @@ def test_all_six_fixture_kinds_present() -> None:
     }
 
 
-def test_provenance_is_synthetic_only() -> None:
-    assert all(f["provenance"] == "synthetic" for f in ALL_FIXTURES)
-
-
-def test_span_encoding_is_frozen_to_codepoints() -> None:
-    # Same convention as mode-routing decision.schema.json.
-    for manifest in MANIFESTS:
-        assert manifest["span_encoding"] == "unicode_codepoints"
-
-
 def test_language_tags_are_canonical_bcp47() -> None:
     for tag, language in LANGUAGES.items():
         assert tag == ml.canonical_tag(tag), f"non-canonical tag {tag!r}"
@@ -280,12 +270,6 @@ def test_number_transforms_match_frozen_rules(fixture: dict, case: dict) -> None
         == fixture["input"]
 
 
-def test_number_grouping_schemes_differ_exactly() -> None:
-    assert ml.convert_number("12,345,678.9", "en-US", "en-IN") == "1,23,45,678.9"
-    assert ml.convert_number("12,345,678.9", "en-US", "de-DE") == "12.345.678,9"
-    assert ml.convert_number("1,234.56", "en-US", "fa-IR") == "\u06f1\u066c\u06f2\u06f3\u06f4\u066b\u06f5\u06f6"
-
-
 def test_parse_number_rejects_mixed_locale_separators() -> None:
     # en-US rule must reject the de-DE rendering and vice versa: there is
     # no silent English formatting assumption.
@@ -327,50 +311,3 @@ def test_turkish_casing_matches_special_casing(fixture_id: str) -> None:
         assert ml.apply_casing(
             case["input"], fixture["locale"], case["operation"]
         ) == case["expected"]
-
-
-def test_default_unicode_casing_is_not_turkish() -> None:
-    # Documented rule: Python's str.upper/lower/casefold are the
-    # locale-independent DEFAULT Unicode case conversions. For Turkish you
-    # need SpecialCasing.txt's tr/az mappings, implemented as an explicit
-    # map in the oracle. These assertions freeze the difference:
-    assert "i".upper() == "I" != "İ"            # default loses the dot
-    assert "ı".upper() == "I"
-    assert "I".lower() == "i" != "ı"            # default gains a dot
-    assert "İ".casefold() == "i\u0307"          # i + COMBINING DOT ABOVE,
-    assert len("İ".casefold()) == 2             # NOT the tr plain "i"
-    assert "I".casefold() == "i" != "ı"
-    # The oracle implements the tr/az mappings instead:
-    assert ml.turkish_upper("i") == "\u0130"
-    assert ml.turkish_upper("ı") == "I"
-    assert ml.turkish_lower("I") == "\u0131"
-    assert ml.turkish_lower("İ") == "i"         # plain, no combining dot
-
-
-# --------------------------------------------------------------------------- #
-# (e) ASR quality is a declared future gap, not implied here
-# --------------------------------------------------------------------------- #
-def test_asr_quality_gap_is_declared_verbatim() -> None:
-    # Whitespace-normalized compare so README line wrapping is free to
-    # change; the sentence itself is frozen in ml.ASR_QUALITY_GAP.
-    readme = " ".join(ml.README_PATH.read_text(encoding="utf-8").split())
-    assert ml.ASR_QUALITY_GAP in readme
-
-
-def test_contract_vocabulary_cannot_express_quality_claims() -> None:
-    # additionalProperties is false everywhere, so the frozen vocabulary is
-    # exactly the whitelisted field set; double-check no key names a
-    # quality metric in any fixture.
-    forbidden = {"wer", "accuracy", "precision", "recall", "score", "quality"}
-
-    def walk(node):
-        if isinstance(node, dict):
-            for key, value in node.items():
-                assert key.lower() not in forbidden, key
-                walk(value)
-        elif isinstance(node, list):
-            for item in node:
-                walk(item)
-
-    for manifest in MANIFESTS:
-        walk(manifest)

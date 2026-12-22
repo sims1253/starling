@@ -46,8 +46,11 @@ test(
       pillTheme: 'dark',
       stagedTarget: null,
       engineBackend: 'cpu-simd',
+      engineDevice: null,
+      vadBackend: 'silero-vad',
       cleanupTier: 'polish',
       activeModelId: 'cohere2-nano',
+      modelLoaded: false,
     }
     const model = {
       id: 'cohere2-nano',

@@ -24,7 +24,7 @@ pub mod macos;
 #[cfg(windows)]
 pub mod windows;
 
-pub use renderer::{render_pill, save_png, PillRenderer};
+pub use renderer::{save_png, PillRenderer};
 pub use state::{
     format_elapsed, pill_dimensions, split_preview_tail, PillPhase, PillState, WAVEFORM_BARS,
 };

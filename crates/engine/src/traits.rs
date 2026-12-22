@@ -1,6 +1,6 @@
 //! Core provider traits decoupling Starling desktop code from model internals.
 
-use crate::{CancelToken, EngineError, Result};
+use crate::{CancelToken, Result};
 
 /// Decoding style token for models with native formatting modes (Cohere Transcribe 2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -121,55 +121,4 @@ pub trait VadProvider: Send {
     fn flush(&mut self) -> Result<Vec<VadEvent>> {
         Ok(Vec::new())
     }
-}
-
-/// Options for streaming neural text-to-speech synthesis.
-#[derive(Debug, Clone)]
-pub struct TtsOptions {
-    /// Voice identifier or speaker embedding key.
-    pub voice: Option<String>,
-    /// Optional ISO language code.
-    pub language: Option<String>,
-    /// Speaking rate multiplier (`1.0` = nominal).
-    pub speed: f32,
-}
-
-impl Default for TtsOptions {
-    fn default() -> Self {
-        Self {
-            voice: None,
-            language: None,
-            speed: 1.0,
-        }
-    }
-}
-
-/// A single streamed chunk of synthesized mono `f32` PCM audio.
-#[derive(Debug, Clone, PartialEq)]
-pub struct AudioChunk {
-    pub samples: Vec<f32>,
-    pub sample_rate: u32,
-    pub is_final: bool,
-}
-
-/// Future seam for pure-Rust neural TTS running on `cubecl`.
-///
-/// Implementations push incremental [`AudioChunk`] buffers into `on_chunk` and
-/// stop promptly when `cancel` is triggered. Returning `Err(EngineError::Cancelled)`
-/// cleanly aborts streaming without leaking device buffers.
-pub trait SynthesisProvider: Send + Sync {
-    /// Human-readable voice/model identifier.
-    fn model_name(&self) -> &str;
-
-    /// Output sample rate in Hz.
-    fn sample_rate(&self) -> u32;
-
-    /// Synthesizes `text` into streaming PCM chunks delivered to `on_chunk`.
-    fn synthesize_streaming(
-        &self,
-        text: &str,
-        options: &TtsOptions,
-        cancel: &CancelToken,
-        on_chunk: &mut dyn FnMut(AudioChunk) -> std::result::Result<(), EngineError>,
-    ) -> Result<()>;
 }

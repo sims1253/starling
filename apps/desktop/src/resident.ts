@@ -207,11 +207,9 @@ export const makeResident = Effect.fn(function* (
               launchError = undefined
               newer.length = 0
               status(s, true)
-              if (s.engineBackend !== undefined) {
-                refreshHistory()
-                refresh({ type: 'get_dictionary' })
-                refresh({ type: 'list_models' })
-              }
+              refreshHistory()
+              refresh({ type: 'get_dictionary' })
+              refresh({ type: 'list_models' })
             },
             event,
           },
@@ -258,15 +256,11 @@ export const makeResident = Effect.fn(function* (
         return { type: 'paste_last' }
       case 'Start':
         if (s.activeTake !== null) return 'Another take is active.'
-        if (s.stagedTarget === undefined) return 'This daemon does not support staged recordings.'
         return { type: 'start_staged', target: intent.target }
       case 'Stop':
       case 'Cancel':
         if (!s.stagedTarget || s.activeTake === null) return 'No staged recording.'
         return { type: intent._tag === 'Cancel' ? 'cancel' : 'stop' }
-    }
-    if (s.engineBackend === undefined) return 'Update starlingd to use this feature.'
-    switch (intent._tag) {
       case 'Pill':
         return { type: 'set_pill', enabled: intent.enabled, theme: intent.theme }
       case 'Cleanup':
@@ -293,7 +287,7 @@ export const makeResident = Effect.fn(function* (
           captureId: intent.captureId,
           modelId: intent.modelId,
           mode: s.mode,
-          tier: s.cleanupTier ?? 'raw',
+          tier: s.cleanupTier,
         }
       default:
         return 'Command unavailable.'

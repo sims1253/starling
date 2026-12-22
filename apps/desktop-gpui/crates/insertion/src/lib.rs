@@ -1,7 +1,6 @@
 //! `starling-insertion`: focus-safe text insertion into the focused
-//! external window. Platform backends sit behind [`InsertionBackend`];
-//! the [`Inserter`] picks one per session, and `runtime::InsertionDeliveryAdapter`
-//! (feature `runtime`) plugs it into the runtime's `delivery.*` path.
+//! external window. Platform backends sit behind [`InsertionBackend`] and
+//! [`Inserter`] picks one per session.
 //!
 //! Rules every backend enforces at the key sender itself, so no caller
 //! can bypass them:
@@ -42,8 +41,6 @@ pub mod atspi;
 #[cfg(target_os = "macos")]
 pub mod macos;
 pub mod paste;
-#[cfg(feature = "runtime")]
-pub mod runtime;
 #[cfg(any(test, feature = "test-doubles"))]
 pub mod testing;
 #[cfg(target_os = "linux")]

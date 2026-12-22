@@ -275,10 +275,6 @@ function residentReader(h: H, m: State, r: Resident, id?: string) {
     return h.div.class('reader').children(
       h.h2(m.search ? 'No matching dictations' : status ? 'No dictations yet' : 'Connecting to Starling…'),
       status ? h.p('Current mode · ' + status.mode) : null,
-      status?.engineBackend === undefined && status
-        ? h.p('Update starlingd to browse saved dictations.')
-        : null,
-
       button(h, 'Open Scratchpad', Msg.Page({ page: 'Scratchpad' }), 'primary'),
     )
   const index = m.version === -1 ? t.versions.length - 1 : m.version
@@ -331,19 +327,14 @@ function stream(h: H, s: Snapshot, target: 'test' | 'scratch') {
     status = r?.status
   const busy =
     !!r &&
-    (!status ||
-      status.stagedTarget === undefined ||
-      (status.activeTake !== null && !active) ||
-      (active && status.phase !== 'listening'))
+    (!status || (status.activeTake !== null && !active) || (active && status.phase !== 'listening'))
   const explanation = !status
     ? 'Waiting for starlingd.'
     : status.activeTake !== null
       ? 'Another take is active.'
-      : status.stagedTarget === undefined
-        ? 'Update starlingd for sandbox recording.'
-        : !status.audioAttached
-          ? 'Audio engine detached. No speech will be recorded.'
-          : 'Ready to record.'
+      : !status.audioAttached
+        ? 'Audio engine detached. No speech will be recorded.'
+        : 'Ready to record.'
   return h.div
     .class('stream')
     .children(
@@ -501,8 +492,6 @@ function modes(h: H, m: State, s: Snapshot) {
   )
 }
 function dictionary(h: H, m: State, s: Snapshot) {
-  if (s.resident && s.resident.status?.engineBackend === undefined)
-    return h.p('Connect to a version of starlingd with dictionary support.')
   return h.div.children(
     h.p(
       'Paste a JSON array to replace the dictionary. Leave replacement empty to preserve the spelling you entered.',
@@ -666,7 +655,7 @@ function diagnostics(h: H, m: State, s: Snapshot) {
       mic(h, m),
       h.h2('Floating pill'),
       h.p([status?.pillPlacement, status?.pillPlacementReason].filter(Boolean).join(' · ')),
-      status?.pillTheme && status.pillEnabled !== undefined
+      status
         ? h.div.class('fields').children(
             button(
               h,
@@ -683,10 +672,10 @@ function diagnostics(h: H, m: State, s: Snapshot) {
                 ['high_contrast', 'High contrast'],
               ],
               (theme) =>
-                request({ _tag: 'Pill', theme: theme as typeof Theme.Type, enabled: !!status.pillEnabled }),
+                request({ _tag: 'Pill', theme: theme as typeof Theme.Type, enabled: status.pillEnabled }),
             ),
           )
-        : h.p('Pill settings require a newer daemon.'),
+        : null,
       h.h2('Desktop integration'),
       status
         ? h.p(

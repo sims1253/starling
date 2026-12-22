@@ -84,7 +84,7 @@ From a checkout of the release tag, run:
 
 ```bash
 scripts/release-runtime/check-linux-vulkan.sh \
-  starling-serve-linux-vulkan.tar.gz 0.1.0 8
+  starling-serve-linux-vulkan.tar.gz 0.1.0 12
 ```
 
 Replace the version and ABI with the values expected for that tag. Docker builds

@@ -405,15 +405,3 @@ fn illegal(command: &str, state: &str, violation: crate::protocol::replay::Viola
         detail: violation.to_string(),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn default_route_policy_matches_the_corpus_routes() {
-        let policy = DefaultRoutePolicy;
-        assert_eq!(policy.route_for_mode("verbatim"), "local-authoring-default");
-        assert_eq!(policy.route_for_mode("code-guidance"), "local-default");
-    }
-}

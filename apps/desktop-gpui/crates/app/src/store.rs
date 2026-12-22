@@ -270,7 +270,6 @@ impl Drop for AudioHold {
 pub(crate) struct TestStore {
     store: Store,
     fixtures: Mutex<store_v2::StoreV2>,
-    host: Mutex<Option<starling_runtime_host::HostHandle>>,
 }
 
 #[cfg(test)]
@@ -283,22 +282,12 @@ impl std::ops::Deref for TestStore {
 }
 
 #[cfg(test)]
-impl Drop for TestStore {
-    fn drop(&mut self) {
-        if let Some(mut host) = self.host.lock().unwrap_or_else(|p| p.into_inner()).take() {
-            host.shutdown();
-        }
-    }
-}
-
-#[cfg(test)]
 impl TestStore {
     /// Fixtures on `root`, with no host yet (see [`Self::connect_to`]).
     pub(crate) fn without_host(root: &std::path::Path) -> TestStore {
         TestStore {
             store: Store::through(Arc::new(Mutex::new(None))),
             fixtures: Mutex::new(store_v2::StoreV2::open(root).unwrap()),
-            host: Mutex::new(None),
         }
     }
 

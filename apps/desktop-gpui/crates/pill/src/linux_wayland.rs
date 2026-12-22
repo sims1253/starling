@@ -29,7 +29,6 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for RegistryState {
 pub struct WaylandPillSurface {
     placement: PillPlacement,
     _config: PillSurfaceConfig,
-    has_layer_shell: bool,
     visible: bool,
 }
 
@@ -62,13 +61,8 @@ impl WaylandPillSurface {
         Self {
             placement,
             _config: config,
-            has_layer_shell,
             visible: false,
         }
-    }
-
-    pub fn has_layer_shell(&self) -> bool {
-        self.has_layer_shell
     }
 }
 

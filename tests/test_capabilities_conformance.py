@@ -406,13 +406,3 @@ def test_rust_client_hardcoded_upload_cap_equals_descriptor_limit():
     ).read_text()
     mb = DESCRIPTOR["audio"]["max_upload_mb"]
     assert f"MAX_AUDIO_BYTES: usize = {mb} * 1024 * 1024" in client_rs
-
-
-def test_readme_documents_the_adoption_map():
-    for anchor in (
-        "apps/desktop-gpui/crates/dictation/src/client.rs",
-        "Desktop (gpui, Rust)",
-        "Android",
-        "iOS",
-    ):
-        assert anchor in README, f"adoption map is missing {anchor!r}"

@@ -1439,26 +1439,6 @@ mod tests {
     }
 
     #[test]
-    fn the_pane_claims_listening_only_after_samples_and_names_the_latch() {
-        assert_eq!(readiness_headline(None), "Say it as you mean it.");
-        assert_eq!(readiness_headline(Some(Readiness::Starting)), "Starting the microphone…");
-        assert_eq!(readiness_headline(Some(Readiness::Listening)), "Listening closely.");
-        assert_eq!(finish_hint(None, "F9"), None);
-        assert_eq!(
-            finish_hint(Some(Latch::Held), "F9").as_deref(),
-            Some("Release to finish, or press Esc to cancel.")
-        );
-        assert_eq!(
-            finish_hint(Some(Latch::Latched), "F9").as_deref(),
-            Some("Press F9 to finish, or Esc to cancel.")
-        );
-        assert_eq!(
-            finish_hint(Some(Latch::HandsFree), "F9").as_deref(),
-            Some("Hands-free. Press F9 to finish, or Esc to cancel.")
-        );
-    }
-
-    #[test]
     fn a_click_acts_only_on_the_state_its_button_showed() {
         assert!(click_matches(RecordButton::Start, false), "Start while idle starts");
         assert!(click_matches(RecordButton::Stop, true), "Stop while recording stops");

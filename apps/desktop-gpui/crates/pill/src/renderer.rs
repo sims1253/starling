@@ -64,11 +64,6 @@ impl PillRenderer {
         &self.tokens
     }
 
-    pub fn set_tokens(&mut self, tokens: PillTokens) {
-        self.tokens = tokens;
-        self.background = None;
-    }
-
     /// Render `state` at display `scale` (e.g. `1.0` or `2.0` HiDPI).
     pub fn render(&mut self, state: &PillState, scale: f32) -> Pixmap {
         let scale = if scale.is_finite() && scale > 0.0 {
@@ -450,12 +445,6 @@ impl Shell {
         }
         pixmap
     }
-}
-
-/// Convenience one-shot render helper.
-pub fn render_pill(state: &PillState, scale: f32) -> Pixmap {
-    let mut renderer = PillRenderer::default();
-    renderer.render(state, scale)
 }
 
 /// Save a `tiny_skia::Pixmap` to an un-premultiplied RGBA PNG file.

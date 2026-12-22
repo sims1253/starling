@@ -108,15 +108,11 @@ class StarlingApplication : Application() {
             partialTag = packageName,
             memoryGate = ::memoryGate,
             keepAwake = partialWakeLock(),
-            // TPU encoder artifacts: files/npu (debug builds: run-as), else the
-            // adb-writable external files dir (release builds).
-            npuDirs = listOfNotNull(File(filesDir, "npu"), getExternalFilesDir("npu")),
         )
         modelDownloads = ModelDownloadController(this, onDeviceEngine)
         modelLifetime = ModelLifetime(
             engine = object : ModelLifetime.Engine {
                 override fun preload(allowed: (model: String) -> Boolean) = onDeviceEngine.preload(allowed)
-                override fun refreshAccelerator() = onDeviceEngine.refreshAccelerator()
                 override fun releaseIfIdle(generation: Long) = onDeviceEngine.releaseIfIdle(generation)
             },
             worker = preloadExecutor,

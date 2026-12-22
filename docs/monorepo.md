@@ -1,174 +1,79 @@
-# Starling monorepo
+# Starling architecture and platform status
 
-Starling is a native speech engine, a portable serving API, and a set of clients.
-CPU is the baseline. Platform accelerators are optional implementations behind
-the same native engine boundary. The former NVIDIA-only Python/CUDA service was removed (tag `python-research-final`).
+Starling runs local speech recognition across desktop, mobile, and self-hosted
+servers. Every target keeps CPU as a baseline and adds GPU acceleration behind
+its engine boundary.
 
-## Components
+## Architecture
 
 ```mermaid
 flowchart LR
-  Desktop["Desktop · Rust gpui<br/>Windows · Linux · macOS"] --> API["Starling native server<br/>OpenAI-compatible batch + Starling streaming"]
-  Android["Android · Kotlin<br/>Recorder + voice keyboard"] --> API
-  iOS["iOS · SwiftUI<br/>Recorder + share / copy"] --> API
-  Shared["Shared wire contract<br/>OpenAPI + JSON fixtures"]
-  Shared -. protocol .-> Desktop
-  Shared -. protocol .-> Android
-  Shared -. protocol .-> iOS
-  Quants["GGUF recipes + artifact records"] --> Engine["Starling ggml engines<br/>CPU · Metal · Vulkan · HIP · optional CUDA"]
-  API --> Engine
+  Electron["Desktop UI · Electron + Effect<br/>apps/desktop (on-demand)"] -->|Resident IPC v1| Daemon["starlingd + starling-pill<br/>apps/desktop-gpui/crates/resident"]
+  Daemon --> RustEngine["starling-engine · Pure Rust<br/>crates/engine (CubeCL GPU + AVX2/NEON)"]
+  Android["Android · Kotlin<br/>apps/mobile (recorder + voice keyboard)"] -->|JNI| RustJni["libstarling_jni.so<br/>crates/engine-jni"]
+  RustJni --> RustEngine
+  Gpui["Desktop UI · Rust GPUI<br/>starling-gpui"] -->|HTTP / WS| Serve["starling-serve · C++/GGML<br/>backends/native + cpp"]
+  iOS["iOS · SwiftUI<br/>apps/ios (recorder)"] -->|HTTP / WS| Serve
 ```
 
-Each build system owns its natural boundary. Cargo owns the gpui desktop app.
-CMake owns the native server and quantizer.
-Gradle owns Android. XcodeGen and Swift Package Manager own iOS. The small Python
-quant catalog (`quants/`) is its own `uv` project; the root `pyproject.toml` is
-the non-package `starling-tools` dependency set for converters, golden capture,
-tests and benchmark scripts.
+Two inference stacks coexist during the transition to pure Rust:
+
+- **Pure-Rust stack (`crates/engine/`, `crates/engine-jni/`, `starlingd`,
+  `apps/desktop/`, `apps/mobile/`):** CubeCL GPU backends (Vulkan, Metal, CUDA,
+  ROCm, WGPU) with AVX2/NEON CPU SIMD fallback. Runs Cohere Transcribe
+  2.0-nano (450M), Cohere Transcribe 2.0 (2B), and pure-Rust Silero VAD v5.
+- **C++/GGML stack (`cpp/`, `backends/native/`, `starling-serve`,
+  `starling-gpui`, `apps/ios/`):** `libstarling_ggml` (ABI 12) behind the
+  OpenAI-compatible HTTP and WebSocket server. Supports `cohere2`, `parakeet`,
+  `moss`, `ark`, `ark06`, `granite`, `qwen3`, `qwen3_06`, and `s1`.
+
+Each build system owns its own boundary: Cargo owns `crates/engine*` and
+`apps/desktop-gpui/`, npm owns `apps/desktop/`, Gradle + Cargo own
+`apps/mobile/`, CMake owns `backends/native/` and `cpp/`, SwiftPM + XcodeGen
+own `apps/ios/`, and `uv` owns the root dev/conversion scripts and `quants/`.
+
+## Workspace map
 
 | Path | Ownership |
 | --- | --- |
-| `apps/desktop-gpui` | Desktop app (Rust, gpui): UI, microphone capture, journaled local history, HTTP client, global shortcut |
-| `apps/mobile` | Android activity, recorder, private storage, network client, voice keyboard |
-| `apps/ios` | iOS recorder, private history, native HTTP client, share/copy |
-| `packages/contracts` | Language-independent OpenAPI contract and shared JSON fixtures |
-| `backends/native` | Native CMake build definition and real HTTP contract tests |
-| `quants` | Recipe catalog, calibrated recipes, artifact provenance CLI |
-| `cpp` | Native engine source |
-| `scripts`, `tools`, `tests`, `benchmarks` | GGUF converters and golden capture, the ctypes binding, Python tests, measurement harnesses |
+| `crates/engine` | Pure-Rust CubeCL + SIMD speech engine (`Cohere2Model`, `SileroVad`, GGUF and safetensors loaders) |
+| `crates/engine-jni` | Panic-fenced Android JNI library (`libstarling_jni.so`, ABI 12) |
+| `apps/desktop` | On-demand Electron + Effect desktop UI talking to `starlingd` over Resident IPC v1 |
+| `apps/desktop-gpui` | Desktop Rust workspace: `resident` (`starlingd`, `starling`), `pill`, `platform`, `insertion`, `processing`, `dictation`, `runtime`, `host`, and `app` (`starling-gpui`) |
+| `apps/mobile` | Native Kotlin Android recorder, voice keyboard, and system speech recognizer |
+| `apps/ios` | Standalone SwiftUI iOS recorder (HTTP/WS client for `starling-serve`) |
+| `backends/native`, `cpp` | C++/GGML engine (`libstarling_ggml`), `starling-serve`, `starling-quantize`, `starling-bench` |
+| `packages/contracts` | Shared schemas and fixtures (`resident-ipc`, `openapi.json`, `runtime-protocol`, `insertion-boundary`, `mode-routing`, `fidelity-corpus`, `capabilities`, `insight-events`, `multilingual`, `personalization`) |
+| `quants` | Calibrated GGUF quant recipes and catalog validation CLI |
+| `scripts`, `tests`, `tools`, `benchmarks` | GGUF converters, golden capture, parity/conformance suites, paired benchmark harness |
 
-The root `CMakeLists.txt` forwards to `backends/native`. It preserves existing
-build commands and binary output locations. Native source stays in `cpp/` to
-preserve C API consumers and harness paths. The former Python/CUDA research
-backend (`src/starling`, `backends/python`) was removed; its last state is the
-git tag `python-research-final`. Quant recipes have moved to `quants/recipes`;
-historical measurement JSON retains its original provenance.
+The retired Python/CUDA research backend (`src/starling`, `backends/python`)
+remains archived at git tag `python-research-final`.
 
-## Platform targets
+## Platform status
 
-| Target | Implementation | Verification needed on hardware |
+| Target | Active runtime | Notes |
 | --- | --- | --- |
-| Windows | gpui desktop + native CPU server | Microphone permissions, shortcut, installer |
-| Linux | gpui desktop + native CPU/Vulkan server | X11/Wayland audio and shortcut behavior, packaging |
-| macOS | gpui desktop + native CPU/Metal server | Microphone prompt, global shortcut, signing and notarization |
-| Android | Native Kotlin recorder and voice keyboard | Microphone/device lifecycle, IME behavior, LAN connectivity |
-| iOS / iPadOS | Native SwiftUI recorder | Microphone interruptions, local-network prompt, audio routes, signing |
+| Linux desktop | `starlingd` + `apps/desktop` (Electron) | Packaged in nightly releases (`starling-desktop-linux-x64.tar.gz`); `starling-gpui` builds from source |
+| Windows desktop | `starlingd` + `apps/desktop` (Electron) | Packaged in nightly releases (`starling-desktop-windows-x64.zip`, unsigned); named-pipe host tests run on Windows CI |
+| macOS desktop | `starlingd` + `apps/desktop` (Electron) | Packaged in nightly releases (`starling-desktop-macos-arm64.zip`, not notarized) |
+| Android | Pure-Rust `libstarling_jni.so` (Cohere 2.0-nano) | Recorder, voice keyboard, and system speech recognizer run offline; signed arm64 APK in nightly releases |
+| iOS / iPadOS | SwiftUI recorder -> `starling-serve` | Standalone recorder with share/copy (unsigned Simulator zip in nightly releases; no keyboard extension or on-device engine) |
 
-These are development targets, not five published store releases. The gpui
-workflow runs the Rust test suite on Linux, compile-checks the Windows service
-host, and packages unsigned macOS (universal DMG) and Windows (portable
-archive) builds on every push. `apps.yml` builds Android and builds
-iOS for the simulator. Physical-device recording and distribution remain
-separate acceptance checks. A CI configuration is not evidence of a successful
-run until that workflow executes.
+## Durability and fidelity rules
 
-Desktop apps connect to a server you start yourself (or the one they
-bundle). The Android app transcribes on the phone only, with models it
-downloads or imports; it has no server connection. Production remote access
-to a server belongs behind an authenticated HTTPS proxy.
+Every app follows the same data-safety rules:
 
-Android implements an explicit Insert action in its voice keyboard. iOS ships
-a standalone recorder with share/copy, not a keyboard extension with microphone
-access. Desktop exposes copy/export; cross-application text insertion is a
-separate platform integration.
-
-## Fidelity requirements
-
-Audio is durable before the app relies on a server. Batch uploads start only
-after the completed WAV is saved; live streaming captures journal every chunk
-to storage as it arrives, offer a chunk to the server only after that chunk is
-journaled, and finalize the WAV before the streamed result is accepted as the
-transcript. A network failure changes the session status but does not remove
-the WAV.
-
-```mermaid
-sequenceDiagram
-  participant User
-  participant App
-  participant Store as Private storage
-  participant Server
-  User->>App: Stop recording
-  App->>Store: Save completed WAV
-  Store-->>App: Durable session
-  App->>Store: Record transcription attempt
-  App->>Server: Upload saved WAV
-  alt Transcription succeeds
-    Server-->>App: Raw transcript
-    App->>Store: Save raw text and prior transcripts
-  else Request fails
-    Server-->>App: Error or timeout
-    App->>Store: Save error and keep WAV
-    User->>App: Retry
-    App->>Store: Record retry attempt
-    App->>Server: Upload the same saved WAV
-  end
-  User->>App: Delete session
-  App->>Store: Remove audio and text
-```
-
-### Streaming captures
-
-The desktop app streams audio to the server's `WS /stream` endpoint while
-the microphone is live and shows partial transcripts. The streaming path keeps
-the same guarantees:
-
-1. The capture is converted to 16 kHz mono PCM16. Only samples the durable
-   journal has acknowledged are sent to the server.
-2. On Stop the journal is assembled into the canonical WAV and the session is
-   persisted before the client asks the server to commit. The streamed final
-   is accepted only if the socket carried the whole take without errors.
-3. If anything fails mid-take — the socket drops, the server's live buffer
-   fills, journaling hits a storage error — the recording continues locally,
-   the failure is recorded on the session, and Stop falls back to the batch
-   upload of the saved WAV. A streaming failure can shorten nothing; at worst
-   it costs the live preview.
-4. Journals orphaned by a crash mid-recording are recovered on the next start
-   as retryable sessions with their audio intact.
-
-1. Keep the raw recognition text. Any future cleanup result is a separate,
-   explicitly reviewed edit.
-2. Preserve list numbers, negations, domain terms, corrections, short answers,
-   and deliberate words such as "like". Do not treat a one-letter answer as noise.
-3. Persist completed audio before requesting transcription. Keep it through
-   errors, retry, and text export; deleting a recording must be explicit.
-4. Show failures. An empty transcript is a result to review, not evidence of silence.
-5. Do not claim vocabulary biasing unless the chosen engine implements it.
-6. Keep reported audio duration separate from recognized content coverage.
-   Segment boundaries often describe chunks, not word-level coverage.
-
-The gpui desktop mirrors every captured take into an append-only journal with
-fsynced boundaries while the microphone is live, so a crash mid-recording
-leaves recoverable audio up to the last acknowledged boundary; recovery runs
-on the next start. Native mobile recording writes audio into app-private
-files. None of these paths promises recovery from every OS or storage
-failure. Use saved audio exports for recordings that must outlive the app.
-
-The text fixtures cover the six failure modes raised in the original request.
-They test preservation and recovery behavior, not real-world recognition
-accuracy. Release evaluation still needs real audio containing these cases,
-including a ten-minute session with short answers and interrupted uploads.
-
-## Design references
-
-These projects inform the architecture and interaction design. Their code is
-not copied into the apps or substituted for Starling's own engine.
-
-| Reference | Design question |
-| --- | --- |
-| [FluidVoice](https://github.com/altic-dev/FluidVoice), [Handy](https://github.com/cjpais/handy), [Freestyle](https://github.com/sims1253/freestyle/tree/dev), [Hex](https://github.com/anomalyco/hex) | How can desktop capture, shortcuts, preview, and recovery feel immediate? |
-| [Android Transcribe](https://github.com/notune/android_transcribe_app), [FUTO Voice Input](https://github.com/futo-org/voice-input) | How should recorder and voice-keyboard workflows differ? |
-| [transcribe-rs](https://github.com/cjpais/transcribe-rs), [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) | How should model and hardware implementations share a stable interface? |
-| [llamafile](https://github.com/mozilla-ai/llamafile) | How can native serving and model distribution become easier to install? |
-| [handy-keys](https://github.com/handy-computer/handy-keys) | How should shortcuts behave across platform constraints? |
-| [Wispr Flow](https://wisprflow.ai/), [Monologue](https://www.monologue.to/) | Where do polished dictation workflows help, and where can automatic edits undermine trust? |
-
-## Next product milestones
-
-- Bundle and supervise a local server, with model installation and verified
-  artifacts, so desktop setup does not require a terminal.
-- Add recording checkpoints and durable native desktop storage for recovery
-  during long captures, plus explicit retention limits and disk-space handling.
-- Evaluate real audio for the six fidelity cases across models and quants.
-- Add capability-backed vocabulary biasing and reviewable cleanup proposals.
-- Implement and test platform-specific insertion, overlays, and phone handoff.
-- Produce signed installers, Android distribution builds, and iOS device builds.
+1. **Audio is written to disk before transcription.** Desktop writes append-only
+   fsynced audio journals (`store_v2`); Android writes private WAV files first.
+   Errors, timeouts, crashes, or model switches keep the audio available for
+   retry or export.
+2. **Raw transcripts are never overwritten.** Cleanup tiers (`Raw`, `Polish`,
+   `Enhanced`), dictionary replacements, and boundary adjustments are stored as
+   separate versions alongside the raw recognition output.
+3. **Delivery is explicit or focus-verified.** Keyboard and desktop insertion
+   checks focus and boundary rules before writing, and skips reading password
+   or incognito fields.
+4. **Failures stay visible.** An empty transcript or failed live stream is
+   surfaced and falls back to transcribing the saved audio instead of silently
+   dropping speech.

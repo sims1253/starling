@@ -2,7 +2,6 @@ use half::{bf16, f16};
 use starling_engine::backend::{ComputeBackend, CpuSimdBackend};
 use starling_engine::loader::{GgufFile, GgufValue, SafetensorsFile, WeightSource};
 use starling_engine::tensor::{Dtype, LinearWeight};
-use starling_engine::{AudioChunk, CancelToken, EngineError, SynthesisProvider, TtsOptions};
 
 #[test]
 fn gguf_v3_roundtrip_all_dtypes_and_metadata() {
@@ -118,47 +117,4 @@ fn safetensors_roundtrip_and_bf16_repack() {
     for i in 0..32 {
         assert!((row[i] - ref_row[i]).abs() < 0.02);
     }
-}
-
-struct MockTts;
-impl SynthesisProvider for MockTts {
-    fn model_name(&self) -> &str {
-        "mock-tts"
-    }
-    fn sample_rate(&self) -> u32 {
-        24_000
-    }
-    fn synthesize_streaming(
-        &self,
-        _text: &str,
-        _options: &TtsOptions,
-        cancel: &CancelToken,
-        on_chunk: &mut dyn FnMut(AudioChunk) -> std::result::Result<(), EngineError>,
-    ) -> starling_engine::Result<()> {
-        for i in 0..4 {
-            cancel.check()?;
-            on_chunk(AudioChunk {
-                samples: vec![0.1; 128],
-                sample_rate: 24_000,
-                is_final: i == 3,
-            })?;
-        }
-        Ok(())
-    }
-}
-
-#[test]
-fn synthesis_provider_seam_supports_streaming_cancellation() {
-    let tts = MockTts;
-    let cancel = CancelToken::new();
-    let mut received = 0usize;
-    let res = tts.synthesize_streaming("hello", &TtsOptions::default(), &cancel, &mut |chunk| {
-        received += chunk.samples.len();
-        if received >= 256 {
-            cancel.cancel();
-        }
-        Ok(())
-    });
-    assert!(matches!(res, Err(EngineError::Cancelled)));
-    assert_eq!(received, 256);
 }

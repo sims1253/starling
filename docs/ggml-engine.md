@@ -4,7 +4,7 @@
 > [fast engines](fast-engine.md).
 
 The native engines load GGUF models through the shared `libstarling_ggml` C API.
-They support Parakeet, MOSS, ARK, Granite, Qwen3, and S1.
+They support Cohere2, Parakeet, MOSS, ARK, Granite, Qwen3, and S1.
 Backend availability depends on the build; see the [benchmarks](benchmarks.md) for measured
 performance and the model-specific parity notes below. To run an HTTP server,
 use the [native serving guide](native-serving.md). To embed the C API, start
@@ -109,7 +109,7 @@ slug, the load/free/decode entry points, and the error-message shape for the
 shared 16 kHz guard). The C API's `load`/`free`/`transcribe_pcm` dispatch
 (`cpp/capi.cpp`) and the serve slug mapping, supported-model check, and
 `--version` model list (`cpp/serve/server.cpp`) are all table lookups; the
-public `starling_ggml.h` defines the C interface (ABI 6).
+public `starling_ggml.h` defines the C interface (ABI 12).
 
 Adding a model = its `cpp/<model>/` implementation (with the three
 `capi_<model>.cpp` entry points) + one contiguous addition in

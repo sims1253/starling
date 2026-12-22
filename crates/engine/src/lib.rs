@@ -6,18 +6,15 @@
 //! - Primary ASR: [`cohere2::Cohere2Model`] serving both
 //!   `CohereLabs/cohere-transcribe-2.0-nano` (450M) and `CohereLabs/cohere-transcribe-2.0` (2B)
 //!   from a single architecture definition.
-//! - Reusable Conformer blocks: [`conformer`] shared with future `Phonon-2.5` /
-//!   Parakeet TDT transducer models ([`parakeet_seam`]).
+//! - Reusable Conformer blocks: [`conformer`].
 //! - Voice activity detection: pure-Rust Silero VAD ([`vad::SileroVad`]) behind
 //!   [`traits::VadProvider`].
-//! - TTS seam: [`traits::SynthesisProvider`] for streaming neural TTS on CubeCL.
 
 pub mod audio;
 pub mod backend;
 pub mod cohere2;
 pub mod conformer;
 pub mod loader;
-pub mod parakeet_seam;
 pub mod tensor;
 pub mod traits;
 pub mod vad;
@@ -28,8 +25,7 @@ use thiserror::Error;
 
 pub use backend::{BackendKind, BackendPreference, ComputeBackend, GpuQuantPolicy};
 pub use traits::{
-    AsrOptions, AsrProvider, AudioChunk, SynthesisProvider, Transcript, TranscriptMode, TtsOptions,
-    VadEvent, VadProvider, WordSpan,
+    AsrOptions, AsrProvider, Transcript, TranscriptMode, VadEvent, VadProvider, WordSpan,
 };
 
 /// Errors produced by loading, repacking, or executing models in `starling-engine`.
@@ -63,7 +59,7 @@ pub enum EngineError {
 pub type Result<T> = std::result::Result<T, EngineError>;
 
 /// Cooperative, lock-free cancellation handle shared across encoder, decoder,
-/// alignment, and streaming synthesis calls.
+/// and alignment calls.
 #[derive(Debug, Clone, Default)]
 pub struct CancelToken {
     flag: Arc<AtomicBool>,

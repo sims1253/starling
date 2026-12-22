@@ -25,16 +25,12 @@ core-graphics = "0.24"
 
 [dependencies]
 log = "0.4.34"
-starling-runtime = { version = "0.1.0", path = "../runtime", optional = true }
 
 [features]
-# The `DeliveryAdapter` bridge (src/runtime.rs).
-runtime = ["dep:starling-runtime"]
 # Exposes `starling_insertion::testing` and test-only constructors to this
 # crate's own tests via the self dev-dependency below.
 test-doubles = []
 
 [dev-dependencies]
-starling-insertion = { path = ".", features = ["test-doubles", "runtime"] }
-starling-runtime = { path = "../runtime" }
+starling-insertion = { path = ".", features = ["test-doubles"] }
 tempfile = "3"

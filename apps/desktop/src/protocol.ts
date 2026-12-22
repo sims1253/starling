@@ -98,17 +98,3 @@ declare global {
     starling: Bridge
   }
 }
-
-// Subset of runtime-protocol v1 used by the mock. The host owns seq.
-interface Commands {
-  'mode.set': { mode: string; source: 'manual' }
-  'jobs.submit': { captureRef: string; route: string; budget: string }
-  'delivery.prepare': { revisionId: string; targetRef: string }
-  'delivery.apply': { deliveryId: string }
-}
-export function command<T extends keyof Commands>(type: T, corr: string, payload: Commands[T]) {
-  return {
-    kind: 'command',
-    envelope: { v: 1, id: crypto.randomUUID(), ts: new Date().toISOString(), corr, type, payload },
-  } as const
-}

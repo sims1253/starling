@@ -69,8 +69,8 @@ unsafe extern "system" fn on_console_ctrl(ctrl_type: u32) -> windows_sys::core::
     1
 }
 
-fn usage() -> ! {
-    eprintln!(
+fn usage_text() -> String {
+    format!(
         "starling-runtime-host — the Starling runtime service host (E17 I4)
 
 USAGE:
@@ -100,44 +100,18 @@ OPTIONS:
                          (default {})",
         platform::default_runtime_dir().display(),
         crate::takes::DEFAULT_ORPHAN_GRACE.as_secs()
-    );
+    )
+}
+
+fn usage() -> ! {
+    eprintln!("{}", usage_text());
     std::process::exit(2);
 }
 
 /// `--help` is not an error: print to stdout and exit 0, the convention
 /// launchers and scripts probing the interface rely on.
 fn help() -> ! {
-    println!(
-        "starling-runtime-host — the Starling runtime service host (E17 I4)
-
-USAGE:
-    starling-runtime-host [--root <dir>] [--runtime-dir <dir>] [--engine <source>]
-                          [--exit-when-idle <seconds>] [--orphan-grace <seconds>]
-
-OPTIONS:
-    --root <dir>         storage v2 data root to own
-                         (default: the platform default root)
-    --runtime-dir <dir>  directory for the IPC endpoint
-                         (default: {})
-    --engine <source>    settings: the transcription engine the desktop
-                         settings choose (bundled engine supervised by
-                         this host, or the manual server) — the default;
-                         the file is followed while the host runs, so
-                         model and mode changes apply without a restart
-                         (a CPU/automatic backend change applies at the
-                         next start);
-                         none: no engine (jobs fail no_provider_configured)
-    --exit-when-idle <seconds>
-                         stop once idle this long (no client, no take,
-                         no job); the desktop app starts its host so
-                         (default: serve until signalled)
-    --orphan-grace <seconds>
-                         how long a take records with no app following
-                         it before the host stops and stores it
-                         (default {})",
-        platform::default_runtime_dir().display(),
-        crate::takes::DEFAULT_ORPHAN_GRACE.as_secs()
-    );
+    println!("{}", usage_text());
     std::process::exit(0);
 }
 

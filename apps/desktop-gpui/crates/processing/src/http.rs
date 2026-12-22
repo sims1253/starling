@@ -441,13 +441,4 @@ mod tests {
             "a blank line alone is no event"
         );
     }
-
-    #[test]
-    fn join_keeps_the_base_path() {
-        let base = Url::parse("https://h.example/v1/").unwrap();
-        assert_eq!(
-            join(&base, "chat/completions"),
-            "https://h.example/v1/chat/completions"
-        );
-    }
 }

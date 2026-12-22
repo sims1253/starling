@@ -1,6 +1,5 @@
 //! Reusable FastConformer building blocks used by [`crate::cohere2::Cohere2Model`]
-//! (450M-nano & 2B) and ready to share low-level primitives with future
-//! `Phonon-2.5` / Parakeet TDT transducers ([`crate::parakeet_seam`]).
+//! (450M-nano & 2B).
 //!
 //! Note: Cohere Transcribe 2 uses the **RoPE + QK-RMSNorm + SwiGLU + SiLU-subsampler**
 //! variant of FastConformer. NeMo/Parakeet TDT uses LayerNorm + relative positional

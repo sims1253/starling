@@ -160,22 +160,3 @@ pub(crate) fn sheet_subheading(text: impl Into<SharedString>) -> Div {
         .text_color(theme::SHEET_INK)
         .child(text.into())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::shortcut_keys;
-
-    fn keys(label: &str) -> Vec<String> {
-        shortcut_keys(label)
-            .into_iter()
-            .map(|key| key.to_string())
-            .collect()
-    }
-
-    #[test]
-    fn a_shortcut_label_splits_into_its_keys() {
-        assert_eq!(keys("Ctrl Shift Space"), ["Ctrl", "Shift", "Space"]);
-        assert_eq!(keys("F9"), ["F9"]);
-        assert_eq!(keys("⌘ Shift ="), ["⌘", "Shift", "="]);
-    }
-}

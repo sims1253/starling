@@ -63,22 +63,11 @@ pub trait PillSurface {
 
 /// Headless no-op surface used in CI, tests, and daemon-only mode.
 #[derive(Default)]
-pub struct NullSurface {
-    visible: bool,
-    last_size: Option<(u32, u32)>,
-}
+pub struct NullSurface;
 
 impl NullSurface {
     pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn is_visible(&self) -> bool {
-        self.visible
-    }
-
-    pub fn last_size(&self) -> Option<(u32, u32)> {
-        self.last_size
+        Self
     }
 }
 
@@ -87,14 +76,16 @@ impl PillSurface for NullSurface {
         PillPlacement::Headless
     }
 
-    fn present(&mut self, pixmap: &Pixmap, _logical_w: u32, _logical_h: u32) -> Result<(), String> {
-        self.visible = true;
-        self.last_size = Some((pixmap.width(), pixmap.height()));
+    fn present(
+        &mut self,
+        _pixmap: &Pixmap,
+        _logical_w: u32,
+        _logical_h: u32,
+    ) -> Result<(), String> {
         Ok(())
     }
 
     fn hide(&mut self) -> Result<(), String> {
-        self.visible = false;
         Ok(())
     }
 }

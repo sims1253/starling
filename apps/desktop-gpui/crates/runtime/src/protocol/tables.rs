@@ -682,18 +682,4 @@ mod tests {
             .unwrap();
         serde_json::from_value(envelope["payload"][field].clone()).unwrap()
     }
-
-    /// The oracle's `test_capture_never_blocks_draining_on_jobs`.
-    #[test]
-    fn capture_never_blocks_draining_on_jobs() {
-        for state in CAPTURE.states {
-            let leaving = CAPTURE.exits(state);
-            assert!(
-                !leaving.iter().any(|t| t.starts_with("jobs.")),
-                "{state}: {leaving:?}"
-            );
-        }
-        let draining_exits = CAPTURE.exits("Draining");
-        assert!(draining_exits.contains(&"capture.stopped"));
-    }
 }

@@ -61,10 +61,9 @@ class ModelLifetime(
          */
         fun preload(allowed: (model: String) -> Boolean): String?
         fun releaseIfIdle(generation: Long): Boolean
-        fun refreshAccelerator()
     }
 
-    /** Delayed worker tasks for the idle timer and asynchronous TPU status. */
+    /** Delayed worker tasks for the idle release timer. */
     fun interface Scheduler {
         fun schedule(delayMs: Long, task: Runnable): Cancellable
     }
@@ -210,18 +209,6 @@ class ModelLifetime(
             if (failedModel == model) failedModel = null
             if (current is State.DriverFailed) current else State.Ready(model, accelerator)
         }
-        // TPU setup may outlast warmup. Refresh only while that same load
-        // is pending, off the UI thread, without touching its idle timer.
-        val ready = state() as? State.Ready ?: return
-        if (ready.accelerator == "Vulkan GPU (TPU checking)") refreshWhileChecking(ready)
-    }
-
-    private fun refreshWhileChecking(ready: State.Ready) {
-        scheduler.schedule(500L) {
-            if (state() !== ready) return@schedule
-            engine.refreshAccelerator()
-            if (state() === ready) refreshWhileChecking(ready)
-        }
     }
 
     override fun acceleratorChanged(accelerator: String) {
@@ -291,34 +278,13 @@ class ModelLifetime(
     }
 
     companion object {
-        /**
-         * A GPU driver failure (#325) that must stop speculative work. The
-         * native allocation error mentions a degraded driver too, but an
-         * allocation that merely did not fit is recoverable (another model,
-         * or more free memory), and the native engine does not mark it as a
-         * wedge either; only a lost device there is fatal.
-         */
-        internal fun isDriverFailure(reason: String): Boolean {
-            if (!GpuFailure.matches(reason)) return false
-            // The GPU memory preflight refuses a load that does not fit the
-            // current budget; nothing is wedged.
-            if (reason.contains(PREFLIGHT_FAILURE)) return false
-            if (!reason.contains(ALLOCATION_FAILURE)) return true
-            return reason.contains("VkResult -4") || reason.contains("device lost", ignoreCase = true)
-        }
-
-        /** Wording of the native vkAllocateMemory failure (cpp/fast/vk_runtime.cpp). */
-        private const val ALLOCATION_FAILURE = "the model may not fit"
-
-        /** Wording of the native GPU memory-budget preflight refusal (cpp/fast/vk_runtime.cpp). */
-        private const val PREFLIGHT_FAILURE = "GPU memory preflight failed"
+        /** A GPU driver failure that stops speculative preloads until restart. */
+        internal fun isDriverFailure(reason: String): Boolean = GpuFailure.matches(reason)
 
         /**
          * How long an idle model stays resident. Long enough to keep it warm
          * across a quick app or keyboard switch, short enough that a phone
-         * left alone does not hold hundreds of MB, and the GPU device that
-         * comes with the fast engine (#325), for long. To be tuned against
-         * the Pixel measurements (warm return, resident memory, idle energy).
+         * left alone does not hold hundreds of MB or keep a GPU device busy.
          */
         const val IDLE_RELEASE_MS = 60_000L
 

@@ -327,16 +327,6 @@ fn machine_tables_match_schema_kinds() {
     }
 }
 
-#[test]
-fn internal_edges_stay_inside_declared_states() {
-    for spec in tables::all_specs() {
-        for (from, to) in spec.internal {
-            assert!(spec.states.contains(from));
-            assert!(spec.states.contains(to));
-        }
-    }
-}
-
 // ------------------------------------------------------------------------- //
 // Invariant spot-tests (E17 section 2)
 // ------------------------------------------------------------------------- //

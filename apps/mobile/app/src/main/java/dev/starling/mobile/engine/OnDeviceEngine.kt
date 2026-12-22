@@ -59,8 +59,6 @@ class OnDeviceEngine(
     private val nativeSupport: () -> String? = NativeSupport::unsupportedReason,
     private val keepAwake: () -> AutoCloseable = { AutoCloseable {} },
     private val partialTag: String = "local",
-    /** Directories searched for Pixel TPU encoder artifacts (STARLING_NPU_DIR). */
-    private val npuDirs: List<File> = emptyList(),
 ) : OnDeviceStreamSession.LiveEngine {
     /** An engine whose models and active-model marker all live in [modelDir]. */
     constructor(
@@ -68,8 +66,7 @@ class OnDeviceEngine(
         memoryGate: (modelBytes: Long, kind: ModelKind) -> String? = { _, _ -> null },
         nativeSupport: () -> String? = NativeSupport::unsupportedReason,
         keepAwake: () -> AutoCloseable = { AutoCloseable {} },
-        npuDirs: List<File> = emptyList(),
-    ) : this({ modelDir }, modelDir, memoryGate, nativeSupport, keepAwake, npuDirs = npuDirs)
+    ) : this({ modelDir }, modelDir, memoryGate, nativeSupport, keepAwake)
 
     /**
      * What [adoptModels] did: models moved (an identical copy already in
@@ -807,9 +804,6 @@ class OnDeviceEngine(
         }
         observer.loading(modelFile.name)
         NativeSupport.applyThreadDefault()
-        // The fast engine's pipeline cache and GPU-wedge marker stay with
-        // this install, not in a model folder other builds share.
-        NativeSupport.applyFastEngineDefaults(ownDir, npuDirs)
         val abi = StarlingNative.abiVersion()
         if (abi != StarlingNative.EXPECTED_ABI_VERSION) {
             loadError = "engine ABI $abi, expected ${StarlingNative.EXPECTED_ABI_VERSION}"
@@ -831,22 +825,16 @@ class OnDeviceEngine(
         // mirroring starling-serve's warmup.
         if (StarlingNative.transcribe(handle, FloatArray(Warmup.SAMPLES), Warmup.SAMPLE_RATE) == null) {
             val error = StarlingNative.lastError(handle)
-            // The same discrimination as ModelLifetime: an allocation that
-            // did not fit (another model, or more free memory, may work) or
-            // a preflight refusal is recoverable, so the warmup leaves the
-            // model resident for the first real request to report; only a
-            // lost/wedged device is fatal to the handle.
+            // Any GPU driver failure during warmup wedges the GPU latch in
+            // crates/engine-jni; unload the handle immediately so the caller
+            // sees the failure (and ModelLifetime stops speculative preloads).
             if (error != null && ModelLifetime.isDriverFailure(error)) {
-                // #325: a GPU driver that fails the warmup fails every request
-                // after it. Report it instead of serving from a broken handle;
-                // the caller decides whether a retry is wanted (speculative
-                // preloads never retry it, see ModelLifetime).
                 unload()
                 loadError = error
                 return "The on-device engine failed its warmup: $error"
             }
             // Any other warmup failure is left to the first real request,
-            // which reports its own error (the pre-#229 behavior).
+            // which reports its own error.
         }
         observer.loaded(modelFile.name, acceleratorLocked())
         return null
@@ -1112,7 +1100,7 @@ class OnDeviceEngine(
         // 2 s overlap): one full-attention pass over the whole clip would
         // scale quadratically with the recording length, and the LLM-decoder
         // kinds' encoders see at most 30 s.
-        val windowSeconds = (loadedKind ?: ModelKind.PARAKEET).maxWindowSeconds
+        val windowSeconds = (loadedKind ?: ModelKind.COHERE2).maxWindowSeconds
         val windows = ChunkedTranscription.planWindows(decoded.samples.size, decoded.sampleRate, windowSeconds)
         val texts = ArrayList<String>(windows.size)
         val cancel = attempt?.let { StarlingNative.Cancel(it::cancelRequested) }

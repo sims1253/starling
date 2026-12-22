@@ -136,7 +136,9 @@ class OnDeviceEngineImportTest {
 
             val result = engine.importModel(truncated.inputStream())
 
-            assertTrue("truncated metadata must be rejected: $result", result is OnDeviceEngine.ImportResult.Rejected)
+            val rejected = result as? OnDeviceEngine.ImportResult.Rejected
+                ?: throw AssertionError("truncated metadata must be rejected: $result")
+            assertEquals(OnDeviceEngine.ImportStage.VALIDATE, rejected.stage)
             assertFalse("no model may be published from a corrupt file", File(directory, "parakeet.gguf").exists())
         } finally {
             directory.deleteRecursively()
@@ -535,25 +537,6 @@ class OnDeviceEngineImportTest {
                 emptyList<File>(),
                 directory.listFiles { f -> f.name.endsWith(".importing") }!!.toList(),
             )
-        } finally {
-            directory.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun validationFailureReportsTheValidateStage() {
-        val directory = tempDir()
-        try {
-            val engine = OnDeviceEngine(directory)
-            val truncated = sparseModelFile(
-                directory,
-                "truncated.gguf",
-                truncatedGgufBytes(claimedKv = 3, presentKv = listOf("general.architecture" to "parakeet")),
-            )
-
-            val rejected = engine.importModel(truncated.inputStream()) as OnDeviceEngine.ImportResult.Rejected
-
-            assertEquals(OnDeviceEngine.ImportStage.VALIDATE, rejected.stage)
         } finally {
             directory.deleteRecursively()
         }

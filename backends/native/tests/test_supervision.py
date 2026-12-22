@@ -34,18 +34,7 @@ from test_openai_api import (
 
 
 class PortAnnouncement(unittest.TestCase):
-    def test_port_zero_announces_and_serves(self):
-        # start_fixture itself proves the --port 0 contract: it parses the
-        # announce line (ANNOUNCE_RE) before /health is polled, so reaching a
-        # healthy server means a valid line was printed for a bound socket.
-        base, process = start_fixture("parakeet")
-        self.addCleanup(stop_fixture, process)
-        with urllib.request.urlopen(base + "/health", timeout=5) as response:
-            health = json.load(response)
-        self.assertEqual(health["status"], "ok")
-        self.assertGreater(int(base.rsplit(":", 1)[1]), 0)
-
-    def test_announce_line_matches_the_contract_exactly(self):
+    def test_port_zero_announces_exact_contract_and_serves(self):
         process = subprocess.Popen(
             [str(fixture_binary()), "--model", "parakeet", "--gguf", __file__, "--port", "0"],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
@@ -55,10 +44,15 @@ class PortAnnouncement(unittest.TestCase):
         match = ANNOUNCE_RE.match(announce)
         self.assertIsNotNone(match, announce)
         self.assertEqual(match.group(1), "127.0.0.1")
-        base = f"http://{match.group(1)}:{match.group(2)}"
+        port = int(match.group(2))
+        self.assertGreater(port, 0)
+        base = f"http://{match.group(1)}:{port}"
         # The socket is accepting when the line is printed: /health must
         # answer immediately afterwards.
         self.assertTrue(wait_healthy(base, process))
+        with urllib.request.urlopen(base + "/health", timeout=5) as response:
+            health = json.load(response)
+        self.assertEqual(health["status"], "ok")
         self.assertEqual(process.poll(), None)
 
     def test_fixed_port_announces_that_port(self):

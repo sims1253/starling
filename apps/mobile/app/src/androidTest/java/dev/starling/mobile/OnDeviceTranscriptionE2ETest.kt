@@ -71,12 +71,7 @@ class OnDeviceTranscriptionE2ETest {
         val model = InstrumentationRegistry.getArguments().getString("model")
         assumeTrue("set the model instrumentation argument to run", model != null)
         val context = instrumentation.targetContext
-        // Same TPU artifact directories as the app (StarlingApplication;
-        // scripts/npu/npu_compile.sh --app installs into one of them).
-        val engine = OnDeviceEngine(
-            File(context.filesDir, "e2e-models"),
-            npuDirs = listOfNotNull(File(context.filesDir, "npu"), context.getExternalFilesDir("npu")),
-        )
+        val engine = OnDeviceEngine(File(context.filesDir, "e2e-models"))
         assumeTrue("$model is not in files/e2e-models", engine.installedModels().any { it.name == model })
         val wav = File(context.cacheDir, "e2e.wav")
         instrumentation.context.assets.open("librispeech-2086-149220-0033.wav").use { input ->

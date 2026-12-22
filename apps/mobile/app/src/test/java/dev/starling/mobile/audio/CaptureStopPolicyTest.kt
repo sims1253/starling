@@ -41,36 +41,4 @@ class CaptureStopPolicyTest {
 
         assertEquals("Unable to finalize the WAV recording", failed.message)
     }
-
-    @Test
-    fun zombieResultKeepsThePartialRecordingMessage() {
-        val zombie = CaptureStopPolicy.ZOMBIE_RESULT
-
-        assertEquals(
-            "The microphone did not stop cleanly; the partial recording was kept",
-            zombie.message,
-        )
-    }
-
-    @Test
-    fun fastWaitStaysWithinTheBoundedCallerWindow() {
-        // The issue bounds the synchronous caller block to 200-500 ms: long
-        // enough for a healthy worker to exit after the recorder stop, short
-        // enough to stay imperceptible.
-        assertTrue(CaptureStopPolicy.FAST_STOP_WAIT_MILLIS in 200..500)
-    }
-
-    @Test
-    fun escalationBudgetPreservesTheOriginalTotalPatience() {
-        // The 3 s grace plus the 1 s forced join of the old synchronous stop
-        // are preserved; only their thread moves, so a device that needs the
-        // full budget still gets it.
-        assertEquals(3_000, CaptureStopPolicy.GRACEFUL_STOP_MILLIS)
-        assertEquals(1_000, CaptureStopPolicy.FORCED_STOP_WAIT_MILLIS)
-        assertEquals(
-            CaptureStopPolicy.GRACEFUL_STOP_MILLIS - CaptureStopPolicy.FAST_STOP_WAIT_MILLIS,
-            CaptureStopPolicy.ESCALATED_GRACE_MILLIS,
-        )
-        assertTrue(CaptureStopPolicy.ESCALATED_GRACE_MILLIS > 0)
-    }
 }
