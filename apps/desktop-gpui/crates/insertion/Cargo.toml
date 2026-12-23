@@ -21,7 +21,7 @@ windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_UI_W
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
-core-graphics = "0.24"
+core-graphics = "0.25"
 
 [dependencies]
 log = "0.4.34"
