@@ -585,7 +585,7 @@ android {
 }
 
 dependencies {
-    implementation("androidx.core:core:1.19.1")
+    implementation("androidx.core:core:1.20.0")
     // HTTP client for model downloads. Keep OkHttp and MockWebServer on the
     // same version so tests exercise one implementation.
     implementation("com.squareup.okhttp3:okhttp:5.5.1")
