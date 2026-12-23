@@ -931,6 +931,7 @@ function settings(h: H, m: State, s: Snapshot) {
       ),
     h.p('Starts dictation in the background, without this window.'),
     h.h2('Floating pill'),
+    h.p('Appears at the bottom of your screen while dictating.'),
     h.p([status?.pillPlacement, status?.pillPlacementReason].filter(Boolean).join(' · ')),
     status
       ? h.div.class('fields').children(
