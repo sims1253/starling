@@ -742,7 +742,9 @@ function backend(h: H, s: Snapshot, editable = false) {
       status && editable ? computeDevice(h, s.resident, status) : null,
       h.p(
         [
-          status && !editable ? 'Preference · ' + backendLabel(status.backendPreference) : null,
+          status && !editable
+            ? 'Preference · ' + backendLabel(status.backendPreference ?? 'auto')
+            : null,
           activeSummary,
         ]
           .filter(Boolean)

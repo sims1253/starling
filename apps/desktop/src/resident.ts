@@ -256,7 +256,12 @@ export const makeResident = Effect.fn(function* (
               refreshHistory()
               refresh({ type: 'get_dictionary' })
               refresh({ type: 'list_models' })
-              refresh({ type: 'list_compute_devices' })
+              // Older v1 starlingd daemons do not implement list_compute_devices;
+              // fall back to an empty discovered list (Auto + CPU options remain
+              // available) instead of surfacing a connection error on startup.
+              void request({ type: 'list_compute_devices' }).catch(() => {
+                if (!owner.signal.aborted) project({ computeDevices: [] })
+              })
             },
             event,
           },

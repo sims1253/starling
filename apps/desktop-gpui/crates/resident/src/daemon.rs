@@ -1147,6 +1147,20 @@ fn open_app(app: &Path) {
     }
 }
 
+fn daemon_phase_to_pill_phase(phase: DaemonPhase) -> PillPhase {
+    match phase {
+        DaemonPhase::Idle => PillPhase::Hidden,
+        DaemonPhase::Starting => PillPhase::Starting,
+        DaemonPhase::Listening => PillPhase::Listening,
+        DaemonPhase::Finishing => PillPhase::Finishing,
+        DaemonPhase::Processing => PillPhase::Processing,
+        DaemonPhase::Delivering => PillPhase::Delivering,
+        DaemonPhase::Delivered => PillPhase::Delivered,
+        DaemonPhase::Failed => PillPhase::Failed,
+        DaemonPhase::Cancelled => PillPhase::Cancelled,
+    }
+}
+
 fn theme_to_str(theme: PillThemeMode) -> &'static str {
     match theme {
         PillThemeMode::Dark => "dark",
@@ -1398,6 +1412,9 @@ fn apply_pill_message(current: &mut Option<ActivePill>, msg: PillMessage, now: I
             });
             let started = if same_take {
                 current.as_ref().unwrap().started
+            } else if state.elapsed_ms > 0 {
+                now.checked_sub(Duration::from_millis(state.elapsed_ms))
+                    .unwrap_or(now)
             } else {
                 now
             };
@@ -1896,8 +1913,9 @@ fn dispatch_command(command: &ResidentCommand, deps: &Arc<DaemonDeps>) -> Reside
             }
             let last_avail = deps.delivery.last_dictation.peek().is_some();
             let models_count = count_installed_asr_models(&deps.models_dir, &candidate);
-            let status = {
+            let (was_enabled, status) = {
                 let mut state = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
+                let was_enabled = state.pill_enabled;
                 state.pill_enabled = *enabled;
                 state.pill_theme = parsed_theme;
                 state.config = candidate;
@@ -1910,12 +1928,34 @@ fn dispatch_command(command: &ResidentCommand, deps: &Arc<DaemonDeps>) -> Reside
                 state.broadcast(ResidentEvent::StateChanged {
                     status: status.clone(),
                 });
-                status
+                (was_enabled, status)
             };
             if !*enabled {
                 deps.hide_pill();
             } else if status.phase == DaemonPhase::Idle {
                 deps.preview_pill(parsed_theme, status.mode.as_str().to_string());
+            } else if !was_enabled {
+                let pill_phase = daemon_phase_to_pill_phase(status.phase);
+                if pill_phase.is_visible() {
+                    let (stable_preview, live_preview) = if status.live_preview.is_empty() {
+                        (String::new(), String::new())
+                    } else {
+                        split_preview_tail(&status.live_preview, status.stable_words, 80)
+                    };
+                    deps.send_pill(PillState {
+                        phase: pill_phase,
+                        elapsed_ms: status.elapsed_ms,
+                        mode_badge: status.mode.as_str().to_string(),
+                        context_badge: status.active_app_id.clone(),
+                        stable_preview,
+                        live_preview,
+                        click_through: deps.click_through,
+                        screen_share_excluded: deps.screen_share_excluded,
+                        placement_note: deps.placement_note.clone(),
+                        theme: parsed_theme,
+                        ..Default::default()
+                    });
+                }
             } else {
                 deps.set_pill_theme_live(parsed_theme);
             }
@@ -2067,7 +2107,7 @@ fn dispatch_command(command: &ResidentCommand, deps: &Arc<DaemonDeps>) -> Reside
         }
         ResidentCommand::ListModels => deps.models_reply(),
         ResidentCommand::ListComputeDevices => ResidentReply::ComputeDevices {
-            devices: crate::gpu_probe::cached_compute_devices(),
+            devices: crate::gpu_probe::refresh_compute_devices(),
         },
         ResidentCommand::SetBackend { backend } => {
             let Some(parsed) = BackendPreference::parse(backend) else {
@@ -4144,5 +4184,73 @@ mod pill_state_tests {
         assert_eq!(pill.state.detail, None);
         assert_eq!(pill.dismiss_at, None);
         assert_eq!(pill.state.elapsed_ms, 0);
+    }
+
+    #[test]
+    fn re_enabling_pill_during_recording_restores_visible_state() {
+        let mut active: Option<ActivePill> = None;
+        let t0 = Instant::now();
+
+        // Start recording with pill enabled, then disable it (hides pill).
+        apply_pill_message(
+            &mut active,
+            PillMessage::SetState {
+                state: PillState {
+                    phase: PillPhase::Listening,
+                    mode_badge: "Direct".to_string(),
+                    ..Default::default()
+                },
+                dismiss_after: None,
+            },
+            t0,
+        );
+        assert!(active.is_some());
+
+        apply_pill_message(
+            &mut active,
+            PillMessage::SetState {
+                state: PillState {
+                    phase: PillPhase::Hidden,
+                    ..Default::default()
+                },
+                dismiss_after: None,
+            },
+            t0 + Duration::from_millis(200),
+        );
+        assert!(active.is_none());
+
+        // Re-enabling mid-recording sends full active recording state, so subsequent
+        // audio & preview increments apply cleanly instead of staying hidden.
+        let t1 = t0 + Duration::from_millis(500);
+        apply_pill_message(
+            &mut active,
+            PillMessage::SetState {
+                state: PillState {
+                    phase: PillPhase::Listening,
+                    elapsed_ms: 500,
+                    mode_badge: "Direct".to_string(),
+                    stable_preview: "hello".to_string(),
+                    theme: PillThemeMode::HighContrast,
+                    ..Default::default()
+                },
+                dismiss_after: None,
+            },
+            t1,
+        );
+        assert!(active.is_some());
+        apply_pill_message(
+            &mut active,
+            PillMessage::AudioLevels {
+                levels: vec![0.6],
+                elapsed_ms: 600,
+                detail: None,
+            },
+            t1 + Duration::from_millis(100),
+        );
+        let pill = active.as_ref().unwrap();
+        assert_eq!(pill.state.phase, PillPhase::Listening);
+        assert_eq!(pill.state.theme, PillThemeMode::HighContrast);
+        assert_eq!(pill.state.stable_preview, "hello");
+        assert_eq!(pill.state.waveform.last().copied(), Some(0.6));
     }
 }

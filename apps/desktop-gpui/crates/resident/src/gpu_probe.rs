@@ -327,13 +327,30 @@ pub fn probe_gpu_subprocess_for(
     }
 }
 
+static AUTO_CACHE: Mutex<Option<GpuProbeReport>> = Mutex::new(None);
+
+fn run_isolated_probe(backend_pref: &BackendPreference) -> GpuProbeReport {
+    #[cfg(test)]
+    {
+        run_in_process_probe(Some(backend_pref))
+    }
+    #[cfg(not(test))]
+    {
+        match std::env::current_exe() {
+            Ok(exe) => probe_gpu_subprocess_for(&exe, Some(backend_pref), DEFAULT_GPU_PROBE_TIMEOUT),
+            Err(err) => GpuProbeReport::fallback(format!(
+                "unable to locate executable for isolated GPU probe: {err}"
+            )),
+        }
+    }
+}
+
 /// Probes `backend_pref` (default `Auto`) via the isolated `--probe-gpu` child
 /// process, failing closed to CPU SIMD if the executable cannot be re-exec'd.
 ///
 /// Definitive results for `Auto` are cached for the daemon lifetime; transient
 /// timeouts are retried on subsequent checks.
 pub fn probe_gpu_cached(backend_pref: &BackendPreference) -> GpuProbeReport {
-    static AUTO_CACHE: Mutex<Option<GpuProbeReport>> = Mutex::new(None);
     if backend_pref.is_auto() {
         let guard = AUTO_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(ref cached) = *guard {
@@ -343,23 +360,20 @@ pub fn probe_gpu_cached(backend_pref: &BackendPreference) -> GpuProbeReport {
         }
     }
 
-    let report = {
-        #[cfg(test)]
-        {
-            run_in_process_probe(Some(backend_pref))
-        }
-        #[cfg(not(test))]
-        {
-            match std::env::current_exe() {
-                Ok(exe) => probe_gpu_subprocess_for(&exe, Some(backend_pref), DEFAULT_GPU_PROBE_TIMEOUT),
-                Err(err) => GpuProbeReport::fallback(format!(
-                    "unable to locate executable for isolated GPU probe: {err}"
-                )),
-            }
-        }
-    };
+    let report = run_isolated_probe(backend_pref);
 
     if backend_pref.is_auto() && !report.transient {
+        let mut guard = AUTO_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        *guard = Some(report.clone());
+    }
+    report
+}
+
+/// Runs a fresh isolated `Auto` GPU probe, bypassing any cached result and
+/// updating the cache when the probe returns a definitive result.
+pub fn probe_gpu_fresh() -> GpuProbeReport {
+    let report = run_isolated_probe(&BackendPreference::Auto);
+    if !report.transient {
         let mut guard = AUTO_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
         *guard = Some(report.clone());
     }
@@ -371,10 +385,7 @@ pub fn cached_gpu_probe() -> GpuProbeReport {
     probe_gpu_cached(&BackendPreference::Auto)
 }
 
-/// Returns selectable compute devices (any GPUs discovered by the isolated
-/// probe, followed by the always-available pure-Rust SIMD CPU backend).
-pub fn cached_compute_devices() -> Vec<ComputeDeviceDto> {
-    let probe = cached_gpu_probe();
+fn devices_from_probe(probe: GpuProbeReport) -> Vec<ComputeDeviceDto> {
     let mut devices = probe.devices;
     if probe.available && devices.is_empty() && probe.backend != "cpu-simd" {
         devices.push(ComputeDeviceDto {
@@ -388,6 +399,17 @@ pub fn cached_compute_devices() -> Vec<ComputeDeviceDto> {
     }
     devices.push(to_dto(cpu_device_info()));
     devices
+}
+
+/// Returns selectable compute devices from the cached probe (plus CPU SIMD).
+pub fn cached_compute_devices() -> Vec<ComputeDeviceDto> {
+    devices_from_probe(cached_gpu_probe())
+}
+
+/// Re-probes hardware GPUs in the isolated child process, updates the daemon's
+/// probe cache, and returns the fresh list of selectable compute devices.
+pub fn refresh_compute_devices() -> Vec<ComputeDeviceDto> {
+    devices_from_probe(probe_gpu_fresh())
 }
 
 #[cfg(test)]

@@ -52,7 +52,7 @@ export const Status = S.Struct({
   cleanupTier: Cleanup,
   activeModelId: optionalText,
   modelLoaded: S.Boolean,
-  backendPreference: S.String,
+  backendPreference: S.optionalKey(S.String),
   engineBackend: S.String,
   engineDevice: optionalText,
   vadBackend: S.String,
