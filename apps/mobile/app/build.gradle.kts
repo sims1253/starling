@@ -590,7 +590,7 @@ dependencies {
     // same version so tests exercise one implementation.
     implementation("com.squareup.okhttp3:okhttp:5.5.1")
     testImplementation("junit:junit:4.13.2")
-    testImplementation("org.json:json:20260814")
+    testImplementation("org.json:json:20261213")
     testImplementation("com.squareup.okhttp3:mockwebserver:5.5.1")
     androidTestImplementation("androidx.test:runner:1.7.0")
     androidTestImplementation("androidx.test:core:1.7.0")
