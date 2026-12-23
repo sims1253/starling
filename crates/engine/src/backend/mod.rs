@@ -55,6 +55,21 @@ pub enum BackendKind {
     CubeclCpu,
 }
 
+/// Description of one selectable compute device on this host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComputeDeviceInfo {
+    /// Stable selector string accepted by [`create_backend_for_device`], e.g.
+    /// `"cpu-simd"`, `"cubecl-wgpu:discrete:0"`, `"cubecl-wgpu:integrated:0"`,
+    /// or `"cubecl-cuda:0"`.
+    pub id: String,
+    /// Human-readable device label (e.g. `"NVIDIA GeForce RTX 4080"` or `"CPU (AVX2)"`).
+    pub label: String,
+    /// Concrete backend runtime serving this device.
+    pub backend: BackendKind,
+    /// Device category (`"cpu"`, `"discrete_gpu"`, `"integrated_gpu"`, `"virtual_gpu"`, `"gpu"`).
+    pub kind: String,
+}
+
 /// User-facing execution backend selection policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BackendPreference {
@@ -356,5 +371,104 @@ pub fn create_backend(kind: BackendKind) -> Result<Arc<dyn ComputeBackend>> {
             backend: format!("{other:?}"),
             message: "backend feature not enabled in this build".into(),
         }),
+    }
+}
+
+/// Returns the pure-Rust SIMD CPU device entry (always available).
+pub fn cpu_device_info() -> ComputeDeviceInfo {
+    let cpu = CpuSimdBackend::new();
+    let raw = cpu.device_name();
+    let detail = raw
+        .strip_prefix("cpu-simd ")
+        .map(|s| s.trim_matches(|c| c == '(' || c == ')'))
+        .filter(|s| !s.is_empty());
+    let label = match detail {
+        Some(arch) => format!("CPU ({arch})"),
+        None => "CPU (SIMD)".to_string(),
+    };
+    ComputeDeviceInfo {
+        id: "cpu-simd".to_string(),
+        label,
+        backend: BackendKind::CpuSimd,
+        kind: "cpu".to_string(),
+    }
+}
+
+/// Enumerates all hardware GPU devices exposed by the linked CubeCL runtimes
+/// (excluding software rasterizers). Always safe to call; driver panics are
+/// caught and ignored per adapter.
+pub fn enumerate_gpu_devices() -> Vec<ComputeDeviceInfo> {
+    #[cfg(any(
+        feature = "wgpu",
+        feature = "vulkan",
+        feature = "metal",
+        feature = "cuda",
+        feature = "rocm",
+        feature = "cubecl-cpu"
+    ))]
+    {
+        cubecl_kernels::enumerate_gpu_devices()
+    }
+    #[cfg(not(any(
+        feature = "wgpu",
+        feature = "vulkan",
+        feature = "metal",
+        feature = "cuda",
+        feature = "rocm",
+        feature = "cubecl-cpu"
+    )))]
+    {
+        Vec::new()
+    }
+}
+
+/// Enumerates all selectable compute devices on this host: discovered GPUs
+/// followed by the always-available pure-Rust SIMD CPU backend.
+pub fn enumerate_devices() -> Vec<ComputeDeviceInfo> {
+    let mut devices = enumerate_gpu_devices();
+    devices.push(cpu_device_info());
+    devices
+}
+
+/// Constructs a compute backend from a device selector string returned by
+/// [`enumerate_devices`] or a bare backend name (`"cpu-simd"`, `"cubecl-wgpu"`,
+/// `"cubecl-wgpu:discrete:0"`, `"cubecl-wgpu:integrated:0"`, `"cubecl-cuda:0"`, etc.).
+pub fn create_backend_for_device(selector: &str) -> Result<Arc<dyn ComputeBackend>> {
+    let norm = selector.trim().to_ascii_lowercase().replace('_', "-");
+    match norm.as_str() {
+        "cpu" | "cpu-simd" | "simd" => return Ok(Arc::new(CpuSimdBackend::new())),
+        "cubecl-wgpu" | "wgpu" => return create_backend(BackendKind::CubeclWgpu),
+        "cubecl-vulkan" | "vulkan" => return create_backend(BackendKind::CubeclVulkan),
+        "cubecl-metal" | "metal" => return create_backend(BackendKind::CubeclMetal),
+        "cubecl-cuda" | "cuda" => return create_backend(BackendKind::CubeclCuda),
+        "cubecl-rocm" | "rocm" | "hip" => return create_backend(BackendKind::CubeclRocm),
+        "cubecl-cpu" => return create_backend(BackendKind::CubeclCpu),
+        _ => {}
+    }
+
+    #[cfg(any(
+        feature = "wgpu",
+        feature = "vulkan",
+        feature = "metal",
+        feature = "cuda",
+        feature = "rocm",
+        feature = "cubecl-cpu"
+    ))]
+    {
+        cubecl_kernels::create_backend_for_device(&norm)
+    }
+    #[cfg(not(any(
+        feature = "wgpu",
+        feature = "vulkan",
+        feature = "metal",
+        feature = "cuda",
+        feature = "rocm",
+        feature = "cubecl-cpu"
+    )))]
+    {
+        Err(EngineError::Backend {
+            backend: norm,
+            message: "no GPU backend feature enabled in this build".into(),
+        })
     }
 }

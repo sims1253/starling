@@ -175,7 +175,7 @@ fn main() {
                 }
             },
         };
-        let report = starling_resident::gpu_probe::run_in_process_probe(pref);
+        let report = starling_resident::gpu_probe::run_in_process_probe(pref.as_ref());
         println!(
             "{}",
             serde_json::to_string(&report).expect("valid gpu probe json")

@@ -53,6 +53,7 @@ test(
       pillEnabled: true,
       pillTheme: 'dark',
       stagedTarget: null,
+      backendPreference: 'auto',
       engineBackend: 'cpu-simd',
       engineDevice: null,
       vadBackend: 'silero-vad',
@@ -181,6 +182,27 @@ test(
             return reply({ type: 'status', status })
           case 'list_input_devices':
             return reply({ type: 'input_devices', devices: [] })
+          case 'list_compute_devices':
+            return reply({
+              type: 'compute_devices',
+              devices: [
+                {
+                  id: 'cubecl-wgpu:discrete:0',
+                  label: 'Test GPU (Discrete GPU)',
+                  backend: 'cubecl-wgpu',
+                  kind: 'discrete_gpu',
+                },
+                {
+                  id: 'cpu-simd',
+                  label: 'CPU (Test)',
+                  backend: 'cpu-simd',
+                  kind: 'cpu',
+                },
+              ],
+            })
+          case 'set_backend':
+            update({ backendPreference: command.backend })
+            return reply({ type: 'status', status })
           case 'reprocess_take':
             assert.deepEqual(command, {
               type: 'reprocess_take',
@@ -242,6 +264,7 @@ test(
       args: ['.', '--ozone-platform=x11', '--user-data-dir=' + join(dir, 'electron')],
       env: { ...process.env, STARLING_SOCKET: path, STARLING_MOCK: '0', STARLING_AUTOSTART: '0' },
     })
+    const electron = app.process()
     try {
       const page = await app.firstWindow()
       page.setDefaultTimeout(5000)
@@ -306,6 +329,15 @@ test(
       await spoken.selectOption('de')
       await page.locator('.notice').filter({ hasText: 'Language updated.' }).waitFor()
       assert.equal(status.language, 'de')
+      const compute = page.getByLabel('Run inference on')
+      assert.deepEqual(await compute.locator('option').allInnerTexts(), [
+        'Automatic (prefer GPU)',
+        'Test GPU (Discrete GPU)',
+        'CPU (Test)',
+      ])
+      await compute.selectOption('cpu-simd')
+      await page.locator('.notice').filter({ hasText: 'Inference device updated.' }).waitFor()
+      assert.equal(status.backendPreference, 'cpu-simd')
       push({ type: 'error', code: 'microphone_silent', message: 'No sound at all.' })
       await page.getByRole('alert').filter({ hasText: 'No sound at all.' }).waitFor()
       await page.getByText('Not active. No key is assigned yet.').waitFor()
@@ -328,11 +360,11 @@ test(
       await click('History')
       await click('Delete recording')
       await page.getByRole('heading', { name: 'No dictations yet' }).waitFor()
-      const quit = once(app.process(), 'exit')
+      const quit = once(electron, 'exit')
       push({ type: 'quitting' })
       assert.equal((await quit)[0], 0)
     } finally {
-      if (app.process().exitCode === null) await app.close()
+      if (electron.exitCode === null) await app.close()
     }
   },
 )

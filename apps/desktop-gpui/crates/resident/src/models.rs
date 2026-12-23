@@ -147,9 +147,8 @@ pub fn default_data_dir() -> PathBuf {
         .join("starling-resident")
 }
 
-/// User-selected compute backend preference persisted across restarts.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+/// User-selected compute backend or specific device preference persisted across restarts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum BackendPreference {
     #[default]
     Auto,
@@ -159,11 +158,15 @@ pub enum BackendPreference {
     CubeclCuda,
     CubeclRocm,
     CpuSimd,
+    /// A specific enumerated device selector such as `"cubecl-wgpu:discrete:0"`,
+    /// `"cubecl-wgpu:integrated:0"`, or `"cubecl-cuda:0"`.
+    Device(String),
 }
 
 impl BackendPreference {
     pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+        let norm = raw.trim().to_ascii_lowercase().replace('_', "-");
+        match norm.as_str() {
             "auto" => Some(Self::Auto),
             "cubecl" | "gpu" | "wgpu" | "cubecl-wgpu" => Some(Self::CubeclWgpu),
             "vulkan" | "cubecl-vulkan" => Some(Self::CubeclVulkan),
@@ -171,11 +174,26 @@ impl BackendPreference {
             "cuda" | "cubecl-cuda" => Some(Self::CubeclCuda),
             "rocm" | "cubecl-rocm" => Some(Self::CubeclRocm),
             "cpu" | "cpu-simd" => Some(Self::CpuSimd),
+            _ => Self::parse_device_selector(&norm),
+        }
+    }
+
+    fn parse_device_selector(norm: &str) -> Option<Self> {
+        let parts: Vec<&str> = norm.split(':').collect();
+        match parts.as_slice() {
+            [
+                "cubecl-wgpu" | "cubecl-vulkan" | "cubecl-metal",
+                "discrete" | "integrated" | "virtual" | "other",
+                idx,
+            ] if idx.parse::<usize>().is_ok() => Some(Self::Device(norm.to_string())),
+            ["cubecl-cuda" | "cubecl-rocm", idx] if idx.parse::<usize>().is_ok() => {
+                Some(Self::Device(norm.to_string()))
+            }
             _ => None,
         }
     }
 
-    pub fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &str {
         match self {
             Self::Auto => "auto",
             Self::CubeclWgpu => "cubecl-wgpu",
@@ -184,10 +202,19 @@ impl BackendPreference {
             Self::CubeclCuda => "cubecl-cuda",
             Self::CubeclRocm => "cubecl-rocm",
             Self::CpuSimd => "cpu-simd",
+            Self::Device(id) => id.as_str(),
         }
     }
 
-    pub fn to_backend_kind(self) -> Option<BackendKind> {
+    pub fn is_auto(&self) -> bool {
+        matches!(self, Self::Auto)
+    }
+
+    pub fn is_cpu(&self) -> bool {
+        matches!(self, Self::CpuSimd)
+    }
+
+    pub fn to_backend_kind(&self) -> Option<BackendKind> {
         match self {
             Self::Auto => None,
             Self::CubeclWgpu => Some(BackendKind::CubeclWgpu),
@@ -196,7 +223,29 @@ impl BackendPreference {
             Self::CubeclCuda => Some(BackendKind::CubeclCuda),
             Self::CubeclRocm => Some(BackendKind::CubeclRocm),
             Self::CpuSimd => Some(BackendKind::CpuSimd),
+            Self::Device(id) => match id.split(':').next() {
+                Some("cubecl-wgpu") => Some(BackendKind::CubeclWgpu),
+                Some("cubecl-vulkan") => Some(BackendKind::CubeclVulkan),
+                Some("cubecl-metal") => Some(BackendKind::CubeclMetal),
+                Some("cubecl-cuda") => Some(BackendKind::CubeclCuda),
+                Some("cubecl-rocm") => Some(BackendKind::CubeclRocm),
+                _ => None,
+            },
         }
+    }
+}
+
+impl Serialize for BackendPreference {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for BackendPreference {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw)
+            .ok_or_else(|| serde::de::Error::custom(format!("unknown backend preference {raw:?}")))
     }
 }
 
@@ -613,7 +662,27 @@ mod tests {
         assert_eq!(BackendPreference::parse("cubecl-wgpu"), Some(BackendPreference::CubeclWgpu));
         assert_eq!(BackendPreference::parse("vulkan"), Some(BackendPreference::CubeclVulkan));
         assert_eq!(BackendPreference::parse("cpu"), Some(BackendPreference::CpuSimd));
+        assert_eq!(
+            BackendPreference::parse("cubecl-wgpu:discrete:0"),
+            Some(BackendPreference::Device("cubecl-wgpu:discrete:0".to_string()))
+        );
+        assert_eq!(
+            BackendPreference::parse("cubecl-wgpu:integrated:1"),
+            Some(BackendPreference::Device("cubecl-wgpu:integrated:1".to_string()))
+        );
+        assert_eq!(
+            BackendPreference::parse("cubecl-cuda:0"),
+            Some(BackendPreference::Device("cubecl-cuda:0".to_string()))
+        );
+        assert_eq!(BackendPreference::parse("cubecl-wgpu:discrete:abc"), None);
+        assert_eq!(BackendPreference::parse("cubecl-wgpu:bogus:0"), None);
         assert_eq!(BackendPreference::parse("bogus"), None);
+
+        let dev = BackendPreference::parse("cubecl-wgpu:discrete:0").unwrap();
+        let json = serde_json::to_string(&dev).unwrap();
+        assert_eq!(json, "\"cubecl-wgpu:discrete:0\"");
+        let parsed: BackendPreference = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, dev);
     }
 
     #[test]

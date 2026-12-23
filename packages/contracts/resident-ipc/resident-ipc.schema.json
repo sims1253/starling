@@ -82,6 +82,34 @@
         }
       ]
     },
+    "ComputeDeviceDto": {
+      "description": "A compute device returned by `list_compute_devices`.",
+      "properties": {
+        "backend": {
+          "description": "Concrete backend runtime (e.g. `\"cubecl-wgpu\"`, `\"cpu-simd\"`).",
+          "type": "string"
+        },
+        "id": {
+          "description": "Selector value for `set_backend` (e.g. `\"cpu-simd\"`, `\"cubecl-wgpu:discrete:0\"`).",
+          "type": "string"
+        },
+        "kind": {
+          "description": "Device category (`\"cpu\"`, `\"discrete_gpu\"`, `\"integrated_gpu\"`, `\"virtual_gpu\"`, `\"gpu\"`).",
+          "type": "string"
+        },
+        "label": {
+          "description": "Human-readable device label.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "backend",
+        "kind"
+      ],
+      "type": "object"
+    },
     "DaemonPhase": {
       "description": "High-level resident daemon state.",
       "enum": [
@@ -156,6 +184,11 @@
             "integer",
             "null"
           ]
+        },
+        "backendPreference": {
+          "default": "auto",
+          "description": "User-configured compute backend or device preference (`\"auto\"`, `\"cpu-simd\"`,\n`\"cubecl-wgpu\"`, `\"cubecl-wgpu:discrete:0\"`, etc.).",
+          "type": "string"
         },
         "cleanupTier": {
           "$ref": "#/$defs/CleanupTier",
@@ -932,6 +965,36 @@
           "type": "object"
         },
         {
+          "description": "Sets the compute backend or specific device (`\"auto\"`, `\"cpu-simd\"`, `\"cubecl-wgpu:discrete:0\"`, etc.).",
+          "properties": {
+            "backend": {
+              "type": "string"
+            },
+            "type": {
+              "const": "set_backend",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "backend"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Lists selectable inference devices (discovered GPUs + CPU SIMD).",
+          "properties": {
+            "type": {
+              "const": "list_compute_devices",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Registers a local checkpoint, or without `source_path` downloads the\npinned one in the background and reports through `model_status`.",
           "properties": {
             "modelId": {
@@ -1685,6 +1748,25 @@
             },
             "type": {
               "const": "input_devices",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "devices"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "devices": {
+              "items": {
+                "$ref": "#/$defs/ComputeDeviceDto"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "compute_devices",
               "type": "string"
             }
           },

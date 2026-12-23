@@ -60,8 +60,14 @@ const DesktopApp = Html.component({ name: 'DesktopApp', model: State, message: M
       // A test recording is only visible on its own page. Never leave it running.
       const left = resident.status?.stagedTarget === 'test' ? step.run(cancel) : step
       if (page === 'Diagnostics' && resident.status) return left.run(Send.make({ intent: { _tag: 'Check' } }))
-      if (page === 'Settings' && resident.status)
-        return left.run(Send.make({ intent: { _tag: 'Microphones' } }))
+      if (page === 'Models' && resident.status && !resident.computeDevices)
+        return left.run(Send.make({ intent: { _tag: 'ComputeDevices' } }))
+      if (page === 'Settings' && resident.status) {
+        const withMics = left.run(Send.make({ intent: { _tag: 'Microphones' } }))
+        return resident.computeDevices
+          ? withMics
+          : withMics.run(Send.make({ intent: { _tag: 'ComputeDevices' } }))
+      }
       return left
     },
     Focus: ($, { focused }) => $.evolve({ focused }),

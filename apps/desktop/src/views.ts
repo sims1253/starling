@@ -610,7 +610,7 @@ function manager(h: H, s: Snapshot) {
   if (s.resident) {
     const r = s.resident
     return h.div.children(
-      backend(h, s),
+      backend(h, s, true),
       !r.models.length ? h.p('Waiting for a model catalog from starlingd.') : null,
       r.models.map((model) => {
         const { id, label, install } = model
@@ -693,13 +693,58 @@ function manager(h: H, s: Snapshot) {
     backend(h, s),
   )
 }
-function backend(h: H, s: Snapshot) {
+function backendLabel(id: string) {
+  switch (id) {
+    case 'auto':
+      return 'Automatic (prefer GPU)'
+    case 'cpu-simd':
+      return 'CPU (SIMD)'
+    case 'cubecl-wgpu':
+      return 'GPU (CubeCL WGPU)'
+    case 'cubecl-vulkan':
+      return 'GPU (Vulkan)'
+    case 'cubecl-metal':
+      return 'GPU (Metal)'
+    case 'cubecl-cuda':
+      return 'GPU (CUDA)'
+    case 'cubecl-rocm':
+      return 'GPU (ROCm)'
+    default:
+      return id
+  }
+}
+function computeDevice(h: H, r: Resident, status: NonNullable<Resident['status']>) {
+  const pref = status.backendPreference || 'auto'
+  const discovered = r.computeDevices ?? []
+  const options: (readonly [string, string])[] = [
+    ['auto', 'Automatic (prefer GPU)'],
+    ...discovered.map((d) => [d.id, d.label] as const),
+  ]
+  if (!options.some(([id]) => id === 'cpu-simd')) options.push(['cpu-simd', 'CPU (SIMD)'])
+  if (!options.some(([id]) => id === pref)) options.push([pref, backendLabel(pref)])
+  return h.div.children(
+    choose(h, 'Run inference on', pref, options, (backend) => request({ _tag: 'Backend', backend })),
+    h.div.class('row').children(button(h, 'Refresh devices', request({ _tag: 'ComputeDevices' }))),
+  )
+}
+function backend(h: H, s: Snapshot, editable = false) {
   if (s.resident) {
     const status = s.resident.status
+    const activeSummary = [
+      status?.engineBackend ?? 'Backend unavailable',
+      status?.engineDevice,
+      status?.vadBackend,
+    ]
+      .filter(Boolean)
+      .join(' · ')
     return h.div.children(
-      h.h2('Rust · CubeCL / CPU'),
+      h.h2('Inference device'),
+      status && editable ? computeDevice(h, s.resident, status) : null,
       h.p(
-        [status?.engineBackend ?? 'Backend unavailable', status?.engineDevice, status?.vadBackend]
+        [
+          status && !editable ? 'Preference · ' + backendLabel(status.backendPreference) : null,
+          activeSummary,
+        ]
           .filter(Boolean)
           .join(' · '),
       ),
@@ -872,6 +917,16 @@ function settings(h: H, m: State, s: Snapshot) {
       : null,
     h.h2('Language'),
     language(h, r, status),
+    h.h2('Inference device'),
+    computeDevice(h, r, status),
+    h.p(
+      [
+        status.modelLoaded ? 'Active · ' + status.engineBackend : 'Active · unloaded',
+        status.engineDevice,
+      ]
+        .filter(Boolean)
+        .join(' · '),
+    ),
     h.h2('Microphone'),
     choose(
       h,

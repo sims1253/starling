@@ -52,6 +52,7 @@ export const Status = S.Struct({
   cleanupTier: Cleanup,
   activeModelId: optionalText,
   modelLoaded: S.Boolean,
+  backendPreference: S.String,
   engineBackend: S.String,
   engineDevice: optionalText,
   vadBackend: S.String,
@@ -83,6 +84,14 @@ const Models = S.Array(
   }),
 )
 const Devices = S.Array(S.Struct({ id: S.String, label: S.String }))
+const ComputeDevices = S.Array(
+  S.Struct({
+    id: S.String,
+    label: S.String,
+    backend: S.String,
+    kind: S.String,
+  }),
+)
 const Record = S.Struct({
   id: S.String,
   createdUtc: S.String,
@@ -108,6 +117,7 @@ export const Resident = S.Struct({
   report: S.NullOr(Report),
   models: Models,
   devices: S.NullOr(Devices),
+  computeDevices: S.NullOr(ComputeDevices),
   history: S.Array(Record),
   offset: S.Number,
   total: S.Number,
@@ -125,6 +135,7 @@ export const Command = S.Union([
       'system_check',
       'get_dictionary',
       'list_models',
+      'list_compute_devices',
       'list_input_devices',
       'stop',
       'cancel',
@@ -140,6 +151,7 @@ export const Command = S.Union([
   S.Struct({ type: S.Literal('set_hotkey'), hotkey: S.String }),
   S.Struct({ type: S.Literal('configure_hotkey') }),
   S.Struct({ type: S.Literal('set_input_device'), device: optionalText }),
+  S.Struct({ type: S.Literal('set_backend'), backend: S.String }),
   S.Struct({ type: S.Literal('set_audio_export_dir'), path: optionalText }),
   S.Struct({ type: S.Literal('set_language'), language: optionalText }),
   S.Struct({ type: S.Literal('set_audio_retention'), days: S.NullOr(S.Int) }),
@@ -176,6 +188,7 @@ export const Reply = S.Union([
   }),
   S.Struct({ type: S.Literal('dictionary'), entries: Dictionary }),
   S.Struct({ type: S.Literal('input_devices'), devices: Devices }),
+  S.Struct({ type: S.Literal('compute_devices'), devices: ComputeDevices }),
   S.Struct({ type: S.Literal('history'), takes: S.Array(Record), offset: S.Number, total: S.Number }),
   S.Struct({ type: S.Literal('take_audio'), path: S.String }),
   S.Struct({

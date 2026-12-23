@@ -13,9 +13,13 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use starling_engine::backend::{create_backend, try_default_gpu};
+use starling_engine::backend::{
+    cpu_device_info, create_backend_for_device, enumerate_gpu_devices, try_default_gpu,
+    ComputeDeviceInfo,
+};
 
 use crate::models::{backend_kind_str, BackendPreference};
+use crate::protocol::ComputeDeviceDto;
 
 /// Default hard timeout for the short-lived `--probe-gpu` child process.
 pub const DEFAULT_GPU_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -31,6 +35,9 @@ pub struct GpuProbeReport {
     pub error: Option<String>,
     #[serde(default)]
     pub transient: bool,
+    /// Hardware GPU adapters discovered during the isolated probe.
+    #[serde(default)]
+    pub devices: Vec<ComputeDeviceDto>,
 }
 
 impl GpuProbeReport {
@@ -41,6 +48,7 @@ impl GpuProbeReport {
             device: None,
             error: Some(reason.into()),
             transient: false,
+            devices: Vec::new(),
         }
     }
 
@@ -51,36 +59,51 @@ impl GpuProbeReport {
             device: None,
             error: Some(reason.into()),
             transient: true,
+            devices: Vec::new(),
         }
+    }
+}
+
+fn to_dto(info: ComputeDeviceInfo) -> ComputeDeviceDto {
+    ComputeDeviceDto {
+        id: info.id,
+        label: info.label,
+        backend: backend_kind_str(info.backend).to_string(),
+        kind: info.kind,
     }
 }
 
 /// Runs the CubeCL GPU probe in the current process (called only inside the
 /// short-lived `starlingd --probe-gpu` child process).
-pub fn run_in_process_probe(backend_filter: Option<BackendPreference>) -> GpuProbeReport {
+pub fn run_in_process_probe(backend_filter: Option<&BackendPreference>) -> GpuProbeReport {
     let result = std::panic::catch_unwind(|| match backend_filter {
-        Some(pref) => match pref.to_backend_kind() {
-            Some(kind) => create_backend(kind)
-                .map(Some)
-                .map_err(|e| format!("{e}")),
-            None => Ok(try_default_gpu()),
-        },
-        None => Ok(try_default_gpu()),
+        Some(pref) if !pref.is_auto() => create_backend_for_device(pref.as_str())
+            .map(|b| (Some(b), Vec::new()))
+            .map_err(|e| format!("{e}")),
+        _ => {
+            let devices: Vec<ComputeDeviceDto> = enumerate_gpu_devices()
+                .into_iter()
+                .map(to_dto)
+                .collect();
+            Ok((try_default_gpu(), devices))
+        }
     });
     match result {
-        Ok(Ok(Some(backend))) => GpuProbeReport {
+        Ok(Ok((Some(backend), devices))) => GpuProbeReport {
             available: true,
             backend: backend_kind_str(backend.kind()).to_string(),
             device: Some(backend.device_name().to_string()),
             error: None,
             transient: false,
+            devices,
         },
-        Ok(Ok(None)) => GpuProbeReport {
+        Ok(Ok((None, devices))) => GpuProbeReport {
             available: false,
             backend: "cpu-simd".to_string(),
             device: None,
             error: None,
             transient: false,
+            devices,
         },
         Ok(Err(err)) => GpuProbeReport::fallback(err),
         Err(_) => GpuProbeReport::fallback("GPU probe panicked during runtime initialization"),
@@ -127,7 +150,7 @@ pub fn probe_gpu_subprocess(exe: &Path, timeout: Duration) -> GpuProbeReport {
 /// Same as [`probe_gpu_subprocess`], probing a specific requested backend.
 pub fn probe_gpu_subprocess_for(
     exe: &Path,
-    backend_pref: Option<BackendPreference>,
+    backend_pref: Option<&BackendPreference>,
     timeout: Duration,
 ) -> GpuProbeReport {
     let mut cmd = Command::new(exe);
@@ -309,9 +332,9 @@ pub fn probe_gpu_subprocess_for(
 ///
 /// Definitive results for `Auto` are cached for the daemon lifetime; transient
 /// timeouts are retried on subsequent checks.
-pub fn probe_gpu_cached(backend_pref: BackendPreference) -> GpuProbeReport {
+pub fn probe_gpu_cached(backend_pref: &BackendPreference) -> GpuProbeReport {
     static AUTO_CACHE: Mutex<Option<GpuProbeReport>> = Mutex::new(None);
-    if backend_pref == BackendPreference::Auto {
+    if backend_pref.is_auto() {
         let guard = AUTO_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(ref cached) = *guard {
             if !cached.transient {
@@ -336,7 +359,7 @@ pub fn probe_gpu_cached(backend_pref: BackendPreference) -> GpuProbeReport {
         }
     };
 
-    if backend_pref == BackendPreference::Auto && !report.transient {
+    if backend_pref.is_auto() && !report.transient {
         let mut guard = AUTO_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
         *guard = Some(report.clone());
     }
@@ -345,7 +368,26 @@ pub fn probe_gpu_cached(backend_pref: BackendPreference) -> GpuProbeReport {
 
 /// Convenience wrapper returning the cached `Auto` probe report.
 pub fn cached_gpu_probe() -> GpuProbeReport {
-    probe_gpu_cached(BackendPreference::Auto)
+    probe_gpu_cached(&BackendPreference::Auto)
+}
+
+/// Returns selectable compute devices (any GPUs discovered by the isolated
+/// probe, followed by the always-available pure-Rust SIMD CPU backend).
+pub fn cached_compute_devices() -> Vec<ComputeDeviceDto> {
+    let probe = cached_gpu_probe();
+    let mut devices = probe.devices;
+    if probe.available && devices.is_empty() && probe.backend != "cpu-simd" {
+        devices.push(ComputeDeviceDto {
+            id: probe.backend.clone(),
+            label: probe
+                .device
+                .unwrap_or_else(|| format!("GPU ({})", probe.backend)),
+            backend: probe.backend,
+            kind: "gpu".to_string(),
+        });
+    }
+    devices.push(to_dto(cpu_device_info()));
+    devices
 }
 
 #[cfg(test)]

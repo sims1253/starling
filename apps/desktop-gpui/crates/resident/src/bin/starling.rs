@@ -20,7 +20,9 @@ USAGE:
     starling [--socket <path>] tier <raw|polish|enhanced>
     starling [--socket <path>] pill <on|off> [dark|light|high_contrast]
     starling [--socket <path>] models [--json]
-    starling [--socket <path>] select-model <id> [--backend <auto|cubecl-wgpu|vulkan|metal|cuda|rocm|cpu>]
+    starling [--socket <path>] devices [--json]
+    starling [--socket <path>] backend <auto|cpu|gpu|cubecl-wgpu|cubecl-wgpu:discrete:0|...>
+    starling [--socket <path>] select-model <id> [--backend <auto|cubecl-wgpu|vulkan|metal|cuda|rocm|cpu|...>]
     starling [--socket <path>] install-model <id> <path>
     starling [--socket <path>] delete-model <id>
     starling [--socket <path>] load-model | unload-model
@@ -147,6 +149,15 @@ fn main() {
                 ResidentCommand::SetPill { enabled, theme }
             }
             Some("models") => ResidentCommand::ListModels,
+            Some("devices") => ResidentCommand::ListComputeDevices,
+            Some("backend") => {
+                let backend = positional
+                    .get(1)
+                    .unwrap_or_else(|| die("`backend` requires a backend or device selector (e.g. auto, cpu, gpu)"));
+                ResidentCommand::SetBackend {
+                    backend: backend.clone(),
+                }
+            }
             Some("select-model") => {
                 let model_id = positional.get(1).unwrap_or_else(|| die("`select-model` requires a model id"));
                 ResidentCommand::SelectModel {
@@ -321,6 +332,11 @@ fn main() {
                         rss,
                         status.pid
                     );
+                }
+                ResidentReply::ComputeDevices { devices } => {
+                    for d in devices {
+                        println!("  {:<28} [{}] {}", d.id, d.backend, d.label);
+                    }
                 }
                 ResidentReply::Models {
                     models,

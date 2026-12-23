@@ -85,10 +85,37 @@ const UPKEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const PILL_DELIVERED_TTL: Duration = Duration::from_millis(1800);
 const PILL_FAILED_TTL: Duration = Duration::from_millis(3200);
 const PILL_PREVIEW_TTL: Duration = Duration::from_secs(2);
+const PILL_ANIM_FRAME_INTERVAL: Duration = Duration::from_millis(33);
+const PILL_IDLE_POLL_INTERVAL: Duration = Duration::from_millis(80);
 
-struct PillUpdate {
+enum PillMessage {
+    /// Replace full pill state (phase transitions, preview pill, or hide).
+    SetState {
+        state: PillState,
+        dismiss_after: Option<Duration>,
+    },
+    /// Incremental audio level & elapsed update during recording; preserves
+    /// live preview text, theme, and monotonic animation clock.
+    AudioLevels {
+        levels: Vec<f32>,
+        elapsed_ms: u64,
+        detail: Option<String>,
+    },
+    /// Incremental streaming preview text during recording; preserves
+    /// waveform, elapsed time, detail, theme, and monotonic animation clock.
+    PreviewText {
+        stable_preview: String,
+        live_preview: String,
+    },
+    /// Live theme update while the pill is visible.
+    SetTheme(PillThemeMode),
+}
+
+struct ActivePill {
     state: PillState,
-    dismiss_after: Option<Duration>,
+    started: Instant,
+    dismiss_at: Option<Instant>,
+    dirty: bool,
 }
 
 /// Default resident control socket path (0700 per-user runtime dir on Unix;
@@ -308,6 +335,7 @@ impl SharedState {
             audio_attached: self.audio_attached,
             active_model_id: self.config.active_model_id.clone(),
             model_loaded: eng.loaded,
+            backend_preference: self.config.backend.as_str().to_string(),
             engine_backend: eng.backend,
             engine_device: eng.device,
             vad_backend: self.vad_backend.clone(),
@@ -395,7 +423,7 @@ struct DaemonDeps {
     cleanup_cfg: CleanupConfig,
     vad_override: Option<Arc<Mutex<Option<Box<dyn starling_engine::VadProvider>>>>>,
     duck: Arc<DuckController>,
-    pill_tx: Option<mpsc::Sender<PillUpdate>>,
+    pill_tx: Option<mpsc::Sender<PillMessage>>,
     placement_note: Option<String>,
     allow_unverified: bool,
     click_through: bool,
@@ -463,7 +491,7 @@ impl DaemonDeps {
             let state = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
             (
                 state.config.active_model_id.clone(),
-                state.config.backend,
+                state.config.backend.clone(),
                 state.config.clone(),
             )
         };
@@ -510,7 +538,7 @@ impl DaemonDeps {
         state.theme = theme;
         if let Some(tx) = &self.pill_tx {
             if enabled || !state.phase.is_visible() {
-                let _ = tx.send(PillUpdate {
+                let _ = tx.send(PillMessage::SetState {
                     state,
                     dismiss_after: None,
                 });
@@ -518,9 +546,48 @@ impl DaemonDeps {
         }
     }
 
+    fn send_pill_audio_levels(&self, levels: Vec<f32>, elapsed_ms: u64, detail: Option<String>) {
+        let enabled = self
+            .shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pill_enabled;
+        if enabled {
+            if let Some(tx) = &self.pill_tx {
+                let _ = tx.send(PillMessage::AudioLevels {
+                    levels,
+                    elapsed_ms,
+                    detail,
+                });
+            }
+        }
+    }
+
+    fn send_pill_preview_text(&self, stable_preview: String, live_preview: String) {
+        let enabled = self
+            .shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pill_enabled;
+        if enabled {
+            if let Some(tx) = &self.pill_tx {
+                let _ = tx.send(PillMessage::PreviewText {
+                    stable_preview,
+                    live_preview,
+                });
+            }
+        }
+    }
+
+    fn set_pill_theme_live(&self, theme: PillThemeMode) {
+        if let Some(tx) = &self.pill_tx {
+            let _ = tx.send(PillMessage::SetTheme(theme));
+        }
+    }
+
     fn preview_pill(&self, theme: PillThemeMode, mode_badge: String) {
         if let Some(tx) = &self.pill_tx {
-            let _ = tx.send(PillUpdate {
+            let _ = tx.send(PillMessage::SetState {
                 state: PillState {
                     phase: PillPhase::Listening,
                     mode_badge,
@@ -543,7 +610,7 @@ impl DaemonDeps {
             .unwrap_or_else(PoisonError::into_inner)
             .pill_theme;
         if let Some(tx) = &self.pill_tx {
-            let _ = tx.send(PillUpdate {
+            let _ = tx.send(PillMessage::SetState {
                 state: PillState {
                     phase: PillPhase::Hidden,
                     theme,
@@ -663,7 +730,7 @@ impl ResidentDaemon {
             )),
         };
 
-        let (pill_tx, pill_rx) = mpsc::channel::<PillUpdate>();
+        let (pill_tx, pill_rx) = mpsc::channel::<PillMessage>();
         let shutdown = Arc::new(AtomicBool::new(false));
         let mut threads = Vec::new();
 
@@ -1312,78 +1379,186 @@ fn audio_worker(jobs: mpsc::Receiver<AudioJob>, deps: Arc<DaemonDeps>) {
     }
 }
 
+fn apply_pill_message(current: &mut Option<ActivePill>, msg: PillMessage, now: Instant) -> bool {
+    match msg {
+        PillMessage::SetState {
+            mut state,
+            dismiss_after,
+        } => {
+            if !state.phase.is_visible() {
+                let was_visible = current.is_some();
+                *current = None;
+                return was_visible;
+            }
+            let same_take = current.as_ref().is_some_and(|prev| {
+                prev.dismiss_at.is_none()
+                    && ((prev.state.phase.is_recording()
+                        && (state.phase.is_recording() || state.phase.is_busy()))
+                        || (prev.state.phase.is_busy() && state.phase.is_busy()))
+            });
+            let started = if same_take {
+                current.as_ref().unwrap().started
+            } else {
+                now
+            };
+            // Preserve live preview & waveform across same-take transitions
+            // (e.g. Listening -> Processing -> Delivering) so the pill does not
+            // abruptly resize or flash blank mid-take.
+            if same_take {
+                if let Some(prev) = current.as_ref() {
+                    if state.stable_preview.is_empty() && state.live_preview.is_empty() && state.detail.is_none() {
+                        state.stable_preview = prev.state.stable_preview.clone();
+                        state.live_preview = prev.state.live_preview.clone();
+                    }
+                    if state.waveform.iter().all(|v| *v == 0.0) {
+                        state.waveform = prev.state.waveform.clone();
+                        state.level = prev.state.level;
+                    }
+                }
+            }
+            let dismiss_at = dismiss_after
+                .map(|ttl| now + ttl)
+                .or_else(|| match state.phase {
+                    PillPhase::Delivered => Some(now + PILL_DELIVERED_TTL),
+                    PillPhase::Failed => Some(now + PILL_FAILED_TTL),
+                    _ => None,
+                });
+            state.elapsed_ms = now.saturating_duration_since(started).as_millis() as u64;
+            state.frame_time_s = now.saturating_duration_since(started).as_secs_f32();
+            *current = Some(ActivePill {
+                state,
+                started,
+                dismiss_at,
+                dirty: true,
+            });
+            false
+        }
+        PillMessage::AudioLevels {
+            levels,
+            elapsed_ms,
+            detail,
+        } => {
+            if let Some(active) = current.as_mut() {
+                if active.state.phase.is_recording() {
+                    if active.state.phase == PillPhase::Starting {
+                        active.state.phase = PillPhase::Listening;
+                    }
+                    for level in levels {
+                        active.state.push_level(level);
+                    }
+                    active.state.elapsed_ms = elapsed_ms.max(
+                        now.saturating_duration_since(active.started).as_millis() as u64,
+                    );
+                    active.state.detail = detail;
+                    active.state.frame_time_s =
+                        now.saturating_duration_since(active.started).as_secs_f32();
+                    active.dirty = true;
+                }
+            }
+            false
+        }
+        PillMessage::PreviewText {
+            stable_preview,
+            live_preview,
+        } => {
+            if let Some(active) = current.as_mut() {
+                if active.state.phase.is_recording() {
+                    active.state.stable_preview = stable_preview;
+                    active.state.live_preview = live_preview;
+                    active.state.frame_time_s =
+                        now.saturating_duration_since(active.started).as_secs_f32();
+                    active.dirty = true;
+                }
+            }
+            false
+        }
+        PillMessage::SetTheme(theme) => {
+            if let Some(active) = current.as_mut() {
+                if active.state.theme != theme {
+                    active.state.theme = theme;
+                    active.dirty = true;
+                }
+            }
+            false
+        }
+    }
+}
+
 fn pill_loop(
     config: PillSurfaceConfig,
     placed_tx: mpsc::SyncSender<starling_pill::PillPlacement>,
-    rx: mpsc::Receiver<PillUpdate>,
+    rx: mpsc::Receiver<PillMessage>,
     shutdown: Arc<AtomicBool>,
 ) {
     let mut surface: Box<dyn PillSurface> = create_surface(config);
     let _ = placed_tx.send(surface.placement());
     let mut renderer = PillRenderer::default();
-    let mut current: Option<(PillState, Instant, Option<Instant>)> = None;
+    let mut current: Option<ActivePill> = None;
+    let mut last_present = Instant::now() - PILL_ANIM_FRAME_INTERVAL;
+
     while !shutdown.load(Ordering::SeqCst) {
         surface.pump_messages();
-        match rx.recv_timeout(Duration::from_millis(80)) {
-            Ok(update) => {
-                let mut latest = update;
-                while let Ok(newer) = rx.try_recv() {
-                    latest = newer;
-                }
-                let PillUpdate {
-                    state: mut latest,
-                    dismiss_after,
-                } = latest;
-                if !latest.phase.is_visible() {
-                    if let Err(err) = surface.hide() {
-                        log::warn!("pill hide failed: {err}");
-                    }
-                    current = None;
-                } else {
-                    let started = current
-                        .as_ref()
-                        .filter(|(prev, _, _)| prev.phase.is_recording() && latest.phase.is_recording())
-                        .map(|(_, t, _)| *t)
-                        .unwrap_or_else(Instant::now);
-                    let dismiss_at = dismiss_after
-                        .map(|ttl| Instant::now() + ttl)
-                        .or_else(|| match latest.phase {
-                            PillPhase::Delivered => Some(Instant::now() + PILL_DELIVERED_TTL),
-                            PillPhase::Failed => Some(Instant::now() + PILL_FAILED_TTL),
-                            _ => None,
-                        });
-                    latest.elapsed_ms = started.elapsed().as_millis() as u64;
-                    let (lw, lh) = starling_pill::pill_dimensions(&latest, renderer.tokens());
-                    let pixmap = renderer.render(&latest, 1.0);
-                    if let Err(err) = surface.present(&pixmap, lw, lh) {
-                        log::warn!("pill present failed: {err}");
-                    }
-                    current = Some((latest, started, dismiss_at));
+        let animating = current
+            .as_ref()
+            .is_some_and(|a| a.state.phase.is_recording() || a.state.phase.is_busy());
+        let wait = if animating {
+            PILL_ANIM_FRAME_INTERVAL
+                .checked_sub(last_present.elapsed())
+                .unwrap_or(Duration::from_millis(1))
+        } else {
+            PILL_IDLE_POLL_INTERVAL
+        };
+
+        let mut hide_needed = false;
+        match rx.recv_timeout(wait) {
+            Ok(first) => {
+                let now = Instant::now();
+                hide_needed |= apply_pill_message(&mut current, first, now);
+                while let Ok(next) = rx.try_recv() {
+                    hide_needed |= apply_pill_message(&mut current, next, Instant::now());
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                let mut should_hide = false;
-                if let Some((state, started, dismiss_at)) = current.as_mut() {
-                    if let Some(deadline) = *dismiss_at {
-                        if Instant::now() >= deadline {
-                            should_hide = true;
-                        }
-                    } else if state.phase.is_recording() || state.phase.is_busy() {
-                        state.frame_time_s += 0.08;
-                        state.elapsed_ms = started.elapsed().as_millis() as u64;
-                        let (lw, lh) = starling_pill::pill_dimensions(state, renderer.tokens());
-                        let pixmap = renderer.render(state, 1.0);
-                        if let Err(err) = surface.present(&pixmap, lw, lh) {
-                            log::warn!("pill present failed: {err}");
-                        }
-                    }
-                }
-                if should_hide {
-                    let _ = surface.hide();
-                    current = None;
-                }
-            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+
+        let now = Instant::now();
+        if let Some(active) = current.as_mut() {
+            if active.dismiss_at.is_some_and(|deadline| now >= deadline) {
+                current = None;
+                hide_needed = true;
+            }
+        }
+
+        if current.is_none() {
+            if hide_needed {
+                if let Err(err) = surface.hide() {
+                    log::warn!("pill hide failed: {err}");
+                }
+            }
+            continue;
+        }
+
+        if let Some(active) = current.as_mut() {
+            let is_anim = active.state.phase.is_recording() || active.state.phase.is_busy();
+            let frame_due = is_anim && last_present.elapsed() >= PILL_ANIM_FRAME_INTERVAL;
+            if active.dirty || frame_due {
+                if is_anim {
+                    active.state.frame_time_s =
+                        now.saturating_duration_since(active.started).as_secs_f32();
+                    let elapsed = now.saturating_duration_since(active.started).as_millis() as u64;
+                    if elapsed > active.state.elapsed_ms {
+                        active.state.elapsed_ms = elapsed;
+                    }
+                }
+                let (lw, lh) = starling_pill::pill_dimensions(&active.state, renderer.tokens());
+                let pixmap = renderer.render(&active.state, 1.0);
+                if let Err(err) = surface.present(&pixmap, lw, lh) {
+                    log::warn!("pill present failed: {err}");
+                }
+                active.dirty = false;
+                last_present = now;
+            }
         }
     }
     let _ = surface.hide();
@@ -1741,6 +1916,8 @@ fn dispatch_command(command: &ResidentCommand, deps: &Arc<DaemonDeps>) -> Reside
                 deps.hide_pill();
             } else if status.phase == DaemonPhase::Idle {
                 deps.preview_pill(parsed_theme, status.mode.as_str().to_string());
+            } else {
+                deps.set_pill_theme_live(parsed_theme);
             }
             ResidentReply::Status { status }
         }
@@ -1889,6 +2066,67 @@ fn dispatch_command(command: &ResidentCommand, deps: &Arc<DaemonDeps>) -> Reside
             ResidentReply::Dictionary { entries: cleaned }
         }
         ResidentCommand::ListModels => deps.models_reply(),
+        ResidentCommand::ListComputeDevices => ResidentReply::ComputeDevices {
+            devices: crate::gpu_probe::cached_compute_devices(),
+        },
+        ResidentCommand::SetBackend { backend } => {
+            let Some(parsed) = BackendPreference::parse(backend) else {
+                return ResidentReply::Error {
+                    code: "invalid_backend".to_string(),
+                    message: format!("unknown backend or device preference {backend:?}"),
+                };
+            };
+            let _cfg_guard = deps.config_mu.lock().unwrap_or_else(PoisonError::into_inner);
+            let (candidate, changed) = {
+                let st = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut c = st.config.clone();
+                let changed = c.backend != parsed;
+                c.backend = parsed;
+                (c, changed)
+            };
+            if let Err(err) = candidate.save(&deps.data_dir) {
+                return ResidentReply::Error {
+                    code: "persist_failed".to_string(),
+                    message: err,
+                };
+            }
+            if changed {
+                deps.engine.unload_if_idle();
+            }
+            let eng = deps.engine.status();
+            let models_count = count_installed_asr_models(&deps.models_dir, &candidate);
+            let last_avail = deps.delivery.last_dictation.peek().is_some();
+            let active_installed = candidate
+                .active_model_id
+                .as_deref()
+                .and_then(find_catalog_entry)
+                .is_some_and(|e| resolve_model_path(&e, &deps.models_dir, &candidate).is_some());
+            let active_model_id = candidate.active_model_id.clone();
+            let status = {
+                let mut state = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
+                state.config = candidate;
+                if let Some(model_id) = active_model_id {
+                    state.broadcast(ResidentEvent::ModelStatus {
+                        model_id: model_id.clone(),
+                        install: if active_installed {
+                            ModelInstallDto::Installed
+                        } else {
+                            ModelInstallDto::NotInstalled
+                        },
+                        active: true,
+                        loaded: eng.loaded && eng.model_id.as_deref() == Some(model_id.as_str()),
+                        backend: eng.backend,
+                        device: eng.device,
+                    });
+                }
+                let status = state.status_snapshot(last_avail, &deps.engine, models_count);
+                state.broadcast(ResidentEvent::StateChanged {
+                    status: status.clone(),
+                });
+                status
+            };
+            ResidentReply::Status { status }
+        }
         ResidentCommand::SelectModel { model_id, backend } => {
             let Some(entry) = find_catalog_entry(model_id) else {
                 return ResidentReply::Error {
@@ -1920,7 +2158,7 @@ fn dispatch_command(command: &ResidentCommand, deps: &Arc<DaemonDeps>) -> Reside
                 let st = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
                 let mut c = st.config.clone();
                 let model_changed = c.active_model_id.as_deref() != Some(model_id.as_str());
-                let backend_changed = parsed_backend.is_some_and(|b| b != c.backend);
+                let backend_changed = parsed_backend.as_ref().is_some_and(|b| b != &c.backend);
                 c.active_model_id = Some(model_id.clone());
                 if let Some(b) = parsed_backend {
                     c.backend = b;
@@ -2621,7 +2859,7 @@ fn dispatch_reprocess(
         let state = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
         (
             state.config.active_model_id.clone(),
-            state.config.backend,
+            state.config.backend.clone(),
             state.config.clone(),
             mode_override.unwrap_or(state.config.mode),
             tier_override.unwrap_or(state.config.cleanup_tier),
@@ -2755,15 +2993,17 @@ fn append_engine_diagnostics(deps: &Arc<DaemonDeps>, lines: &mut Vec<CheckLine>)
         },
         summary: if eng.loaded {
             format!(
-                "pure-Rust starling-engine (zero GGML) active on {} ({}), model {}.",
+                "pure-Rust starling-engine (zero GGML) active on {} ({}), model {}, preference {}.",
                 eng.backend,
                 eng.device.as_deref().unwrap_or("default"),
-                eng.model_id.as_deref().unwrap_or("unknown")
+                eng.model_id.as_deref().unwrap_or("unknown"),
+                config.backend.as_str()
             )
         } else if selected_installed {
             format!(
-                "pure-Rust starling-engine ready (demand-loaded, zero GGML); selected model {} is installed.",
-                active_id.as_deref().unwrap_or("none")
+                "pure-Rust starling-engine ready (demand-loaded, zero GGML); selected model {} is installed (preference: {}).",
+                active_id.as_deref().unwrap_or("none"),
+                config.backend.as_str()
             )
         } else {
             format!(
@@ -3080,7 +3320,6 @@ impl PreviewHandle {
         mode: DictationMode,
         language: Option<String>,
         cancel: CancelToken,
-        pill_base: PillState,
     ) -> Self {
         let pending: Arc<Mutex<Option<Vec<f32>>>> = Arc::new(Mutex::new(None));
         let p_clone = pending.clone();
@@ -3104,7 +3343,7 @@ impl PreviewHandle {
                     };
                     // NEVER trigger a cold load from preview!
                     let Some(lease) =
-                        deps.engine.try_acquire_loaded(&model_id, &model_path, backend_pref)
+                        deps.engine.try_acquire_loaded(&model_id, &model_path, &backend_pref)
                     else {
                         continue;
                     };
@@ -3132,10 +3371,7 @@ impl PreviewHandle {
                                 stable_words: stable,
                             });
                             drop(st);
-                            let mut pill = pill_base.clone();
-                            pill.stable_preview = stable_tail;
-                            pill.live_preview = live_tail;
-                            deps.send_pill(pill);
+                            deps.send_pill_preview_text(stable_tail, live_tail);
                         }
                     }
                 }
@@ -3277,7 +3513,6 @@ fn run_take_worker(
         mode,
         language.clone(),
         preview_cancel.clone(),
-        pill_state.clone(),
     );
 
     let silent_mic = InputProblem::Silent {
@@ -3322,6 +3557,7 @@ fn run_take_worker(
         }
 
         let chunks = active_capture.drain_chunks();
+        let mut tick_levels = Vec::with_capacity(chunks.len());
         for chunk in chunks {
             let chunk_16k = match to_16k_mono(&chunk, sample_rate) {
                 Ok(c) => c,
@@ -3361,7 +3597,7 @@ fn run_take_worker(
 
             pill_state.push_level(step.level);
             pill_state.elapsed_ms = active_capture.elapsed().as_millis() as u64;
-            deps.send_pill(pill_state.clone());
+            tick_levels.push(step.level);
 
             let mut st = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
             st.broadcast(ResidentEvent::AudioLevel {
@@ -3376,6 +3612,9 @@ fn run_take_worker(
                     probability: step.probability,
                 });
             }
+        }
+        if !tick_levels.is_empty() {
+            deps.send_pill_audio_levels(tick_levels, pill_state.elapsed_ms, pill_state.detail.clone());
         }
 
         if accumulated_16k.len() >= LIVE_PREVIEW_MIN_SAMPLES
@@ -3766,4 +4005,144 @@ fn fail_take(deps: &Arc<DaemonDeps>, take_id: u64, reason: &str) {
         theme,
         ..Default::default()
     });
+}
+
+#[cfg(test)]
+mod pill_state_tests {
+    use super::*;
+
+    #[test]
+    fn pill_messages_preserve_preview_waveform_and_monotonic_clock() {
+        let mut active: Option<ActivePill> = None;
+        let t0 = Instant::now();
+
+        // Start recording.
+        apply_pill_message(
+            &mut active,
+            PillMessage::SetState {
+                state: PillState {
+                    phase: PillPhase::Starting,
+                    mode_badge: "Direct".to_string(),
+                    ..Default::default()
+                },
+                dismiss_after: None,
+            },
+            t0,
+        );
+        assert_eq!(active.as_ref().unwrap().state.phase, PillPhase::Starting);
+
+        // First audio chunk promotes Starting -> Listening and populates waveform.
+        let t1 = t0 + Duration::from_millis(120);
+        apply_pill_message(
+            &mut active,
+            PillMessage::AudioLevels {
+                levels: vec![0.4, 0.7],
+                elapsed_ms: 120,
+                detail: None,
+            },
+            t1,
+        );
+        let s1 = &active.as_ref().unwrap().state;
+        assert_eq!(s1.phase, PillPhase::Listening);
+        assert_eq!(s1.waveform.last().copied(), Some(0.7));
+        let ft1 = s1.frame_time_s;
+        assert!(ft1 > 0.0);
+
+        // Streaming preview arrives: must NOT wipe waveform or reset animation clock.
+        let t2 = t0 + Duration::from_millis(950);
+        apply_pill_message(
+            &mut active,
+            PillMessage::PreviewText {
+                stable_preview: "hello".to_string(),
+                live_preview: "world".to_string(),
+            },
+            t2,
+        );
+        let s2 = &active.as_ref().unwrap().state;
+        assert_eq!(s2.stable_preview, "hello");
+        assert_eq!(s2.live_preview, "world");
+        assert_eq!(s2.waveform.last().copied(), Some(0.7));
+        assert!(s2.frame_time_s > ft1);
+        let ft2 = s2.frame_time_s;
+
+        // Next audio chunk arrives: must NOT wipe preview text (no compact<->expanded flicker!).
+        let t3 = t0 + Duration::from_millis(1030);
+        apply_pill_message(
+            &mut active,
+            PillMessage::AudioLevels {
+                levels: vec![0.25],
+                elapsed_ms: 1030,
+                detail: None,
+            },
+            t3,
+        );
+        let s3 = &active.as_ref().unwrap().state;
+        assert_eq!(s3.stable_preview, "hello");
+        assert_eq!(s3.live_preview, "world");
+        assert_eq!(s3.waveform.last().copied(), Some(0.25));
+        assert!(s3.frame_time_s > ft2);
+        let ft3 = s3.frame_time_s;
+
+        // Live theme update preserves waveform and preview.
+        apply_pill_message(&mut active, PillMessage::SetTheme(PillThemeMode::Light), t3);
+        let s4 = &active.as_ref().unwrap().state;
+        assert_eq!(s4.theme, PillThemeMode::Light);
+        assert_eq!(s4.stable_preview, "hello");
+        assert_eq!(s4.waveform.last().copied(), Some(0.25));
+
+        // Transition to Processing preserves preview & monotonic clock.
+        let t4 = t0 + Duration::from_millis(1500);
+        apply_pill_message(
+            &mut active,
+            PillMessage::SetState {
+                state: PillState {
+                    phase: PillPhase::Processing,
+                    mode_badge: "Direct".to_string(),
+                    theme: PillThemeMode::Light,
+                    ..Default::default()
+                },
+                dismiss_after: None,
+            },
+            t4,
+        );
+        let s5 = &active.as_ref().unwrap().state;
+        assert_eq!(s5.phase, PillPhase::Processing);
+        assert_eq!(s5.stable_preview, "hello");
+        assert!(s5.frame_time_s > ft3);
+    }
+
+    #[test]
+    fn real_take_replaces_timed_settings_preview_cleanly() {
+        let mut active: Option<ActivePill> = None;
+        let t0 = Instant::now();
+        apply_pill_message(
+            &mut active,
+            PillMessage::SetState {
+                state: PillState {
+                    phase: PillPhase::Listening,
+                    detail: Some("Floating pill preview".to_string()),
+                    ..Default::default()
+                },
+                dismiss_after: Some(PILL_PREVIEW_TTL),
+            },
+            t0,
+        );
+        let t1 = t0 + Duration::from_millis(500);
+        apply_pill_message(
+            &mut active,
+            PillMessage::SetState {
+                state: PillState {
+                    phase: PillPhase::Starting,
+                    ..Default::default()
+                },
+                dismiss_after: None,
+            },
+            t1,
+        );
+        let pill = active.as_ref().unwrap();
+        assert_eq!(pill.state.phase, PillPhase::Starting);
+        assert_eq!(pill.state.detail, None);
+        assert_eq!(pill.dismiss_at, None);
+        assert_eq!(pill.state.elapsed_ms, 0);
+    }
 }

@@ -1090,3 +1090,131 @@ fn disconnected_subscribers_release_connection_slots() {
     cli.send(ResidentCommand::Shutdown).unwrap();
     daemon.wait_and_cleanup();
 }
+
+struct RecordingBackendLoader {
+    seen: Arc<Mutex<Vec<BackendPreference>>>,
+}
+
+impl AsrLoader for RecordingBackendLoader {
+    fn load(
+        &self,
+        model_id: &str,
+        _path: &Path,
+        backend_pref: BackendPreference,
+    ) -> Result<LoadedAsr, String> {
+        let kind = backend_pref.to_backend_kind().unwrap_or(BackendKind::CpuSimd);
+        let device_name = format!("recorded ({})", backend_pref.as_str());
+        self.seen.lock().unwrap().push(backend_pref);
+        Ok(LoadedAsr {
+            model_id: model_id.to_string(),
+            provider: Arc::new(StubAsr {
+                calls: Arc::new(AtomicUsize::new(0)),
+                delay: Duration::ZERO,
+                text: "ok".to_string(),
+            }),
+            backend_kind: kind,
+            device_name,
+        })
+    }
+}
+
+#[test]
+fn compute_device_listing_and_backend_preference_persist_and_unload_model() {
+    let tmp = tempfile::tempdir().unwrap();
+    let socket = test_socket(&tmp, "backend.sock");
+    let data_dir = tmp.path().join("data");
+    let models_dir = data_dir.join("models");
+    std::fs::create_dir_all(&models_dir).unwrap();
+    std::fs::write(models_dir.join(format!("{MODEL_COHERE2_NANO}.gguf")), b"GGUF").unwrap();
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let start = || {
+        ResidentDaemon::start(DaemonConfig {
+            socket_path: socket.clone(),
+            data_dir: data_dir.clone(),
+            enable_pill: Some(false),
+            enable_hotkeys: false,
+            enable_tray: false,
+            preview_lifecycle: true,
+            asr_loader: Some(Arc::new(RecordingBackendLoader { seen: seen.clone() })),
+            ..Default::default()
+        })
+        .unwrap()
+    };
+
+    let daemon = start();
+    let mut cli = ResidentClient::connect(&socket).unwrap();
+
+    match cli.send(ResidentCommand::ListComputeDevices).unwrap() {
+        ResidentReply::ComputeDevices { devices } => {
+            assert!(
+                devices.iter().any(|d| d.id == "cpu-simd" && d.kind == "cpu"),
+                "expected cpu-simd in {devices:?}"
+            );
+        }
+        other => panic!("expected ComputeDevices, got {other:?}"),
+    }
+
+    match cli
+        .send(ResidentCommand::SetBackend {
+            backend: "bogus".to_string(),
+        })
+        .unwrap()
+    {
+        ResidentReply::Error { code, .. } => assert_eq!(code, "invalid_backend"),
+        other => panic!("expected invalid_backend, got {other:?}"),
+    }
+
+    // Load model on default (auto).
+    cli.send(ResidentCommand::LoadModel).unwrap();
+    let loaded_status = match cli.send(ResidentCommand::Status).unwrap() {
+        ResidentReply::Status { status } => status,
+        other => panic!("expected Status, got {other:?}"),
+    };
+    assert!(loaded_status.model_loaded);
+    assert_eq!(loaded_status.backend_preference, "auto");
+
+    // Switching to CPU unloads the idle resident model and updates backend_preference.
+    let cpu_status = match cli
+        .send(ResidentCommand::SetBackend {
+            backend: "cpu-simd".to_string(),
+        })
+        .unwrap()
+    {
+        ResidentReply::Status { status } => status,
+        other => panic!("expected Status, got {other:?}"),
+    };
+    assert_eq!(cpu_status.backend_preference, "cpu-simd");
+    assert!(!cpu_status.model_loaded);
+
+    // Reloading uses CpuSimd.
+    cli.send(ResidentCommand::LoadModel).unwrap();
+    assert_eq!(
+        seen.lock().unwrap().as_slice(),
+        &[BackendPreference::Auto, BackendPreference::CpuSimd]
+    );
+
+    // Selecting a specific GPU device selector persists across daemon restart.
+    let gpu_status = match cli
+        .send(ResidentCommand::SetBackend {
+            backend: "cubecl-wgpu:discrete:0".to_string(),
+        })
+        .unwrap()
+    {
+        ResidentReply::Status { status } => status,
+        other => panic!("expected Status, got {other:?}"),
+    };
+    assert_eq!(gpu_status.backend_preference, "cubecl-wgpu:discrete:0");
+    cli.send(ResidentCommand::Shutdown).unwrap();
+    daemon.wait_and_cleanup();
+
+    let daemon = start();
+    let mut cli = ResidentClient::connect(&socket).unwrap();
+    let restored = match cli.send(ResidentCommand::Status).unwrap() {
+        ResidentReply::Status { status } => status,
+        other => panic!("expected Status, got {other:?}"),
+    };
+    assert_eq!(restored.backend_preference, "cubecl-wgpu:discrete:0");
+    cli.send(ResidentCommand::Shutdown).unwrap();
+    daemon.wait_and_cleanup();
+}
