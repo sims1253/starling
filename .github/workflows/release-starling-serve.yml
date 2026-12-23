@@ -603,8 +603,8 @@ jobs:
     permissions:
       contents: read
     needs: runtime-contract
-    # The standard macos-26 label is an Apple Silicon runner.
-    runs-on: macos-26
+    # The standard macos-latest label is an Apple Silicon runner.
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -656,8 +656,8 @@ jobs:
     permissions:
       contents: read
     needs: runtime-contract
-    # The standard macos-26 label is an Apple Silicon runner.
-    runs-on: macos-26
+    # The standard macos-latest label is an Apple Silicon runner.
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
