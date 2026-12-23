@@ -1404,6 +1404,21 @@ fn apply_pill_message(current: &mut Option<ActivePill>, msg: PillMessage, now: I
                 *current = None;
                 return was_visible;
             }
+            // A timed settings preview that raced with a newly started real take
+            // must never replace it or arm a dismissal deadline on it.
+            if dismiss_after.is_some() {
+                if let Some(prev) = current.as_mut() {
+                    if prev.dismiss_at.is_none()
+                        && (prev.state.phase.is_recording() || prev.state.phase.is_busy())
+                    {
+                        if prev.state.theme != state.theme {
+                            prev.state.theme = state.theme;
+                            prev.dirty = true;
+                        }
+                        return false;
+                    }
+                }
+            }
             let same_take = current.as_ref().is_some_and(|prev| {
                 prev.dismiss_at.is_none()
                     && ((prev.state.phase.is_recording()

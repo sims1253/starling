@@ -276,12 +276,14 @@ impl PillSurface for WindowsPillSurface {
                 ULW_ALPHA,
             ) == 0
             {
+                self.last_rect = None;
                 log::warn!("UpdateLayeredWindow failed for Windows pill");
-            }
-            self.last_rect = Some(rect);
-            if !self.visible {
-                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-                self.visible = true;
+            } else {
+                self.last_rect = Some(rect);
+                if !self.visible {
+                    let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                    self.visible = true;
+                }
             }
         }
         Ok(())

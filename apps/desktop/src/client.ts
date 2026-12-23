@@ -142,6 +142,7 @@ export class Send extends Command.Service<Send>()('starling/Send', {
               'DeleteTake',
               'ComputeDevices',
               'Backend',
+              'Check',
             ].includes(intent._tag)
               ? 300000
               : 5000,
