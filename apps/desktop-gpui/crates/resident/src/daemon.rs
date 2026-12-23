@@ -15,8 +15,9 @@
 //! - Dynamic `starling-pill` projection with terminal auto-dismiss & live theme updates
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -75,6 +76,7 @@ const IDLE_EVICT_SWEEP_INTERVAL: Duration = Duration::from_millis(250);
 const SUBSCRIBER_QUEUE: usize = 64;
 const SUBSCRIBER_TELEMETRY_RESERVE: usize = 16;
 const MAX_CONNECTIONS: usize = 32;
+static NEXT_SUBSCRIBER_ID: AtomicU64 = AtomicU64::new(1);
 const MAX_DICTIONARY_ENTRIES: usize = 500;
 const MAX_DICTIONARY_FIELD_LEN: usize = 128;
 /// Digital silence this long into a take means the microphone is muted or blocked.
@@ -82,6 +84,12 @@ const SILENCE_WARNING_SAMPLES: usize = 16_000 * 2;
 const UPKEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const PILL_DELIVERED_TTL: Duration = Duration::from_millis(1800);
 const PILL_FAILED_TTL: Duration = Duration::from_millis(3200);
+const PILL_PREVIEW_TTL: Duration = Duration::from_secs(2);
+
+struct PillUpdate {
+    state: PillState,
+    dismiss_after: Option<Duration>,
+}
 
 /// Default resident control socket path (0700 per-user runtime dir on Unix;
 /// per-user/stem pipe name on Windows to avoid multi-user collisions).
@@ -201,9 +209,16 @@ enum AudioJob {
     Stop,
 }
 
+enum SubscriberMsg {
+    Frame(ResidentResponse),
+    PeerClosed,
+}
+
 struct Subscriber {
-    tx: mpsc::SyncSender<ResidentResponse>,
+    id: u64,
+    tx: mpsc::SyncSender<SubscriberMsg>,
     queued: Arc<AtomicUsize>,
+    evicted: Arc<AtomicBool>,
 }
 
 struct SharedState {
@@ -317,13 +332,14 @@ impl SharedState {
             {
                 return true;
             }
-            match sub.tx.try_send(frame.clone()) {
+            match sub.tx.try_send(SubscriberMsg::Frame(frame.clone())) {
                 Ok(()) => {
                     sub.queued.fetch_add(1, Ordering::Relaxed);
                     true
                 }
                 Err(mpsc::TrySendError::Full(_)) => {
                     log::warn!("dropping slow IPC subscriber (queue full)");
+                    sub.evicted.store(true, Ordering::Release);
                     false
                 }
                 Err(mpsc::TrySendError::Disconnected(_)) => false,
@@ -379,7 +395,7 @@ struct DaemonDeps {
     cleanup_cfg: CleanupConfig,
     vad_override: Option<Arc<Mutex<Option<Box<dyn starling_engine::VadProvider>>>>>,
     duck: Arc<DuckController>,
-    pill_tx: Option<mpsc::Sender<PillState>>,
+    pill_tx: Option<mpsc::Sender<PillUpdate>>,
     placement_note: Option<String>,
     allow_unverified: bool,
     click_through: bool,
@@ -494,8 +510,29 @@ impl DaemonDeps {
         state.theme = theme;
         if let Some(tx) = &self.pill_tx {
             if enabled || !state.phase.is_visible() {
-                let _ = tx.send(state);
+                let _ = tx.send(PillUpdate {
+                    state,
+                    dismiss_after: None,
+                });
             }
+        }
+    }
+
+    fn preview_pill(&self, theme: PillThemeMode, mode_badge: String) {
+        if let Some(tx) = &self.pill_tx {
+            let _ = tx.send(PillUpdate {
+                state: PillState {
+                    phase: PillPhase::Listening,
+                    mode_badge,
+                    detail: Some("Floating pill preview".to_string()),
+                    click_through: self.click_through,
+                    screen_share_excluded: self.screen_share_excluded,
+                    placement_note: self.placement_note.clone(),
+                    theme,
+                    ..Default::default()
+                },
+                dismiss_after: Some(PILL_PREVIEW_TTL),
+            });
         }
     }
 
@@ -506,10 +543,13 @@ impl DaemonDeps {
             .unwrap_or_else(PoisonError::into_inner)
             .pill_theme;
         if let Some(tx) = &self.pill_tx {
-            let _ = tx.send(PillState {
-                phase: PillPhase::Hidden,
-                theme,
-                ..Default::default()
+            let _ = tx.send(PillUpdate {
+                state: PillState {
+                    phase: PillPhase::Hidden,
+                    theme,
+                    ..Default::default()
+                },
+                dismiss_after: None,
             });
         }
     }
@@ -623,11 +663,14 @@ impl ResidentDaemon {
             )),
         };
 
-        let (pill_tx, pill_rx) = mpsc::channel::<PillState>();
+        let (pill_tx, pill_rx) = mpsc::channel::<PillUpdate>();
         let shutdown = Arc::new(AtomicBool::new(false));
         let mut threads = Vec::new();
 
-        let (placement_name, placement_reason, placement_note) = if pill_enabled {
+        // Keep the pill surface ready whenever `--no-pill` was not requested, so
+        // enabling the setting later works immediately without restarting starlingd.
+        let spawn_pill = config.enable_pill != Some(false);
+        let (placement_name, placement_reason, placement_note) = if spawn_pill {
             let (placed_tx, placed_rx) = mpsc::sync_channel(1);
             let surf_cfg = PillSurfaceConfig {
                 click_through: config.click_through,
@@ -756,7 +799,7 @@ impl ResidentDaemon {
             cleanup_cfg: config.cleanup.clone(),
             vad_override: config.vad_override.clone(),
             duck,
-            pill_tx: pill_enabled.then_some(pill_tx),
+            pill_tx: spawn_pill.then_some(pill_tx),
             placement_note,
             allow_unverified: config.allow_unverified,
             click_through: config.click_through,
@@ -1272,7 +1315,7 @@ fn audio_worker(jobs: mpsc::Receiver<AudioJob>, deps: Arc<DaemonDeps>) {
 fn pill_loop(
     config: PillSurfaceConfig,
     placed_tx: mpsc::SyncSender<starling_pill::PillPlacement>,
-    rx: mpsc::Receiver<PillState>,
+    rx: mpsc::Receiver<PillUpdate>,
     shutdown: Arc<AtomicBool>,
 ) {
     let mut surface: Box<dyn PillSurface> = create_surface(config);
@@ -1282,11 +1325,15 @@ fn pill_loop(
     while !shutdown.load(Ordering::SeqCst) {
         surface.pump_messages();
         match rx.recv_timeout(Duration::from_millis(80)) {
-            Ok(state) => {
-                let mut latest = state;
+            Ok(update) => {
+                let mut latest = update;
                 while let Ok(newer) = rx.try_recv() {
                     latest = newer;
                 }
+                let PillUpdate {
+                    state: mut latest,
+                    dismiss_after,
+                } = latest;
                 if !latest.phase.is_visible() {
                     if let Err(err) = surface.hide() {
                         log::warn!("pill hide failed: {err}");
@@ -1298,11 +1345,13 @@ fn pill_loop(
                         .filter(|(prev, _, _)| prev.phase.is_recording() && latest.phase.is_recording())
                         .map(|(_, t, _)| *t)
                         .unwrap_or_else(Instant::now);
-                    let dismiss_at = match latest.phase {
-                        PillPhase::Delivered => Some(Instant::now() + PILL_DELIVERED_TTL),
-                        PillPhase::Failed => Some(Instant::now() + PILL_FAILED_TTL),
-                        _ => None,
-                    };
+                    let dismiss_at = dismiss_after
+                        .map(|ttl| Instant::now() + ttl)
+                        .or_else(|| match latest.phase {
+                            PillPhase::Delivered => Some(Instant::now() + PILL_DELIVERED_TTL),
+                            PillPhase::Failed => Some(Instant::now() + PILL_FAILED_TTL),
+                            _ => None,
+                        });
                     latest.elapsed_ms = started.elapsed().as_millis() as u64;
                     let (lw, lh) = starling_pill::pill_dimensions(&latest, renderer.tokens());
                     let pixmap = renderer.render(&latest, 1.0);
@@ -1358,6 +1407,7 @@ fn accept_loop(listener: Box<dyn TransportListener>, deps: Arc<DaemonDeps>) {
                 }
                 if active_conns.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
                     let mut conn = conn;
+                    let _ = conn.set_write_timeout(Some(Duration::from_millis(200)));
                     let _ = write_frame(
                         &mut conn,
                         &ResidentResponse::event(ResidentEvent::Error {
@@ -1366,6 +1416,7 @@ fn accept_loop(listener: Box<dyn TransportListener>, deps: Arc<DaemonDeps>) {
                                 .to_string(),
                         }),
                     );
+                    let _ = conn.shutdown_both();
                     continue;
                 }
                 active_conns.fetch_add(1, Ordering::SeqCst);
@@ -1438,18 +1489,37 @@ fn handle_connection(mut conn: Box<dyn TransportConn>, deps: Arc<DaemonDeps>) {
         }
 
         if matches!(req.command, ResidentCommand::Subscribe) {
+            let sub_id = NEXT_SUBSCRIBER_ID.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = mpsc::sync_channel(SUBSCRIBER_QUEUE);
             let queued = Arc::new(AtomicUsize::new(0));
+            let evicted = Arc::new(AtomicBool::new(false));
             let last_avail = deps.delivery.last_dictation.peek().is_some();
             let models_count = deps.models_available();
             let status = {
                 let mut state = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
                 state.subscribers.push(Subscriber {
-                    tx,
+                    id: sub_id,
+                    tx: tx.clone(),
                     queued: queued.clone(),
+                    evicted: evicted.clone(),
                 });
                 state.status_snapshot(last_avail, &deps.engine, models_count)
             };
+            struct SubGuard {
+                shared: Arc<Mutex<SharedState>>,
+                id: u64,
+            }
+            impl Drop for SubGuard {
+                fn drop(&mut self) {
+                    let mut state = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+                    state.subscribers.retain(|s| s.id != self.id);
+                }
+            }
+            let _sub_guard = SubGuard {
+                shared: deps.shared.clone(),
+                id: sub_id,
+            };
+
             let ack = ResidentResponse::reply(
                 req.id,
                 ResidentReply::Subscribed {
@@ -1458,11 +1528,59 @@ fn handle_connection(mut conn: Box<dyn TransportConn>, deps: Arc<DaemonDeps>) {
                 },
             );
             if write_frame(&mut conn, &ack).is_err() {
-                break;
+                return;
             }
-            while !deps.shutdown.load(Ordering::SeqCst) {
+
+            // Watch the read half of the connection so idle subscribers that
+            // disconnect (e.g. closing the Electron window on Windows or Unix)
+            // release their connection slot immediately instead of leaking
+            // until MAX_CONNECTIONS is exhausted.
+            let peer_closed = Arc::new(AtomicBool::new(false));
+            let watch_done = Arc::new(AtomicBool::new(false));
+            let peer_watch = conn.try_clone().ok().and_then(|mut read_conn| {
+                let peer_closed = Arc::clone(&peer_closed);
+                let watch_done = Arc::clone(&watch_done);
+                let shutdown = Arc::clone(&deps.shutdown);
+                let wake_tx = tx.clone();
+                std::thread::Builder::new()
+                    .name("starling-resident-sub-watch".into())
+                    .spawn(move || {
+                        let mut buf = [0u8; 1];
+                        while !shutdown.load(Ordering::SeqCst)
+                            && !watch_done.load(Ordering::Acquire)
+                        {
+                            match read_conn.read(&mut buf) {
+                                Ok(0) => {
+                                    peer_closed.store(true, Ordering::Release);
+                                    let _ = wake_tx.try_send(SubscriberMsg::PeerClosed);
+                                    break;
+                                }
+                                Ok(_) => {}
+                                Err(err)
+                                    if err.kind() == std::io::ErrorKind::WouldBlock
+                                        || err.kind() == std::io::ErrorKind::TimedOut => {}
+                                Err(_) => {
+                                    peer_closed.store(true, Ordering::Release);
+                                    let _ = wake_tx.try_send(SubscriberMsg::PeerClosed);
+                                    break;
+                                }
+                            }
+                        }
+                    })
+                    .ok()
+            });
+            drop(tx);
+            let has_watcher = peer_watch.is_some();
+            if !has_watcher {
+                let _ = conn.set_read_timeout(Some(Duration::from_millis(5)));
+            }
+
+            while !deps.shutdown.load(Ordering::SeqCst)
+                && !peer_closed.load(Ordering::Acquire)
+                && !evicted.load(Ordering::Acquire)
+            {
                 match rx.recv_timeout(Duration::from_millis(200)) {
-                    Ok(msg) => {
+                    Ok(SubscriberMsg::Frame(msg)) => {
                         queued.fetch_sub(1, Ordering::Relaxed);
                         if let Err(err) = write_frame(&mut conn, &msg) {
                             if err.kind() == std::io::ErrorKind::InvalidInput {
@@ -1475,16 +1593,46 @@ fn handle_connection(mut conn: Box<dyn TransportConn>, deps: Arc<DaemonDeps>) {
                                 );
                                 continue;
                             }
-                            return;
+                            break;
                         }
                     }
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    Ok(SubscriberMsg::PeerClosed) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if !has_watcher {
+                            let mut buf = [0u8; 1];
+                            match conn.read(&mut buf) {
+                                Ok(0) => {
+                                    peer_closed.store(true, Ordering::Release);
+                                    break;
+                                }
+                                Ok(_) => {}
+                                Err(err)
+                                    if err.kind() == std::io::ErrorKind::WouldBlock
+                                        || err.kind() == std::io::ErrorKind::TimedOut => {}
+                                Err(_) => {
+                                    peer_closed.store(true, Ordering::Release);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
             // Whatever preceded the shutdown, `quitting` above all.
-            for msg in rx.try_iter() {
-                let _ = write_frame(&mut conn, &msg);
+            if deps.shutdown.load(Ordering::SeqCst) && !peer_closed.load(Ordering::Acquire) {
+                for msg in rx.try_iter() {
+                    if let SubscriberMsg::Frame(frame) = msg {
+                        let _ = write_frame(&mut conn, &frame);
+                    }
+                }
+            }
+            watch_done.store(true, Ordering::Release);
+            if !peer_closed.load(Ordering::Acquire) {
+                let _ = conn.shutdown_both();
+            }
+            if let Some(handle) = peer_watch {
+                let _ = handle.join();
             }
             return;
         }
@@ -1591,6 +1739,8 @@ fn dispatch_command(command: &ResidentCommand, deps: &Arc<DaemonDeps>) -> Reside
             };
             if !*enabled {
                 deps.hide_pill();
+            } else if status.phase == DaemonPhase::Idle {
+                deps.preview_pill(parsed_theme, status.mode.as_str().to_string());
             }
             ResidentReply::Status { status }
         }
@@ -2129,6 +2279,14 @@ fn dispatch_cancel(deps: &Arc<DaemonDeps>) -> ResidentReply {
             st.broadcast(ResidentEvent::StateChanged {
                 status: status.clone(),
             });
+            // If the worker already observed cancellation and ran `finish_idle`
+            // before we re-acquired `deps.shared`, restore Idle here so the
+            // daemon cannot get wedged in `Cancelled` with no active take.
+            if st.active_ctx.is_none() {
+                st.phase = DaemonPhase::Idle;
+                let idle = st.status_snapshot(last_avail, &deps.engine, models_count);
+                st.broadcast(ResidentEvent::StateChanged { status: idle });
+            }
             status
         };
         deps.hide_pill();

@@ -143,6 +143,12 @@ pub fn probe_gpu_subprocess_for(
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -151,74 +157,143 @@ pub fn probe_gpu_subprocess_for(
         }
     };
 
-    let mut stdout_pipe = child.stdout.take();
-    #[cfg(unix)]
-    if let Some(ref f) = stdout_pipe {
-        use std::os::unix::io::AsRawFd;
-        unsafe {
-            let flags = libc::fcntl(f.as_raw_fd(), libc::F_GETFL);
-            if flags >= 0 {
-                let _ = libc::fcntl(f.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
-            }
-        }
-    }
-
     let deadline = Instant::now() + timeout;
-    let mut tail = Vec::new();
-    let mut chunk = [0u8; 4096];
 
-    let mut drain_available = |pipe: &mut Option<std::process::ChildStdout>, buf: &mut Vec<u8>| {
-        if let Some(out) = pipe.as_mut() {
-            loop {
-                match out.read(&mut chunk) {
-                    Ok(0) => {
-                        *pipe = None;
-                        break;
-                    }
-                    Ok(n) => append_rolling_tail(buf, &chunk[..n]),
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(_) => {
-                        *pipe = None;
-                        break;
-                    }
+    #[cfg(unix)]
+    let (status, tail) = {
+        let mut stdout_pipe = child.stdout.take();
+        if let Some(ref f) = stdout_pipe {
+            use std::os::unix::io::AsRawFd;
+            unsafe {
+                let flags = libc::fcntl(f.as_raw_fd(), libc::F_GETFL);
+                if flags >= 0 {
+                    let _ = libc::fcntl(f.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
                 }
             }
         }
-    };
 
-    let kill_group = |child: &mut std::process::Child| {
-        #[cfg(unix)]
-        unsafe {
-            let _ = libc::kill(-(child.id() as i32), libc::SIGKILL);
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-    };
+        let mut tail = Vec::new();
+        let mut chunk = [0u8; 4096];
 
-    let status = loop {
-        drain_available(&mut stdout_pipe, &mut tail);
-        match child.try_wait() {
-            Ok(Some(st)) => {
-                // One final non-blocking drain after child exit (never waits on
-                // inherited stdout held open by background descendants!).
-                drain_available(&mut stdout_pipe, &mut tail);
-                break Ok(st);
+        let mut drain_available =
+            |pipe: &mut Option<std::process::ChildStdout>, buf: &mut Vec<u8>| {
+                if let Some(out) = pipe.as_mut() {
+                    loop {
+                        match out.read(&mut chunk) {
+                            Ok(0) => {
+                                *pipe = None;
+                                break;
+                            }
+                            Ok(n) => append_rolling_tail(buf, &chunk[..n]),
+                            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(_) => {
+                                *pipe = None;
+                                break;
+                            }
+                        }
+                    }
+                }
+            };
+
+        let kill_group = |child: &mut std::process::Child| {
+            unsafe {
+                let _ = libc::kill(-(child.id() as i32), libc::SIGKILL);
             }
-            Ok(None) => {
-                if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+        };
+
+        let status = loop {
+            drain_available(&mut stdout_pipe, &mut tail);
+            match child.try_wait() {
+                Ok(Some(st)) => {
+                    // One final non-blocking drain after child exit (never waits on
+                    // inherited stdout held open by background descendants!).
+                    drain_available(&mut stdout_pipe, &mut tail);
+                    break Ok(st);
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        kill_group(&mut child);
+                        return GpuProbeReport::timeout(format!(
+                            "GPU probe timed out after {:.1}s",
+                            timeout.as_secs_f64()
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => {
                     kill_group(&mut child);
-                    return GpuProbeReport::timeout(format!(
-                        "GPU probe timed out after {:.1}s",
-                        timeout.as_secs_f64()
-                    ));
+                    break Err(err);
                 }
-                std::thread::sleep(Duration::from_millis(10));
             }
-            Err(err) => {
-                kill_group(&mut child);
-                break Err(err);
+        };
+        (status, tail)
+    };
+
+    #[cfg(not(unix))]
+    let (status, tail) = {
+        use std::sync::Arc;
+        // Anonymous pipes on Windows are blocking, so drain stdout on a
+        // dedicated reader thread to keep the timeout loop non-blocking.
+        let shared_tail = Arc::new(Mutex::new(Vec::new()));
+        let reader_tail = Arc::clone(&shared_tail);
+        let reader = child.stdout.take().and_then(|mut out| {
+            std::thread::Builder::new()
+                .name("starling-gpu-probe-read".into())
+                .spawn(move || {
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        match out.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                let mut buf =
+                                    reader_tail.lock().unwrap_or_else(PoisonError::into_inner);
+                                append_rolling_tail(&mut buf, &chunk[..n]);
+                            }
+                        }
+                    }
+                })
+                .ok()
+        });
+
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => {
+                    if let Some(handle) = reader {
+                        let drain_deadline = Instant::now() + Duration::from_millis(250);
+                        while !handle.is_finished() && Instant::now() < drain_deadline {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        if handle.is_finished() {
+                            let _ = handle.join();
+                        }
+                    }
+                    break Ok(st);
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return GpuProbeReport::timeout(format!(
+                            "GPU probe timed out after {:.1}s",
+                            timeout.as_secs_f64()
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(err);
+                }
             }
-        }
+        };
+        let tail = shared_tail
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        (status, tail)
     };
 
     let stdout = String::from_utf8_lossy(&tail);

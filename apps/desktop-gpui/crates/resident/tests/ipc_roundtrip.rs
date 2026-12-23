@@ -158,10 +158,21 @@ fn synthetic_silero_provider() -> Box<dyn starling_engine::VadProvider> {
     ))
 }
 
+fn test_socket(tmp: &tempfile::TempDir, name: &str) -> std::path::PathBuf {
+    #[cfg(unix)]
+    {
+        tmp.path().join(name)
+    }
+    #[cfg(windows)]
+    {
+        platform::socket_path(tmp.path(), &tmp.path().join(name))
+    }
+}
+
 #[test]
 fn daemon_ipc_lifecycle_subscribe_and_version_check() {
     let tmp = tempfile::tempdir().unwrap();
-    let socket = tmp.path().join("resident.sock");
+    let socket = test_socket(&tmp, "resident.sock");
     let data_dir = tmp.path().join("data");
 
     let daemon = ResidentDaemon::start(DaemonConfig {
@@ -318,7 +329,7 @@ fn daemon_ipc_lifecycle_subscribe_and_version_check() {
 #[test]
 fn end_to_end_live_wav_silero_vad_engine_cleanup_flac_delivery_and_reprocess() {
     let tmp = tempfile::tempdir().unwrap();
-    let socket = tmp.path().join("live.sock");
+    let socket = test_socket(&tmp, "live.sock");
     let data_dir = tmp.path().join("data");
     let models_dir = data_dir.join("models");
     std::fs::create_dir_all(&models_dir).unwrap();
@@ -614,7 +625,7 @@ fn wait_for_listening(cli: &mut ResidentClient) {
 #[test]
 fn quiet_audio_still_transcribes_and_cancel_aborts_delivery() {
     let tmp = tempfile::tempdir().unwrap();
-    let socket = tmp.path().join("quiet.sock");
+    let socket = test_socket(&tmp, "quiet.sock");
     let data_dir = tmp.path().join("data");
     let models_dir = data_dir.join("models");
     std::fs::create_dir_all(&models_dir).unwrap();
@@ -749,7 +760,7 @@ fn quiet_audio_still_transcribes_and_cancel_aborts_delivery() {
 #[test]
 fn busy_rejects_overlapping_take_during_processing_and_config_persists_across_restart() {
     let tmp = tempfile::tempdir().unwrap();
-    let socket = tmp.path().join("busy.sock");
+    let socket = test_socket(&tmp, "busy.sock");
     let data_dir = tmp.path().join("data");
     let models_dir = data_dir.join("models");
     std::fs::create_dir_all(&models_dir).unwrap();
@@ -826,7 +837,7 @@ fn busy_rejects_overlapping_take_during_processing_and_config_persists_across_re
 #[test]
 fn settings_validate_persist_and_export_finished_takes() {
     let tmp = tempfile::tempdir().unwrap();
-    let socket = tmp.path().join("settings.sock");
+    let socket = test_socket(&tmp, "settings.sock");
     let data_dir = tmp.path().join("data");
     let export_dir = tmp.path().join("recordings");
     std::fs::create_dir_all(data_dir.join("models")).unwrap();
@@ -923,7 +934,7 @@ fn settings_validate_persist_and_export_finished_takes() {
 #[test]
 fn a_silent_microphone_is_reported_and_never_transcribed() {
     let tmp = tempfile::tempdir().unwrap();
-    let socket = tmp.path().join("silent.sock");
+    let socket = test_socket(&tmp, "silent.sock");
     let data_dir = tmp.path().join("data");
     std::fs::create_dir_all(data_dir.join("models")).unwrap();
     std::fs::write(data_dir.join("models/cohere2-nano.gguf"), b"GGUF").unwrap();
@@ -983,7 +994,7 @@ fn a_silent_microphone_is_reported_and_never_transcribed() {
 #[test]
 fn language_and_retention_settings_are_checked_and_kept() {
     let tmp = tempfile::tempdir().unwrap();
-    let socket = tmp.path().join("settings.sock");
+    let socket = test_socket(&tmp, "settings.sock");
     let data_dir = tmp.path().join("data");
     let start = || {
         ResidentDaemon::start(DaemonConfig {
@@ -1006,7 +1017,7 @@ fn language_and_retention_settings_are_checked_and_kept() {
     let initial = status(cli.send(ResidentCommand::Status).unwrap());
     assert_eq!((initial.language.as_deref(), initial.audio_retention_days), (Some("en"), None));
     assert!(initial.toggle_command.ends_with("--toggle"));
-    assert!(initial.toggle_command.contains("settings.sock"));
+    assert!(initial.toggle_command.contains(&socket.display().to_string()));
 
     for (command, expected) in [
         (
@@ -1038,6 +1049,44 @@ fn language_and_retention_settings_are_checked_and_kept() {
     let mut cli = ResidentClient::connect(&socket).unwrap();
     let kept = status(cli.send(ResidentCommand::Status).unwrap());
     assert_eq!((kept.language, kept.audio_retention_days), (None, Some(30)));
+    cli.send(ResidentCommand::Shutdown).unwrap();
+    daemon.wait_and_cleanup();
+}
+
+#[test]
+fn disconnected_subscribers_release_connection_slots() {
+    let tmp = tempfile::tempdir().unwrap();
+    let socket = test_socket(&tmp, "sub-leak.sock");
+    let data_dir = tmp.path().join("data");
+    let daemon = ResidentDaemon::start(DaemonConfig {
+        socket_path: socket.clone(),
+        data_dir,
+        enable_pill: Some(false),
+        enable_hotkeys: false,
+        enable_tray: false,
+        preview_lifecycle: true,
+        ..Default::default()
+    })
+    .unwrap();
+
+    // Open and close more sequential subscribers than MAX_CONNECTIONS (32)
+    // while the daemon is completely idle (no broadcast events). Every closed
+    // subscriber must release its connection slot instead of triggering
+    // `too_many_connections`.
+    for i in 0..40 {
+        let mut sub = ResidentClient::connect(&socket).unwrap();
+        match sub.send(ResidentCommand::Subscribe) {
+            Ok(ResidentReply::Subscribed { .. }) => {}
+            other => panic!("subscriber #{i} failed: {other:?}"),
+        }
+        drop(sub);
+    }
+
+    let mut cli = ResidentClient::connect(&socket).unwrap();
+    match cli.send(ResidentCommand::Status) {
+        Ok(ResidentReply::Status { .. }) => {}
+        other => panic!("status after 40 disconnected subscribers failed: {other:?}"),
+    }
     cli.send(ResidentCommand::Shutdown).unwrap();
     daemon.wait_and_cleanup();
 }

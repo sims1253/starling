@@ -50,6 +50,10 @@ impl ResidentClient {
                         reply,
                         ..
                     } if reply_id == id => return Ok(reply),
+                    ResidentResponse::Event {
+                        event: crate::protocol::ResidentEvent::Error { code, message },
+                        ..
+                    } => return Err(format!("{code}: {message}")),
                     ResidentResponse::Event { .. } => continue,
                     ResidentResponse::Reply { id: reply_id, .. } => {
                         return Err(format!("unexpected reply id {reply_id} (expected {id})"));
