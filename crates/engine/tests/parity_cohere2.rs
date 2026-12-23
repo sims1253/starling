@@ -1099,6 +1099,113 @@ fn gpu_resident_kernels_match_cpu_simd() {
     let all_nan = vec![f32::NAN; 64];
     assert!(!run_argmax(&all_nan).1.is_finite());
 
+    // 6. Transposed Q4_0 W^T GEMM (32x128 & 64x128 + non-128-multiple N=192 + residual)
+    //    and tiled FP16 FlashAttention-2 (q_len=40, head_dim=96, valid_kv < kv_len).
+    for (rows, k, n) in [(37usize, 128usize, 192usize), (173, 128, 192)] {
+        let x: Vec<f32> = (0..rows * k).map(|i| ((i as f32) * 0.017).sin()).collect();
+        let wf: Vec<f32> = (0..n * k)
+            .map(|i| ((i as f32) * 0.013).cos() * 0.2)
+            .collect();
+        let bias: Vec<f32> = (0..n).map(|i| (i as f32) * 0.002 - 0.05).collect();
+        let init_res: Vec<f32> = (0..rows * n)
+            .map(|i| ((i as f32) * 0.029).sin() * 0.5)
+            .collect();
+        let q4_bytes = LinearWeight::pack_f32_to_q4_0_gguf_bytes(&wf).unwrap();
+        let w_q4 = LinearWeight::from_tensor(
+            &TensorData {
+                dtype: Dtype::Q4_0,
+                shape: vec![n, k],
+                data: q4_bytes,
+            },
+            Some(bias),
+        )
+        .unwrap();
+        let mut y_cpu = vec![0.0f32; rows * n];
+        cpu.linear(&x, rows, &w_q4, &mut y_cpu).unwrap();
+        let gw =
+            GpuWeight::upload_with_policy(client, &w_q4, GpuQuantPolicy::HybridF16EncQ8Dec, false)
+                .unwrap();
+        let x_h = client.create_from_slice(f32::as_bytes(&x));
+        let y_h = client.empty(rows * n * 4);
+        launch_linear_dev(client, &x_h, rows, &gw, &y_h, &zero_bias, false, 1.0);
+        assert_all_close(
+            &format!("gemm_q4_0_wt({rows}x{k}->{n})"),
+            &y_cpu,
+            &read_f32(y_h, rows * n),
+            3e-2,
+        );
+        let y_res_cpu: Vec<f32> = init_res
+            .iter()
+            .zip(y_cpu.iter())
+            .map(|(r, y)| r + 0.5 * y)
+            .collect();
+        let y_res_h = client.create_from_slice(f32::as_bytes(&init_res));
+        launch_linear_dev(client, &x_h, rows, &gw, &y_res_h, &zero_bias, true, 0.5);
+        assert_all_close(
+            &format!("gemm_q4_0_wt_res({rows}x{k}->{n})"),
+            &y_res_cpu,
+            &read_f32(y_res_h, rows * n),
+            3e-2,
+        );
+    }
+
+    // 7. Tiled FP16 FlashAttention-2 (hits q_len >= 16, head_dim = 96, valid_kv < kv_len).
+    {
+        let (q_len, kv_len, n_heads, head_dim, valid_kv) =
+            (40usize, 40usize, 4usize, 96usize, 35usize);
+        let q: Vec<f32> = (0..q_len * n_heads * head_dim)
+            .map(|i| ((i as f32) * 0.013).sin() * 0.5)
+            .collect();
+        let k: Vec<f32> = (0..kv_len * n_heads * head_dim)
+            .map(|i| ((i as f32) * 0.017).cos() * 0.5)
+            .collect();
+        let v: Vec<f32> = (0..kv_len * n_heads * head_dim)
+            .map(|i| ((i as f32) * 0.023).sin() * 0.5)
+            .collect();
+        let mut ao_cpu = vec![0.0f32; q.len()];
+        cpu.attention_gqa(
+            &q,
+            &k,
+            &v,
+            q_len,
+            kv_len,
+            n_heads,
+            n_heads,
+            head_dim,
+            false,
+            0,
+            Some(valid_kv),
+            &mut ao_cpu,
+        )
+        .unwrap();
+        let q_h = client.create_from_slice(f32::as_bytes(&q));
+        let k_h = client.create_from_slice(f32::as_bytes(&k));
+        let v_h = client.create_from_slice(f32::as_bytes(&v));
+        let ao_h = client.empty(q.len() * 4);
+        launch_flash_attention_dev(
+            client,
+            &q_h,
+            &k_h,
+            &v_h,
+            &ao_h,
+            q_len,
+            kv_len,
+            n_heads,
+            n_heads,
+            head_dim,
+            false,
+            0,
+            valid_kv,
+            1.0f32 / (head_dim as f32).sqrt(),
+        );
+        assert_all_close(
+            "flash_attn_f16_tiled(40x96)",
+            &ao_cpu,
+            &read_f32(ao_h, q.len()),
+            2e-3,
+        );
+    }
+
     // Regression: conv2d_chw must not panic on empty output plane (input smaller than kernel).
     let mut empty_out = Vec::<f32>::new();
     starling_engine::conformer::conv2d_chw(
@@ -1296,5 +1403,266 @@ fn real_cohere2_nano_weight_cache_cold_vs_warm_and_parity() {
     let _ = std::fs::remove_dir_all(&cache_dir);
     unsafe {
         std::env::remove_var("STARLING_GPU_CACHE_DIR");
+    }
+}
+
+#[cfg(any(
+    feature = "wgpu",
+    feature = "vulkan",
+    feature = "metal",
+    feature = "cuda",
+    feature = "rocm",
+    feature = "cubecl-cpu"
+))]
+#[test]
+fn gpu_packed_q4_0_and_small_m_q8_0_and_argmax_rows_match_cpu() {
+    use cubecl::calculate_cube_count_elemwise;
+    use cubecl::prelude::{BufferArg, CubeCount, CubeDim, CubeElement};
+    use starling_engine::backend::gpu_session::{
+        GpuWeight, GpuWeightKind, fixed_plane_size, launch_linear_dev,
+    };
+    use starling_engine::backend::gpu_wt_kernels::{
+        argmax_rows_dev_kernel, embed_lookup_q4_0_dev_kernel, gemv_q4_0_vec2_swiglu_plane_kernel,
+    };
+
+    let cpu = CpuSimdBackend::new();
+    let Some(gpu) = try_default_gpu() else {
+        eprintln!("SKIP: no GPU adapter available");
+        return;
+    };
+    let client = gpu.cubecl_client().expect("cubecl client");
+    let zero_bias = client.create_from_slice(f32::as_bytes(&[0.0f32]));
+    let read_f32 = |h, len: usize| -> Vec<f32> {
+        let b = client.read_one(h).expect("read_one");
+        f32::from_bytes(&b)[..len].to_vec()
+    };
+
+    // 1. Row-major PackedQ4_0 GEMV (rows=1), small-M plane GEMM (2, 5, 13, 16), and reg32x64 (35)
+    //    plus PackedQ8_0 small-M plane GEMM (2, 7, 15).
+    for (k, n) in [(128usize, 67usize), (1024, 130)] {
+        let wf: Vec<f32> = (0..n * k)
+            .map(|i| ((i as f32) * 0.019).sin() * 0.35)
+            .collect();
+        let bias: Vec<f32> = (0..n).map(|i| (i as f32) * 0.003 - 0.1).collect();
+        let w_f32 = LinearWeight::from_f32(n, k, wf, Some(bias)).unwrap();
+        let w_q4 = w_f32.quantize_q4_0().unwrap();
+        let w_q8 = w_f32.quantize_q8_0().unwrap();
+
+        let gw_q4 =
+            GpuWeight::upload_with_policy(client, &w_q4, GpuQuantPolicy::HybridF16EncQ4Dec, true)
+                .unwrap();
+        assert!(
+            matches!(gw_q4.kind, GpuWeightKind::PackedQ4_0 { .. }),
+            "expected PackedQ4_0 for decoder weight"
+        );
+        let gw_q8 =
+            GpuWeight::upload_with_policy(client, &w_q8, GpuQuantPolicy::HybridF16EncQ8Dec, true)
+                .unwrap();
+        assert!(
+            matches!(gw_q8.kind, GpuWeightKind::PackedQ8_0 { .. }),
+            "expected PackedQ8_0 for decoder weight"
+        );
+
+        for rows in [1usize, 2, 5, 13, 16, 35] {
+            let x: Vec<f32> = (0..rows * k).map(|i| ((i as f32) * 0.023).cos()).collect();
+            let init_res: Vec<f32> = (0..rows * n)
+                .map(|i| ((i as f32) * 0.031).sin() * 0.4)
+                .collect();
+            let x_h = client.create_from_slice(f32::as_bytes(&x));
+
+            // Q4_0 exact match against CPU Q4_0 dequantized linear
+            let mut y_q4_cpu = vec![0.0f32; rows * n];
+            cpu.linear(&x, rows, &w_q4, &mut y_q4_cpu).unwrap();
+            let y_h = client.empty(rows * n * 4);
+            launch_linear_dev(client, &x_h, rows, &gw_q4, &y_h, &zero_bias, false, 1.0);
+            let y_q4_gpu = read_f32(y_h, rows * n);
+            assert_all_close(
+                &format!("packed_q4_0({rows}x{k}->{n})"),
+                &y_q4_cpu,
+                &y_q4_gpu,
+                1e-3,
+            );
+
+            // Q4_0 with residual add (res_scale = 0.5 when rows > 1, 1.0 when rows == 1)
+            let rs = if rows == 1 { 1.0f32 } else { 0.5f32 };
+            let y_res_cpu: Vec<f32> = init_res
+                .iter()
+                .zip(y_q4_cpu.iter())
+                .map(|(r, y)| r + rs * y)
+                .collect();
+            let y_res_h = client.create_from_slice(f32::as_bytes(&init_res));
+            launch_linear_dev(client, &x_h, rows, &gw_q4, &y_res_h, &zero_bias, true, rs);
+            let y_res_gpu = read_f32(y_res_h, rows * n);
+            assert_all_close(
+                &format!("packed_q4_0_res({rows}x{k}->{n})"),
+                &y_res_cpu,
+                &y_res_gpu,
+                1e-3,
+            );
+
+            // Q8_0 small-M plane GEMM exact match against CPU Q8_0 linear
+            if (2..=16).contains(&rows) {
+                let mut y_q8_cpu = vec![0.0f32; rows * n];
+                cpu.linear(&x, rows, &w_q8, &mut y_q8_cpu).unwrap();
+                let y8_h = client.empty(rows * n * 4);
+                launch_linear_dev(client, &x_h, rows, &gw_q8, &y8_h, &zero_bias, false, 1.0);
+                let y_q8_gpu = read_f32(y8_h, rows * n);
+                assert_all_close(
+                    &format!("small_m_q8_0({rows}x{k}->{n})"),
+                    &y_q8_cpu,
+                    &y_q8_gpu,
+                    1e-3,
+                );
+            }
+        }
+    }
+
+    // 2. Fused Q4_0 SwiGLU GEMV (rows == 1)
+    if let Some(ps) = fixed_plane_size(client) {
+        let (k, n) = (1024usize, 131usize);
+        let x: Vec<f32> = (0..k).map(|i| ((i as f32) * 0.021).sin()).collect();
+        let wg_f: Vec<f32> = (0..n * k)
+            .map(|i| ((i as f32) * 0.017).cos() * 0.25)
+            .collect();
+        let wu_f: Vec<f32> = (0..n * k)
+            .map(|i| ((i as f32) * 0.029).sin() * 0.25)
+            .collect();
+        let wg = LinearWeight::from_f32(n, k, wg_f, None)
+            .unwrap()
+            .quantize_q4_0()
+            .unwrap();
+        let wu = LinearWeight::from_f32(n, k, wu_f, None)
+            .unwrap()
+            .quantize_q4_0()
+            .unwrap();
+        let mut g_cpu = vec![0.0f32; n];
+        let mut u_cpu = vec![0.0f32; n];
+        let mut out_cpu = vec![0.0f32; n];
+        cpu.linear(&x, 1, &wg, &mut g_cpu).unwrap();
+        cpu.linear(&x, 1, &wu, &mut u_cpu).unwrap();
+        cpu.swiglu(&g_cpu, &u_cpu, &mut out_cpu).unwrap();
+
+        let gwg =
+            GpuWeight::upload_with_policy(client, &wg, GpuQuantPolicy::HybridF16EncQ4Dec, true)
+                .unwrap();
+        let gwu =
+            GpuWeight::upload_with_policy(client, &wu, GpuQuantPolicy::HybridF16EncQ4Dec, true)
+                .unwrap();
+        let (
+            GpuWeightKind::PackedQ4_0 {
+                scales: gs,
+                qs_u32: gq,
+            },
+            GpuWeightKind::PackedQ4_0 {
+                scales: us,
+                qs_u32: uq,
+            },
+        ) = (&gwg.kind, &gwu.kind)
+        else {
+            panic!("expected PackedQ4_0 weights");
+        };
+        let x_h = client.create_from_slice(f32::as_bytes(&x));
+        let out_h = client.empty(n * 4);
+        unsafe {
+            gemv_q4_0_vec2_swiglu_plane_kernel::launch_unchecked(
+                client,
+                CubeCount::Static(n.div_ceil(2) as u32, 1, 1),
+                CubeDim::new_1d(ps),
+                BufferArg::from_raw_parts(x_h, k / 4),
+                BufferArg::from_raw_parts(gs.clone(), n * (k / 32)),
+                BufferArg::from_raw_parts(gq.clone(), n * (k / 16)),
+                BufferArg::from_raw_parts(zero_bias.clone(), 1),
+                BufferArg::from_raw_parts(us.clone(), n * (k / 32)),
+                BufferArg::from_raw_parts(uq.clone(), n * (k / 16)),
+                BufferArg::from_raw_parts(zero_bias.clone(), 1),
+                BufferArg::from_raw_parts(out_h.clone(), n),
+                k as u32,
+                n as u32,
+                0u32,
+                ps,
+            );
+        }
+        let out_gpu = read_f32(out_h, n);
+        assert_all_close("gemv_q4_0_swiglu", &out_cpu, &out_gpu, 1e-3);
+    }
+
+    // 3. PackedQ4_0 GPU embedding lookup matches CPU row_to_f32 bit-for-bit (< 1e-5)
+    {
+        let (vocab, h) = (64usize, 128usize);
+        let wf: Vec<f32> = (0..vocab * h)
+            .map(|i| ((i as f32) * 0.037).sin() * 0.8)
+            .collect();
+        let w_q4 = LinearWeight::from_f32(vocab, h, wf, None)
+            .unwrap()
+            .quantize_q4_0()
+            .unwrap();
+        let gw_q4 =
+            GpuWeight::upload_with_policy(client, &w_q4, GpuQuantPolicy::HybridF16EncQ4Dec, true)
+                .unwrap();
+        let GpuWeightKind::PackedQ4_0 { scales, qs_u32 } = &gw_q4.kind else {
+            panic!("expected PackedQ4_0");
+        };
+        let ids = [0u32, 7, 31, 63, 12];
+        let mut expected = vec![0.0f32; ids.len() * h];
+        for (ri, &id) in ids.iter().enumerate() {
+            w_q4.row_to_f32(id as usize, &mut expected[ri * h..(ri + 1) * h])
+                .unwrap();
+        }
+        let ids_h = client.create_from_slice(u32::as_bytes(&ids));
+        let out_h = client.empty(ids.len() * h * 4);
+        let cnt = calculate_cube_count_elemwise(client, ids.len() * h, CubeDim::new_1d(256));
+        unsafe {
+            embed_lookup_q4_0_dev_kernel::launch_unchecked(
+                client,
+                cnt,
+                CubeDim::new_1d(256),
+                BufferArg::from_raw_parts(scales.clone(), vocab * (h / 32)),
+                BufferArg::from_raw_parts(qs_u32.clone(), vocab * (h / 8)),
+                BufferArg::from_raw_parts(ids_h, ids.len()),
+                BufferArg::from_raw_parts(out_h.clone(), ids.len() * h),
+                (ids.len() * h) as u32,
+                h as u32,
+            );
+        }
+        let got = read_f32(out_h, ids.len() * h);
+        assert_all_close("embed_lookup_q4_0", &expected, &got, 1e-5);
+    }
+
+    // 4. Multi-row argmax_rows_dev_kernel (including exact lowest-ID tie breaking)
+    {
+        let (rows, vocab) = (7usize, 519usize);
+        let mut logits = vec![-10.0f32; rows * vocab];
+        let expected_ids = [0u32, 518, 255, 256, 17, 100, 42];
+        for (r, &target) in expected_ids.iter().enumerate() {
+            logits[r * vocab + target as usize] = 3.5;
+            // Insert equal tie at a higher index to verify deterministic lowest-ID wins.
+            if (target as usize) + 1 < vocab {
+                logits[r * vocab + target as usize + 1] = 3.5;
+            }
+        }
+        let logits_h = client.create_from_slice(f32::as_bytes(&logits));
+        let out_ids_h = client.empty(rows * 4);
+        let out_vals_h = client.empty(rows * 4);
+        unsafe {
+            argmax_rows_dev_kernel::launch_unchecked(
+                client,
+                CubeCount::Static(rows as u32, 1, 1),
+                CubeDim::new_1d(256),
+                BufferArg::from_raw_parts(logits_h, rows * vocab),
+                BufferArg::from_raw_parts(out_ids_h.clone(), rows),
+                BufferArg::from_raw_parts(out_vals_h.clone(), rows),
+                vocab as u32,
+                128u32,
+                f32::NEG_INFINITY,
+                256usize,
+            );
+        }
+        let both = client.read(vec![out_ids_h, out_vals_h]).unwrap();
+        let got_ids = u32::from_bytes(&both[0]);
+        let got_vals = f32::from_bytes(&both[1]);
+        assert_eq!(&got_ids[..rows], &expected_ids);
+        for &v in &got_vals[..rows] {
+            assert!((v - 3.5).abs() < 1e-6);
+        }
     }
 }

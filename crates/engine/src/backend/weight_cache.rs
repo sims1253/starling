@@ -21,9 +21,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Magic prefix identifying Starling GPU weight cache files.
-pub const CACHE_MAGIC: &[u8; 8] = b"STLRWC02";
+pub const CACHE_MAGIC: &[u8; 8] = b"STLRWC04";
 /// Binary layout version (bump whenever header/entry layout or packing changes).
-pub const CACHE_FORMAT_VERSION: u32 = 2;
+pub const CACHE_FORMAT_VERSION: u32 = 4;
 /// Required byte alignment for the header, data section, and every blob offset.
 pub const CACHE_ALIGN: u64 = 256;
 /// Fixed size of the file header in bytes.
@@ -44,7 +44,7 @@ pub const CAP_VEC4_U32: u32 = 1 << 1;
 /// Backend capability bit: uniform hardware plane size (32 or 64).
 pub const CAP_FIXED_PLANE: u32 = 1 << 2;
 
-const CAPS_ALL_F16: u32 = CAP_USE_F16 | CAP_VEC4_U32 | CAP_FIXED_PLANE;
+const CAPS_F16_PACKED: u32 = CAP_USE_F16 | CAP_VEC4_U32;
 
 static TMP_NONCE: AtomicU64 = AtomicU64::new(0);
 
@@ -56,6 +56,14 @@ pub enum CachedWeightKind {
     PackedF16 = 1,
     PackedBf16 = 2,
     PackedQ8_0 = 3,
+    /// Transposed `[in_features, out_features]` IEEE f16 for coalesced `vec4<f16>` GEMM.
+    PackedF16Wt = 4,
+    /// Transposed Q8_0: primary `[K/4, N]` packed `i8` u32s, secondary `[K/32, N]` f16 scales.
+    PackedQ8_0Wt = 5,
+    /// Transposed Q4_0: primary `[K/8, N]` packed 8-nibble u32s, secondary `[K/32, N]` f16 scales.
+    PackedQ4_0Wt = 6,
+    /// Row-major Q4_0: primary `[N, K/8]` packed 8-nibble u32s, secondary `[N, K/32]` f32 scales.
+    PackedQ4_0 = 7,
 }
 
 impl CachedWeightKind {
@@ -65,6 +73,10 @@ impl CachedWeightKind {
             1 => Some(Self::PackedF16),
             2 => Some(Self::PackedBf16),
             3 => Some(Self::PackedQ8_0),
+            4 => Some(Self::PackedF16Wt),
+            5 => Some(Self::PackedQ8_0Wt),
+            6 => Some(Self::PackedQ4_0Wt),
+            7 => Some(Self::PackedQ4_0),
             _ => None,
         }
     }
@@ -211,6 +223,7 @@ pub fn quant_policy_code(policy: GpuQuantPolicy) -> u32 {
         GpuQuantPolicy::F16 => 1,
         GpuQuantPolicy::Bf16 => 2,
         GpuQuantPolicy::AllQ8_0 => 3,
+        GpuQuantPolicy::HybridF16EncQ4Dec => 4,
     }
 }
 
@@ -392,7 +405,7 @@ impl WeightCacheEntry {
             CachedWeightKind::F32 => (elems.checked_mul(4), Some(0)),
             CachedWeightKind::PackedF16 => {
                 if policy == GpuQuantPolicy::Bf16
-                    || (backend_caps & CAPS_ALL_F16) != CAPS_ALL_F16
+                    || (backend_caps & CAPS_F16_PACKED) != CAPS_F16_PACKED
                     || !in_f.is_multiple_of(8)
                 {
                     return false;
@@ -411,6 +424,43 @@ impl WeightCacheEntry {
                 }
                 let blocks = elems / 32;
                 (Some(elems), blocks.checked_mul(4))
+            }
+            CachedWeightKind::PackedF16Wt => {
+                if policy == GpuQuantPolicy::Bf16
+                    || (backend_caps & CAPS_F16_PACKED) != CAPS_F16_PACKED
+                    || !in_f.is_multiple_of(16)
+                    || !out_f.is_multiple_of(4)
+                {
+                    return false;
+                }
+                (elems.checked_mul(2), Some(0))
+            }
+            CachedWeightKind::PackedQ8_0Wt => {
+                if (backend_caps & CAPS_F16_PACKED) != CAPS_F16_PACKED
+                    || !in_f.is_multiple_of(32)
+                    || !out_f.is_multiple_of(4)
+                {
+                    return false;
+                }
+                let blocks = elems / 32;
+                (Some(elems), blocks.checked_mul(2))
+            }
+            CachedWeightKind::PackedQ4_0Wt => {
+                if (backend_caps & CAPS_F16_PACKED) != CAPS_F16_PACKED
+                    || !in_f.is_multiple_of(32)
+                    || !out_f.is_multiple_of(4)
+                {
+                    return false;
+                }
+                let blocks = elems / 32;
+                (Some(elems / 2), blocks.checked_mul(2))
+            }
+            CachedWeightKind::PackedQ4_0 => {
+                if !in_f.is_multiple_of(32) {
+                    return false;
+                }
+                let blocks = elems / 32;
+                (Some(elems / 2), blocks.checked_mul(4))
             }
         };
         if exp_primary != Some(self.primary_len) || exp_secondary != Some(self.secondary_len) {
@@ -891,10 +941,10 @@ mod tests {
             &src,
             &cache,
             GpuQuantPolicy::HybridF16EncQ8Dec,
-            CAPS_ALL_F16,
+            CAPS_F16_PACKED | CAP_FIXED_PLANE,
         );
 
-        let mut builder = WeightCacheBuilder::create(target.clone(), 2).unwrap();
+        let mut builder = WeightCacheBuilder::create(target.clone(), 5).unwrap();
         let f16_bytes = vec![0xABu8; 64 * 32 * 2];
         let bias_bytes = vec![0x01u8; 64 * 4];
         builder
@@ -919,11 +969,46 @@ mod tests {
                 None,
             )
             .unwrap();
+        let q4_wt_qs = vec![0x5Au8; 32 * 64 / 2];
+        let q4_wt_scales = vec![0x3Cu8; 32 * 2 * 2];
+        builder
+            .push_slice(
+                CachedWeightKind::PackedQ4_0Wt,
+                32,
+                64,
+                &q4_wt_qs,
+                Some(&q4_wt_scales),
+                None,
+            )
+            .unwrap();
+        let f16_wt_bytes = vec![0xCDu8; 32 * 64 * 2];
+        builder
+            .push_slice(
+                CachedWeightKind::PackedF16Wt,
+                32,
+                64,
+                &f16_wt_bytes,
+                None,
+                None,
+            )
+            .unwrap();
+        let q4_row_qs = vec![0x37u8; 32 * 64 / 2];
+        let q4_row_scales = vec![0x3Eu8; 32 * 2 * 4];
+        builder
+            .push_slice(
+                CachedWeightKind::PackedQ4_0,
+                32,
+                64,
+                &q4_row_qs,
+                Some(&q4_row_scales),
+                None,
+            )
+            .unwrap();
         builder.finish().unwrap();
 
         // Warm hit succeeds with 256-byte aligned offsets and exact byte equality.
         let mapped = MappedWeightCache::open(&target).expect("cache should validate");
-        assert_eq!(mapped.entry_count(), 2);
+        assert_eq!(mapped.entry_count(), 5);
         let (e0, p0, s0, b0) = mapped.get(0).unwrap();
         assert_eq!(e0.kind, CachedWeightKind::PackedF16);
         assert_eq!(e0.primary_offset % CACHE_ALIGN, 0);
@@ -939,6 +1024,24 @@ mod tests {
         assert_eq!(p1, q8_qs.as_slice());
         assert_eq!(s1, Some(q8_scales.as_slice()));
         assert!(b1.is_none());
+
+        let (e2, p2, s2, b2) = mapped.get(2).unwrap();
+        assert_eq!(e2.kind, CachedWeightKind::PackedQ4_0Wt);
+        assert_eq!(p2, q4_wt_qs.as_slice());
+        assert_eq!(s2, Some(q4_wt_scales.as_slice()));
+        assert!(b2.is_none());
+
+        let (e3, p3, s3, b3) = mapped.get(3).unwrap();
+        assert_eq!(e3.kind, CachedWeightKind::PackedF16Wt);
+        assert_eq!(p3, f16_wt_bytes.as_slice());
+        assert!(s3.is_none());
+        assert!(b3.is_none());
+
+        let (e4, p4, s4, b4) = mapped.get(4).unwrap();
+        assert_eq!(e4.kind, CachedWeightKind::PackedQ4_0);
+        assert_eq!(p4, q4_row_qs.as_slice());
+        assert_eq!(s4, Some(q4_row_scales.as_slice()));
+        assert!(b4.is_none());
 
         let (p0_off, b0_off, s1_off) = (
             e0.primary_offset as usize,
@@ -971,14 +1074,30 @@ mod tests {
             bias_offset: 0,
             bias_len: 0,
         };
-        assert!(!bad_entry.validate_shape_and_bounds(512, 1024, GpuQuantPolicy::F16, CAPS_ALL_F16));
+        assert!(!bad_entry.validate_shape_and_bounds(
+            512,
+            1024,
+            GpuQuantPolicy::F16,
+            CAPS_F16_PACKED
+        ));
         let ok_entry = WeightCacheEntry {
             in_features: 8,
             primary_len: 128,
             ..bad_entry
         };
-        assert!(!ok_entry.validate_shape_and_bounds(512, 1024, GpuQuantPolicy::Bf16, CAPS_ALL_F16));
+        assert!(!ok_entry.validate_shape_and_bounds(
+            512,
+            1024,
+            GpuQuantPolicy::Bf16,
+            CAPS_F16_PACKED
+        ));
         assert!(!ok_entry.validate_shape_and_bounds(512, 1024, GpuQuantPolicy::F16, 0));
+        assert!(ok_entry.validate_shape_and_bounds(
+            512,
+            1024,
+            GpuQuantPolicy::F16,
+            CAPS_F16_PACKED
+        ));
 
         // Corruption inside header, entry table, primary weights, scales, and bias ALL rejected.
         let good = std::fs::read(&cache).unwrap();
@@ -1014,7 +1133,8 @@ mod tests {
         let src = dir.join("m.gguf");
         let cache = dir.join("m.gguf.wcache");
         std::fs::write(&src, vec![1u8; 64]).unwrap();
-        let target = WeightCacheTarget::with_path(&src, &cache, GpuQuantPolicy::F16, CAPS_ALL_F16);
+        let target =
+            WeightCacheTarget::with_path(&src, &cache, GpuQuantPolicy::F16, CAPS_F16_PACKED);
         let builder = WeightCacheBuilder::create(target, 2).unwrap();
         let tmp = builder.tmp_path.clone();
         assert!(tmp.exists());

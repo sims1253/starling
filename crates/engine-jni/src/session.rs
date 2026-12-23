@@ -433,6 +433,7 @@ impl EngineHandle {
             },
             punctuation,
             word_timestamps,
+            draft_text: None,
         };
         Ok(())
     }

@@ -312,11 +312,25 @@ impl<'a> EngineLease<'a> {
         language: Option<String>,
         cancel: &CancelToken,
     ) -> Result<String, String> {
+        self.transcribe_with_draft(pcm_16k, mode, language, None, cancel)
+    }
+
+    /// Transcribes `pcm_16k`, optionally passing a prior live-preview transcript as a
+    /// lossless speculative decoding draft (`AsrOptions::draft_text`).
+    pub fn transcribe_with_draft(
+        &self,
+        pcm_16k: &[f32],
+        mode: DictationMode,
+        language: Option<String>,
+        draft_text: Option<String>,
+        cancel: &CancelToken,
+    ) -> Result<String, String> {
         let opts = AsrOptions {
             language,
             mode: transcript_mode(mode),
             punctuation: true,
             word_timestamps: false,
+            draft_text,
         };
         self.provider
             .transcribe(pcm_16k, &opts, cancel)
@@ -382,8 +396,13 @@ mod tests {
                 TranscriptMode::Verbatim => "verbatim",
                 TranscriptMode::Clean => "clean",
             };
+            let draft_tag = opts
+                .draft_text
+                .as_deref()
+                .map(|d| format!(" draft={d}"))
+                .unwrap_or_default();
             Ok(Transcript {
-                text: format!("[{tag}] {}", self.reply),
+                text: format!("[{tag}{draft_tag}] {}", self.reply),
                 words: None,
             })
         }
@@ -429,6 +448,18 @@ mod tests {
             assert_eq!(
                 lease.transcribe(&[0.0; 1600], DictationMode::Clean, None, &cancel).unwrap(),
                 "[clean] hello world"
+            );
+            assert_eq!(
+                lease
+                    .transcribe_with_draft(
+                        &[0.0; 1600],
+                        DictationMode::Direct,
+                        None,
+                        Some("hello".to_string()),
+                        &cancel,
+                    )
+                    .unwrap(),
+                "[verbatim draft=hello] hello world"
             );
             // Lease held -> cannot evict.
             assert!(!worker.unload_if_idle());

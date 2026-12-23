@@ -362,4 +362,136 @@ impl Cohere2Tokenizer {
 
         (out, spans)
     }
+
+    /// SentencePiece BPE encoder (merge-by-lowest-token-ID) for lossless speculative drafting.
+    ///
+    /// Converts `text` into decoder token IDs (`' '` -> `'▁'` with a leading `'▁'`
+    /// matching [`Self::decode_with_spans`], applying lowest-ID BPE merges per word
+    /// piece and falling back to `<0xXX>` byte tokens). Because speculative verification
+    /// checks every token against greedy target logits, any rare subword difference
+    /// only affects draft acceptance rate — never output accuracy.
+    pub fn encode_for_draft(&self, text: &str) -> Vec<i32> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() || self.pieces.is_empty() {
+            return Vec::new();
+        }
+        let mut piece_to_id: HashMap<&str, i32> = HashMap::with_capacity(self.pieces.len());
+        let mut byte_tokens = [-1i32; 256];
+        let mut max_piece_bytes = 0usize;
+        for (id, p) in self.pieces.iter().enumerate() {
+            if p.is_empty() || (id < self.token_types.len() && self.token_types[id] == 3) {
+                continue;
+            }
+            if let Some(b) = parse_byte_token(p) {
+                if byte_tokens[b as usize] < 0 {
+                    byte_tokens[b as usize] = id as i32;
+                }
+                continue;
+            }
+            piece_to_id.entry(p.as_str()).or_insert(id as i32);
+            max_piece_bytes = max_piece_bytes.max(p.len());
+        }
+        if max_piece_bytes == 0 {
+            return Vec::new();
+        }
+
+        let mut ids = Vec::with_capacity(trimmed.len() / 3 + 4);
+        let mut syms: Vec<String> = Vec::with_capacity(32);
+        let mut merged_buf = String::with_capacity(64);
+
+        // Split on ASCII spaces so each word chunk starts with `'▁'` (O(word_len^2) BPE).
+        for word in trimmed.split(' ') {
+            if word.is_empty() {
+                // Consecutive spaces: emit standalone `'▁'` or space byte fallback.
+                if let Some(&id) = piece_to_id.get("\u{2581}") {
+                    ids.push(id);
+                } else if byte_tokens[b' ' as usize] >= 0 {
+                    ids.push(byte_tokens[b' ' as usize]);
+                }
+                continue;
+            }
+            syms.clear();
+            syms.push("\u{2581}".to_owned());
+            for ch in word.chars() {
+                let mut s = String::with_capacity(ch.len_utf8());
+                s.push(ch);
+                syms.push(s);
+            }
+            // Repeatedly merge the adjacent pair whose concatenation has the lowest token ID
+            // (matching SentencePiece BPE merge rank order in Cohere2 vocabularies).
+            loop {
+                let mut best_rank = i32::MAX;
+                let mut best_idx = usize::MAX;
+                for i in 0..syms.len().saturating_sub(1) {
+                    if syms[i].len() + syms[i + 1].len() > max_piece_bytes {
+                        continue;
+                    }
+                    merged_buf.clear();
+                    merged_buf.push_str(&syms[i]);
+                    merged_buf.push_str(&syms[i + 1]);
+                    if let Some(&tid) = piece_to_id.get(merged_buf.as_str())
+                        && tid < best_rank
+                    {
+                        best_rank = tid;
+                        best_idx = i;
+                    }
+                }
+                if best_idx == usize::MAX {
+                    break;
+                }
+                let right = syms.remove(best_idx + 1);
+                syms[best_idx].push_str(&right);
+            }
+            // Emit final BPE pieces; if any symbol is missing from `piece_to_id` (e.g. a
+            // synthetic vocab without intermediate single-char merges), apply greedy
+            // longest-match over the unmapped span before `<0xXX>` byte fallback.
+            let mut si = 0usize;
+            while si < syms.len() {
+                if let Some(&tid) = piece_to_id.get(syms[si].as_str()) {
+                    ids.push(tid);
+                    si += 1;
+                    continue;
+                }
+                let mut span = String::new();
+                while si < syms.len() && !piece_to_id.contains_key(syms[si].as_str()) {
+                    span.push_str(&syms[si]);
+                    si += 1;
+                }
+                let mut pos = 0usize;
+                let slen = span.len();
+                while pos < slen {
+                    let mut end = (pos + max_piece_bytes).min(slen);
+                    let mut matched = false;
+                    while end > pos {
+                        if span.is_char_boundary(end)
+                            && let Some(&tid) = piece_to_id.get(&span[pos..end])
+                        {
+                            ids.push(tid);
+                            pos = end;
+                            matched = true;
+                            break;
+                        }
+                        end -= 1;
+                    }
+                    if !matched {
+                        let ch = span[pos..].chars().next().unwrap();
+                        if ch == '\u{2581}' {
+                            if byte_tokens[b' ' as usize] >= 0 {
+                                ids.push(byte_tokens[b' ' as usize]);
+                            }
+                        } else {
+                            let mut buf = [0u8; 4];
+                            for &b in ch.encode_utf8(&mut buf).as_bytes() {
+                                if byte_tokens[b as usize] >= 0 {
+                                    ids.push(byte_tokens[b as usize]);
+                                }
+                            }
+                        }
+                        pos += ch.len_utf8();
+                    }
+                }
+            }
+        }
+        ids
+    }
 }

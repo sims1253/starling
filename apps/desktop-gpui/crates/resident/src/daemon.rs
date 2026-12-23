@@ -3402,10 +3402,12 @@ impl PreviewHandle {
                     else {
                         continue;
                     };
-                    if let Ok(text) = lease.transcribe(
+                    let preview_draft = (!last_text.trim().is_empty()).then(|| last_text.clone());
+                    if let Ok(text) = lease.transcribe_with_draft(
                         &pcm,
                         mode,
                         language.clone(),
+                        preview_draft,
                         &c_clone,
                     ) {
                         if c_clone.is_cancelled() || text.trim().is_empty() {
@@ -3774,10 +3776,15 @@ fn run_take_worker(
         }
     };
     let backend_name = lease.backend.clone();
-    let raw_text = match lease.transcribe(
+    let preview_draft = {
+        let st = deps.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        (!st.live_preview.trim().is_empty()).then(|| st.live_preview.clone())
+    };
+    let raw_text = match lease.transcribe_with_draft(
         &accumulated_16k,
         mode,
         language.clone(),
+        preview_draft,
         &cancel,
     ) {
         Ok(t) => t,

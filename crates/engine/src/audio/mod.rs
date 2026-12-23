@@ -168,53 +168,73 @@ impl MelFrontend {
         let valid_frames = valid_len.min(t_total);
         let mut out = vec![0.0f32; t_total * n_mels];
 
-        let mut fft_buf = vec![C64::default(); n_fft];
-        let mut power = vec![0.0f64; n_bins];
-        // Feature-major scratch buffer for cache-friendly CMVN across valid frames.
-        let mut feat_major = vec![0.0f64; n_mels * t_total];
-
-        for t in 0..valid_len {
-            let off = t * hop;
-            for k in 0..n_fft {
-                // Match mel.cpp rounding of windowed sample through f32 before rfft.
-                let w = (padded[off + k] * self.mel_window[k] as f64) as f32;
-                fft_buf[k] = C64::new(w as f64, 0.0);
-            }
-            self.fft.forward(&mut fft_buf);
-            for b in 0..n_bins {
-                let c = fft_buf[b];
-                let mag = (c.re * c.re + c.im * c.im).sqrt();
-                power[b] = mag * mag;
-            }
-            for m in 0..n_mels {
-                let fb_row = &self.mel_filters[m * n_bins..(m + 1) * n_bins];
-                let (first, end) = self.bands[m];
-                let mut acc = 0.0f64;
-                for b in first..end {
-                    acc += fb_row[b] as f64 * power[b];
+        // Parallel frame FFT + sparse mel filterbank (bit-exact to sequential order).
+        // Each frame writes `n_mels` contiguous f64 values; CMVN reduces per mel band.
+        use rayon::prelude::*;
+        let mut frame_mels = vec![0.0f64; valid_len * n_mels];
+        const FRAME_CHUNK: usize = 32;
+        frame_mels
+            .par_chunks_mut(FRAME_CHUNK * n_mels)
+            .enumerate()
+            .for_each(|(ci, dst_chunk)| {
+                let mut fft_buf = vec![C64::default(); n_fft];
+                let mut power = vec![0.0f64; n_bins];
+                let t_base = ci * FRAME_CHUNK;
+                for (lt, dst_row) in dst_chunk.chunks_exact_mut(n_mels).enumerate() {
+                    let off = (t_base + lt) * hop;
+                    for k in 0..n_fft {
+                        // Match mel.cpp rounding of windowed sample through f32 before rfft.
+                        let w = (padded[off + k] * self.mel_window[k] as f64) as f32;
+                        fft_buf[k] = C64::new(w as f64, 0.0);
+                    }
+                    self.fft.forward(&mut fft_buf);
+                    for b in 0..n_bins {
+                        let c = fft_buf[b];
+                        let mag = (c.re * c.re + c.im * c.im).sqrt();
+                        power[b] = mag * mag;
+                    }
+                    for (m, dst) in dst_row.iter_mut().enumerate() {
+                        let fb_row = &self.mel_filters[m * n_bins..(m + 1) * n_bins];
+                        let (first, end) = self.bands[m];
+                        let mut acc = 0.0f64;
+                        for b in first..end {
+                            acc += fb_row[b] as f64 * power[b];
+                        }
+                        *dst = (acc + log_guard).ln();
+                    }
                 }
-                feat_major[m * t_total + t] = (acc + log_guard).ln();
-            }
-        }
+            });
 
         if valid_frames > 1 {
             let n_f = valid_frames as f64;
             let nm1 = (valid_frames - 1) as f64;
-            for m in 0..n_mels {
-                let row = &feat_major[m * t_total..m * t_total + valid_frames];
-                let sum: f64 = row.iter().copied().sum();
-                let mean = sum / n_f;
-                let mut var_sum = 0.0f64;
-                for &v in row {
-                    let d = v - mean;
-                    var_sum += d * d;
-                }
-                let std_val = (var_sum / nm1).sqrt();
-                let inv = 1.0 / (std_val + NORM_EPS);
-                for t in 0..valid_frames {
-                    out[t * n_mels + m] = ((row[t] - mean) * inv) as f32;
-                }
-            }
+            // Compute per-band (mean, inv_std) in parallel, preserving exact sequential t-order sum.
+            let stats: Vec<(f64, f64)> = (0..n_mels)
+                .into_par_iter()
+                .map(|m| {
+                    let mut sum = 0.0f64;
+                    for t in 0..valid_frames {
+                        sum += frame_mels[t * n_mels + m];
+                    }
+                    let mean = sum / n_f;
+                    let mut var_sum = 0.0f64;
+                    for t in 0..valid_frames {
+                        let d = frame_mels[t * n_mels + m] - mean;
+                        var_sum += d * d;
+                    }
+                    let std_val = (var_sum / nm1).sqrt();
+                    (mean, 1.0 / (std_val + NORM_EPS))
+                })
+                .collect();
+            out[..valid_frames * n_mels]
+                .par_chunks_exact_mut(n_mels)
+                .zip(frame_mels[..valid_frames * n_mels].par_chunks_exact(n_mels))
+                .for_each(|(dst_row, src_row)| {
+                    for m in 0..n_mels {
+                        let (mean, inv) = stats[m];
+                        dst_row[m] = ((src_row[m] - mean) * inv) as f32;
+                    }
+                });
         }
 
         MelFeatures {

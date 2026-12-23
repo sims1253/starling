@@ -18,6 +18,15 @@ pub mod cubecl_kernels;
     feature = "rocm",
     feature = "cubecl-cpu"
 ))]
+pub mod gpu_cmma_gemm;
+#[cfg(any(
+    feature = "wgpu",
+    feature = "vulkan",
+    feature = "metal",
+    feature = "cuda",
+    feature = "rocm",
+    feature = "cubecl-cpu"
+))]
 pub mod gpu_fast_gemm;
 #[cfg(any(
     feature = "wgpu",
@@ -28,6 +37,15 @@ pub mod gpu_fast_gemm;
     feature = "cubecl-cpu"
 ))]
 pub mod gpu_session;
+#[cfg(any(
+    feature = "wgpu",
+    feature = "vulkan",
+    feature = "metal",
+    feature = "cuda",
+    feature = "rocm",
+    feature = "cubecl-cpu"
+))]
+pub mod gpu_wt_kernels;
 pub mod weight_cache;
 
 use crate::tensor::LinearWeight;
@@ -101,18 +119,24 @@ pub enum GpuQuantPolicy {
     /// Quantize both encoder and decoder `BF16` weights to packed `Q8_0` for minimum
     /// VRAM footprint (recommended for memory-constrained 2B deployments).
     AllQ8_0,
+    /// Hybrid 4-bit decoder policy: native `FP16` (or checkpoint-native `Q4_0`/`Q8_0`)
+    /// `W^T` weights for the compute-bound encoder + packed 4-bit `Q4_0` weights for
+    /// the memory-bandwidth-bound decoder (~1.8x lower decoder DRAM traffic vs `Q8_0`).
+    HybridF16EncQ4Dec,
 }
 
 impl GpuQuantPolicy {
-    /// Parses a user config / CLI / env value such as `"hybrid"`, `"f16"`, `"bf16"`, or `"q8_0"`.
+    /// Parses a user config / CLI / env value such as `"hybrid"`, `"hybrid-q4"`, `"f16"`,
+    /// `"bf16"`, or `"q8_0"`.
     pub fn parse(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "" | "auto" | "hybrid" | "f16-q8" => Ok(Self::HybridF16EncQ8Dec),
+            "hybrid-q4" | "f16-q4" | "q4-dec" | "q4" | "q4_0" => Ok(Self::HybridF16EncQ4Dec),
             "f16" | "fp16" => Ok(Self::F16),
             "bf16" | "no-f16" => Ok(Self::Bf16),
             "q8" | "q8_0" | "all-q8" | "int8" => Ok(Self::AllQ8_0),
             other => Err(EngineError::InvalidInput(format!(
-                "unknown GPU quantization policy {other:?} (expected hybrid|f16|bf16|q8_0)"
+                "unknown GPU quantization policy {other:?} (expected hybrid|hybrid-q4|f16|bf16|q8_0)"
             ))),
         }
     }

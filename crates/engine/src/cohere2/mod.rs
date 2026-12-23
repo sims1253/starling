@@ -1387,14 +1387,31 @@ impl Cohere2Model {
                 mel.valid_frames,
                 cancel,
             )?;
-            let (enc_proj_h, tapped) =
-                gpu.run_encoder_from_handle(sub_h, t_enc, valid_enc, &taps, cancel)?;
+            let ctc_head = do_ctc.then(|| {
+                let heads = self.alignment.as_ref().expect("alignment present");
+                (self.config.align.word_timestamp_layer, &heads.ctc)
+            });
+            let mut gpu_taps = Vec::with_capacity(1);
+            if do_boundary {
+                gpu_taps.push(self.config.align.word_boundary_layer);
+            }
+            let (enc_proj_h, tapped, gpu_ctc) = gpu.run_encoder_from_handle_with_ctc(
+                sub_h, t_enc, valid_enc, &gpu_taps, ctc_head, cancel,
+            )?;
             let proj = gpu.read_f32(enc_proj_h, t_enc * self.projector.out_features())?;
-            let (ctc_logits, boundary_logits) = if do_ctc || do_boundary {
-                self.run_alignment_heads(mel, t_enc, &tapped, do_ctc, do_boundary, cancel)?
+            let (cpu_ctc, boundary_logits) = if (do_ctc && gpu_ctc.is_none()) || do_boundary {
+                self.run_alignment_heads(
+                    mel,
+                    t_enc,
+                    &tapped,
+                    do_ctc && gpu_ctc.is_none(),
+                    do_boundary,
+                    cancel,
+                )?
             } else {
                 (None, None)
             };
+            let ctc_logits = gpu_ctc.or(cpu_ctc);
             return Ok((proj, t_enc, valid_enc, ctc_logits, boundary_logits));
         }
         let cpu = crate::backend::CpuSimdBackend::new();
@@ -1431,6 +1448,8 @@ impl Cohere2Model {
         want_ctc: bool,
         alignment_ok: bool,
         spec_max_k: Option<usize>,
+        draft_ids: &[i32],
+        draft_max_k: usize,
         profile: bool,
         mel_ms: f64,
         cancel: &CancelToken,
@@ -1441,7 +1460,31 @@ impl Cohere2Model {
         let enc_ms = tp.elapsed().as_secs_f64() * 1000.0;
         cancel.check()?;
         let tp = std::time::Instant::now();
-        let tokens = if let (Some(max_k), Some(ctc)) = (spec_max_k, ctc_logits.as_deref()) {
+        let tokens = if !draft_ids.is_empty() {
+            let mut drafter = CopyDrafter::with_overlap_defaults(draft_ids.to_vec(), draft_max_k);
+            let mut propose = |prefix: &[i32], cap: usize| drafter.propose(prefix, cap);
+            let mut spec = SpeculativeOptions {
+                max_draft: draft_max_k,
+                propose: &mut propose,
+            };
+            let (toks, stats) = self.decoder.decode_speculative(
+                self.backend.as_ref(),
+                &enc_proj,
+                t_enc,
+                valid_enc,
+                prompt_ids,
+                self.config.tokens.eos_id as i32,
+                &mut spec,
+                cancel,
+            )?;
+            if profile {
+                eprintln!(
+                    "  [PROFILE CPU DRAFT-SPEC] proposed={} accepted={} verify_steps={} single_steps={}",
+                    stats.proposed, stats.accepted, stats.verify_steps, stats.single_steps
+                );
+            }
+            toks
+        } else if let (Some(max_k), Some(ctc)) = (spec_max_k, ctc_logits.as_deref()) {
             let ctc_vocab = self
                 .alignment
                 .as_ref()
@@ -1557,7 +1600,18 @@ impl AsrProvider for Cohere2Model {
             } else {
                 None
             };
-        let want_ctc = alignment_ok || spec_max_k.is_some();
+        let draft_ids: Vec<i32> = options
+            .draft_text
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| self.tokenizer.encode_for_draft(s))
+            .unwrap_or_default();
+        let draft_max_k: usize = std::env::var("STARLING_COHERE2_DRAFT_K")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&k| (1..=15).contains(&k))
+            .unwrap_or(12);
+        let want_ctc = alignment_ok || (draft_ids.is_empty() && spec_max_k.is_some());
 
         let _profile = std::env::var("STARLING_PROFILE")
             .map(|v| {
@@ -1589,15 +1643,16 @@ impl AsrProvider for Cohere2Model {
                     feature = "cubecl-cpu"
                 ))]
                 if let Some(ref gpu) = self.gpu_session {
+                    let ctc_head = want_ctc.then(|| {
+                        let heads = self.alignment.as_ref().expect("alignment present");
+                        (self.config.align.word_timestamp_layer, &heads.ctc)
+                    });
                     let taps = if alignment_ok {
-                        vec![
-                            self.config.align.word_timestamp_layer,
-                            self.config.align.word_boundary_layer,
-                        ]
+                        vec![self.config.align.word_boundary_layer]
                     } else {
                         Vec::new()
                     };
-                    // Run ConvSubsampler -> Encoder -> Decoder 100% resident on GPU (zero CPU round-trip).
+                    // Run ConvSubsampler -> Encoder (+ optional GPU CTC) -> Decoder 100% resident on GPU.
                     let tp = std::time::Instant::now();
                     let (sub_h, t_enc, valid_enc) = gpu.run_subsampler_dev(
                         &mel.data,
@@ -1611,34 +1666,92 @@ impl AsrProvider for Cohere2Model {
                     }
                     let sub_ms = tp.elapsed().as_secs_f64() * 1000.0;
                     let tp = std::time::Instant::now();
-                    let (enc_proj_dev, tapped) =
-                        gpu.run_encoder_from_handle(sub_h, t_enc, valid_enc, &taps, cancel)?;
+                    let (enc_proj_dev, tapped, gpu_ctc) = gpu.run_encoder_from_handle_with_ctc(
+                        sub_h, t_enc, valid_enc, &taps, ctc_head, cancel,
+                    )?;
                     if _profile {
                         let _ = cubecl::future::block_on(gpu.client().sync());
                     }
                     let enc_ms = tp.elapsed().as_secs_f64() * 1000.0;
                     cancel.check()?;
                     let tp = std::time::Instant::now();
-                    let tokens = gpu.decode_greedy_dev(
-                        &enc_proj_dev,
-                        t_enc,
-                        valid_enc,
-                        &prompt_ids,
-                        self.config.tokens.eos_id as i32,
-                        cancel,
-                    )?;
+                    let (tokens, spec_stats) = if !draft_ids.is_empty() {
+                        let mut drafter =
+                            CopyDrafter::with_overlap_defaults(draft_ids.clone(), draft_max_k);
+                        let mut propose = |prefix: &[i32], cap: usize| drafter.propose(prefix, cap);
+                        let mut spec = SpeculativeOptions {
+                            max_draft: draft_max_k,
+                            propose: &mut propose,
+                        };
+                        let (toks, stats) = gpu.decode_speculative_dev(
+                            &enc_proj_dev,
+                            t_enc,
+                            valid_enc,
+                            &prompt_ids,
+                            self.config.tokens.eos_id as i32,
+                            &mut spec,
+                            cancel,
+                        )?;
+                        (toks, Some(stats))
+                    } else if let (Some(max_k), Some(ctc)) = (spec_max_k, gpu_ctc.as_deref()) {
+                        let ctc_vocab = self
+                            .alignment
+                            .as_ref()
+                            .map_or(self.config.align.vocab_size, |a| a.ctc.out_features());
+                        let argmax = ctc_argmax_ids_from_logits(ctc, valid_enc, ctc_vocab);
+                        let draft_src = collapse_ctc_to_decoder_ids(
+                            &argmax,
+                            self.config.align.blank_id as i32,
+                            &self.tokenizer.align_to_decoder,
+                        );
+                        let mut drafter = CopyDrafter::new(draft_src, max_k, 16);
+                        let mut propose = |prefix: &[i32], cap: usize| drafter.propose(prefix, cap);
+                        let mut spec = SpeculativeOptions {
+                            max_draft: max_k,
+                            propose: &mut propose,
+                        };
+                        let (toks, stats) = gpu.decode_speculative_dev(
+                            &enc_proj_dev,
+                            t_enc,
+                            valid_enc,
+                            &prompt_ids,
+                            self.config.tokens.eos_id as i32,
+                            &mut spec,
+                            cancel,
+                        )?;
+                        (toks, Some(stats))
+                    } else {
+                        let toks = gpu.decode_greedy_dev(
+                            &enc_proj_dev,
+                            t_enc,
+                            valid_enc,
+                            &prompt_ids,
+                            self.config.tokens.eos_id as i32,
+                            cancel,
+                        )?;
+                        (toks, None)
+                    };
                     let dec_ms = tp.elapsed().as_secs_f64() * 1000.0;
                     let tp = std::time::Instant::now();
                     let (ctc, bnd) = if alignment_ok {
-                        self.run_alignment_heads(&mel, t_enc, &tapped, true, true, cancel)?
+                        let (cpu_ctc, bnd) = self.run_alignment_heads(
+                            &mel,
+                            t_enc,
+                            &tapped,
+                            gpu_ctc.is_none(),
+                            true,
+                            cancel,
+                        )?;
+                        (gpu_ctc.or(cpu_ctc), bnd)
                     } else {
                         (None, None)
                     };
                     let aln_ms = tp.elapsed().as_secs_f64() * 1000.0;
                     if _profile {
-                        if spec_max_k.is_some() {
+                        if let Some(st) = spec_stats {
                             eprintln!(
-                                "  [PROFILE GPU] STARLING_COHERE2_SPECULATIVE is CPU-decoder only; resident GPU path uses greedy decode_greedy_dev"
+                                "  [PROFILE GPU SPEC] proposed={} accepted={} verify_steps={} single_steps={}",
+                                st.proposed, st.accepted, st.verify_steps, st.single_steps
                             );
                         }
                         eprintln!(
@@ -1654,6 +1767,8 @@ impl AsrProvider for Cohere2Model {
                         want_ctc,
                         alignment_ok,
                         spec_max_k,
+                        &draft_ids,
+                        draft_max_k,
                         _profile,
                         _mel_ms,
                         cancel,
@@ -1674,6 +1789,8 @@ impl AsrProvider for Cohere2Model {
                         want_ctc,
                         alignment_ok,
                         spec_max_k,
+                        &draft_ids,
+                        draft_max_k,
                         _profile,
                         _mel_ms,
                         cancel,
