@@ -117,9 +117,15 @@ export function exchange(path: string, signal: AbortSignal, command: Command, su
     header.writeUInt32BE(body.length)
     const socket = new Socket({ signal })
     let subscribed = false
-    const slow = ['reprocess_take', 'install_model', 'load_model', 'select_model', 'get_take_audio'].includes(
-      command.type,
-    )
+    const slow = [
+      'reprocess_take',
+      'install_model',
+      'load_model',
+      'select_model',
+      'get_take_audio',
+      'list_compute_devices',
+      'system_check',
+    ].includes(command.type)
     const timer = setTimeout(
       () => fail(new ResidentError('timeout', 'No receipt from starlingd.')),
       slow ? 120000 : 4500,

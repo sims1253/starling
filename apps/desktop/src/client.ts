@@ -132,9 +132,18 @@ export class Send extends Command.Service<Send>()('starling/Send', {
       return ({ intent }) =>
         Effect.tryPromise(() => service.send(intent)).pipe(
           Effect.timeout(
-            ['Register', 'ExportFolder', 'Catalog', 'Load', 'Reprocess', 'Retention', 'DeleteTake'].includes(
-              intent._tag,
-            )
+            [
+              'Register',
+              'ExportFolder',
+              'Catalog',
+              'Load',
+              'Reprocess',
+              'Retention',
+              'DeleteTake',
+              'ComputeDevices',
+              'Backend',
+              'Check',
+            ].includes(intent._tag)
               ? 300000
               : 5000,
           ),

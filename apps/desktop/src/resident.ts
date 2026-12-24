@@ -12,6 +12,7 @@ const empty: Resident = {
   report: null,
   models: [],
   devices: null,
+  computeDevices: null,
   history: [],
   offset: 0,
   total: 0,
@@ -23,6 +24,7 @@ const pageSize = 10
 const saved: Partial<Record<Command['type'], string>> = {
   set_hotkey: 'Shortcut updated.',
   set_input_device: 'Microphone updated. The next recording uses it.',
+  set_backend: 'Inference device updated. The next load or recording uses it.',
   set_audio_export_dir: 'Recording copies updated.',
   set_language: 'Language updated. The next recording uses it.',
   set_audio_retention: 'Recording cleanup updated.',
@@ -66,7 +68,12 @@ export const makeResident = Effect.fn(function* (
   }
   function status(s: Status, fresh = false) {
     const previous = current().status
-    if (previous && (previous.modelLoaded !== s.modelLoaded || previous.activeModelId !== s.activeModelId))
+    if (
+      previous &&
+      (previous.modelLoaded !== s.modelLoaded ||
+        previous.activeModelId !== s.activeModelId ||
+        previous.backendPreference !== s.backendPreference)
+    )
       refresh({ type: 'list_models' })
     // The last take's failure says nothing about a new one.
     const started = s.activeTake !== null && s.activeTake !== previous?.activeTake
@@ -129,6 +136,9 @@ export const makeResident = Effect.fn(function* (
         return ''
       case 'input_devices':
         project({ devices: reply.devices })
+        return ''
+      case 'compute_devices':
+        project({ computeDevices: reply.devices })
         return ''
       case 'reprocessed':
         refreshHistory()
@@ -246,6 +256,12 @@ export const makeResident = Effect.fn(function* (
               refreshHistory()
               refresh({ type: 'get_dictionary' })
               refresh({ type: 'list_models' })
+              // Older v1 starlingd daemons do not implement list_compute_devices;
+              // fall back to an empty discovered list (Auto + CPU options remain
+              // available) instead of surfacing a connection error on startup.
+              void request({ type: 'list_compute_devices' }).catch(() => {
+                if (!owner.signal.aborted) project({ computeDevices: [] })
+              })
             },
             event,
           },
@@ -332,6 +348,10 @@ export const makeResident = Effect.fn(function* (
         return { type: 'set_input_device', device: intent.device }
       case 'Microphones':
         return { type: 'list_input_devices' }
+      case 'Backend':
+        return { type: 'set_backend', backend: intent.backend }
+      case 'ComputeDevices':
+        return { type: 'list_compute_devices' }
       case 'ExportFolder':
         return { type: 'set_audio_export_dir', path: null }
       case 'Import': {

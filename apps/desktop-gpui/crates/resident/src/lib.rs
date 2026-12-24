@@ -32,8 +32,9 @@ pub mod vad;
 pub use client::ResidentClient;
 pub use daemon::{default_socket_path, DaemonConfig, ResidentDaemon};
 pub use protocol::{
-    CleanupTier, DaemonPhase, DaemonStatus, DictationMode, DictionaryEntryDto, HistoryTakeDto, InputDeviceDto,
-    ModelInfoDto, ModelInstallDto, ResidentCommand, ResidentEvent, ResidentReply, ResidentRequest,
-    ResidentResponse, StagedTarget, TakeVersionDto, MAX_FRAME_BYTES, PROTOCOL_VERSION,
+    CleanupTier, ComputeDeviceDto, DaemonPhase, DaemonStatus, DictationMode, DictionaryEntryDto,
+    HistoryTakeDto, InputDeviceDto, ModelInfoDto, ModelInstallDto, ResidentCommand, ResidentEvent,
+    ResidentReply, ResidentRequest, ResidentResponse, StagedTarget, TakeVersionDto,
+    MAX_FRAME_BYTES, PROTOCOL_VERSION,
 };
 pub use schema::export_contract_schema;

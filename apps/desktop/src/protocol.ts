@@ -79,6 +79,8 @@ export const Intent = S.TaggedUnion({
   DesktopHotkey: {},
   Microphone: { device: S.NullOr(S.String.check(S.isMaxLength(1024))) },
   Microphones: {},
+  Backend: { backend: short },
+  ComputeDevices: {},
   // Main opens the folder dialog, so the renderer never names a path.
   ExportFolder: { enabled: S.Boolean },
   Register: { modelId: short, directory: S.Boolean },

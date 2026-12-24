@@ -183,6 +183,20 @@ pub struct InputDeviceDto {
     pub label: String,
 }
 
+/// A compute device returned by `list_compute_devices`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputeDeviceDto {
+    /// Selector value for `set_backend` (e.g. `"cpu-simd"`, `"cubecl-wgpu:discrete:0"`).
+    pub id: String,
+    /// Human-readable device label.
+    pub label: String,
+    /// Concrete backend runtime (e.g. `"cubecl-wgpu"`, `"cpu-simd"`).
+    pub backend: String,
+    /// Device category (`"cpu"`, `"discrete_gpu"`, `"integrated_gpu"`, `"virtual_gpu"`, `"gpu"`).
+    pub kind: String,
+}
+
 /// One persisted version (Raw / Polish / Enhanced / re-process) of a take.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -265,6 +279,10 @@ pub struct DaemonStatus {
     /// Whether the active ASR model is currently resident in memory.
     #[serde(default)]
     pub model_loaded: bool,
+    /// User-configured compute backend or device preference (`"auto"`, `"cpu-simd"`,
+    /// `"cubecl-wgpu"`, `"cubecl-wgpu:discrete:0"`, etc.).
+    #[serde(default = "default_auto")]
+    pub backend_preference: String,
     /// Active compute backend (`"cubecl-wgpu"`, `"cubecl-vulkan"`, `"cubecl-metal"`,
     /// `"cubecl-cuda"`, `"cubecl-rocm"`, `"cpu-simd"`, or `"unloaded"`).
     #[serde(default = "default_unloaded")]
@@ -305,6 +323,10 @@ fn default_unloaded() -> String {
     "unloaded".to_string()
 }
 
+fn default_auto() -> String {
+    "auto".to_string()
+}
+
 fn default_vad_backend() -> String {
     "disabled".to_string()
 }
@@ -341,6 +363,10 @@ pub enum ResidentCommand {
     SetDictionary { entries: Vec<DictionaryEntryDto> },
     ListModels,
     SelectModel { model_id: String, backend: Option<String> },
+    /// Sets the compute backend or specific device (`"auto"`, `"cpu-simd"`, `"cubecl-wgpu:discrete:0"`, etc.).
+    SetBackend { backend: String },
+    /// Lists selectable inference devices (discovered GPUs + CPU SIMD).
+    ListComputeDevices,
     /// Registers a local checkpoint, or without `source_path` downloads the
     /// pinned one in the background and reports through `model_status`.
     InstallModel { model_id: String, source_path: Option<String> },
@@ -568,6 +594,9 @@ pub enum ResidentReply {
     },
     InputDevices {
         devices: Vec<InputDeviceDto>,
+    },
+    ComputeDevices {
+        devices: Vec<ComputeDeviceDto>,
     },
     Models {
         models: Vec<ModelInfoDto>,

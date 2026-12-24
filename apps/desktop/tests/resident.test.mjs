@@ -148,6 +148,13 @@ test(
       await page.getByLabel('Record from').selectOption({ label: 'System default' })
       await wait('Microphone updated. The next recording uses it.')
       assert.equal(status().inputDevice, null)
+      await page.getByLabel('Run inference on').selectOption('cpu-simd')
+      await wait('Inference device updated. The next load or recording uses it.')
+      assert.equal(status().backendPreference, 'cpu-simd')
+      cli('backend', 'auto')
+      await page.waitForFunction(
+        async () => (await window.starling.snapshot()).resident.status.backendPreference === 'auto',
+      )
       await app.evaluate(({ dialog }, dir) => {
         dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [dir] })
       }, dir)

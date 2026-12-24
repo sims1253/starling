@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use starling_engine::backend::{create_backend, default_backend};
+use starling_engine::backend::{create_backend_for_device, default_backend};
 use starling_engine::cohere2::Cohere2Model;
 use starling_engine::{AsrOptions, AsrProvider, BackendKind, CancelToken, ComputeBackend, TranscriptMode};
 
@@ -44,26 +44,30 @@ pub trait AsrLoader: Send + Sync {
 pub struct CubeclAsrLoader;
 
 impl CubeclAsrLoader {
-    fn resolve_backend(pref: BackendPreference) -> Result<(Arc<dyn ComputeBackend>, String), String> {
-        if let Some(requested) = pref.to_backend_kind() {
-            if requested != BackendKind::CpuSimd {
-                // Probe explicit GPU backends in the isolated child process first so a
-                // flaky driver cannot crash or wedge `starlingd`.
-                let probe = crate::gpu_probe::probe_gpu_cached(pref);
-                if !probe.available {
-                    let detail = probe
-                        .error
-                        .unwrap_or_else(|| "adapter unavailable".to_string());
-                    return Err(format!(
-                        "requested backend {} failed isolated probe: {detail}",
-                        backend_kind_str(requested)
-                    ));
-                }
+    fn resolve_backend(pref: &BackendPreference) -> Result<(Arc<dyn ComputeBackend>, String), String> {
+        if pref.is_cpu() {
+            let b: Arc<dyn ComputeBackend> =
+                Arc::new(starling_engine::backend::CpuSimdBackend::new());
+            let name = b.device_name().to_string();
+            return Ok((b, name));
+        }
+        if !pref.is_auto() {
+            // Probe explicit GPU backends/devices in the isolated child process first
+            // so a flaky driver cannot crash or wedge `starlingd`.
+            let probe = crate::gpu_probe::probe_gpu_cached(pref);
+            if !probe.available {
+                let detail = probe
+                    .error
+                    .unwrap_or_else(|| "adapter unavailable".to_string());
+                return Err(format!(
+                    "requested backend {} failed isolated probe: {detail}",
+                    pref.as_str()
+                ));
             }
-            let b = create_backend(requested).map_err(|err| {
+            let b = create_backend_for_device(pref.as_str()).map_err(|err| {
                 format!(
                     "requested backend {} is unavailable: {err}",
-                    backend_kind_str(requested)
+                    pref.as_str()
                 )
             })?;
             let name = b.device_name().to_string();
@@ -95,7 +99,7 @@ impl AsrLoader for CubeclAsrLoader {
         path: &Path,
         backend_pref: BackendPreference,
     ) -> Result<LoadedAsr, String> {
-        let (backend, device_name) = Self::resolve_backend(backend_pref)?;
+        let (backend, device_name) = Self::resolve_backend(&backend_pref)?;
         let backend_kind = backend.kind();
         let model = if path.is_dir() {
             Cohere2Model::load_hf_snapshot(path, Some(backend))
@@ -178,11 +182,11 @@ impl EngineWorker {
         &self,
         model_id: &str,
         path: &Path,
-        backend_pref: BackendPreference,
+        backend_pref: &BackendPreference,
     ) -> Option<EngineLease<'_>> {
         let mut guard = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
         let s = guard.as_mut()?;
-        if s.loaded.model_id == model_id && s.path == path && s.backend_pref == backend_pref {
+        if s.loaded.model_id == model_id && s.path == path && &s.backend_pref == backend_pref {
             s.in_flight += 1;
             s.last_used = Instant::now();
             return Some(EngineLease {
@@ -205,17 +209,17 @@ impl EngineWorker {
         path: &Path,
         backend_pref: BackendPreference,
     ) -> Result<EngineLease<'_>, String> {
-        if let Some(lease) = self.try_acquire_loaded(model_id, path, backend_pref) {
+        if let Some(lease) = self.try_acquire_loaded(model_id, path, &backend_pref) {
             return Ok(lease);
         }
 
         // Serialize cold loads and double-check slot after acquiring `load_mu`.
         let _load_guard = self.load_mu.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(lease) = self.try_acquire_loaded(model_id, path, backend_pref) {
+        if let Some(lease) = self.try_acquire_loaded(model_id, path, &backend_pref) {
             return Ok(lease);
         }
 
-        let loaded = self.loader.load(model_id, path, backend_pref)?;
+        let loaded = self.loader.load(model_id, path, backend_pref.clone())?;
         let provider = Arc::clone(&loaded.provider);
         let backend = backend_kind_str(loaded.backend_kind).to_string();
         let device = loaded.device_name.clone();
