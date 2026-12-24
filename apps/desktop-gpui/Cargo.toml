@@ -2,8 +2,6 @@
 members = [
     "crates/dictation",
     "crates/processing",
-    "crates/runtime",
-    "crates/host",
     "crates/insertion",
     "crates/platform",
     "crates/pill",

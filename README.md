@@ -12,11 +12,8 @@ fallback. It runs **Cohere Transcribe 2.0-nano** (450M), **Cohere Transcribe
 resident Rust daemon (`starlingd`) with a native floating pill and an on-demand
 Electron + Effect UI ([`apps/desktop/`](apps/desktop/)). Android runs the same
 pure-Rust engine on device through [`crates/engine-jni/`](crates/engine-jni/).
-
-The repository also maintains the standalone C++/GGML HTTP server
-(`starling-serve`) and a standalone iOS recorder (`apps/ios`). See
-[architecture and platform status](docs/monorepo.md) for what each target runs
-today.
+See [architecture and platform status](docs/monorepo.md) for what each target
+runs today.
 
 <br clear="right">
 
@@ -57,49 +54,7 @@ for downloads and setup steps.
   `libstarling_jni.so` engine and Cohere Transcribe 2.0-nano. Audio stays on
   the phone.
 - **iOS** ([`apps/ios/`](apps/ios/README.md)): standalone SwiftUI recorder that
-  connects to a `starling-serve` endpoint over HTTP and WebSocket.
-
-## Standalone native server (`starling-serve`)
-
-If you want an OpenAI-compatible HTTP and WebSocket server without building
-from source, download a `starling-serve-<platform>-<backend>` archive from
-[GitHub releases](https://github.com/sims1253/starling/releases). On Linux with
-the CPU build:
-
-```bash
-tar xzf starling-serve-linux-cpu.tar.gz
-sha256sum -c starling-serve-linux-cpu.sha256
-./starling-serve-linux-cpu --model cohere2 --gguf /path/to/model.gguf --port 8181
-```
-
-Each archive includes `RUNTIME.md` ([`docs/release-runtime.md`](docs/release-runtime.md))
-listing the drivers and system libraries that build requires.
-
-To build `starling-serve` from source (CMake, C++17 compiler, Git, Bash):
-
-```bash
-git submodule update --init --recursive
-cmake -B build -DSTARLING_SERVE=ON
-cmake --build build -j --target starling-serve
-./build/starling-serve --model cohere2 --gguf /path/to/model.gguf --port 8181
-```
-
-Send a 16 kHz WAV file to the OpenAI-compatible endpoint:
-
-```bash
-curl http://127.0.0.1:8181/v1/audio/transcriptions \
-  -F model=cohere2 -F file=@recording.wav
-```
-
-`POST /v1/audio/transcriptions` accepts 16 kHz WAV and returns `{"text":"…"}`.
-`GET /v1/models` returns the loaded model, and live dictation uses `WS /stream`.
-Read the [API contract](docs/api.md) before connecting a third-party client.
-
-## Dictation guarantees
-
-Recognition stores raw text. Apps keep audio on disk so failed runs can be
-retried without losing recordings. Vocabulary hints and cleanup tiers stay
-separate from the raw transcript and never silently overwrite it.
+  connects to an OpenAI-compatible transcription endpoint over HTTP/WebSocket.
 
 ## Workspace
 
@@ -111,24 +66,11 @@ separate from the raw transcript and never silently overwrite it.
 | Resident daemon (`starlingd`), floating pill, and desktop Rust core crates | [`apps/desktop-gpui/`](apps/desktop-gpui/README.md) |
 | Android recorder and voice keyboard | [`apps/mobile/`](apps/mobile/) |
 | iOS recorder | [`apps/ios/`](apps/ios/) |
-| Native C++/GGML server and engine source | [`backends/native/`](backends/native/) · `cpp/` |
-| Quant recipes, catalog, and artifact checks | [`quants/`](quants/) |
 | Shared IPC, HTTP, and behavior contracts | [`packages/contracts/`](packages/contracts/) |
-| Python converters, golden capture, parity and server tests | [`scripts/`](scripts/) · [`tests/`](tests/) · [`tools/starling_ggml.py`](tools/starling_ggml.py) |
-
-The root `pyproject.toml` holds the Python dev and conversion tools (`uv run
-pytest tests -q` runs the CPU test suite; `uv run --group convert ...` runs the
-GGUF converters). The retired Python/CUDA research backend lives at the git tag
-`python-research-final`.
+| Conversion, licensing, and nightly release scripts | [`scripts/`](scripts/) · [`tests/`](tests/) |
 
 ## Documentation
 
 [Architecture and platform status](docs/monorepo.md) · [Models](docs/models.md) ·
-[API](docs/api.md) · [Native serving](docs/native-serving.md) ·
-[Runtime prerequisites](docs/release-runtime.md) ·
-[Nightly builds](docs/experimental-releases.md) ·
-[Quantization tools](quants/README.md) · [Quantization notes](docs/quantization.md) ·
-[Benchmarks](docs/benchmarks.md) · [GGML engine notes](docs/ggml-engine.md) ·
-[Fast Vulkan engines](docs/fast-engine.md) ·
-[Coding-agent dictation (MCP)](docs/mcp-dictation.md) ·
+[API](docs/api.md) · [Nightly builds](docs/experimental-releases.md) ·
 [Dependency policy](docs/dependency-policy.md) · [Glossary](GLOSSARY.md)

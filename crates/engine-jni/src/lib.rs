@@ -12,9 +12,9 @@ pub mod session;
 
 use jni::JNIEnv;
 use jni::objects::{JClass, JFloatArray, JObject, JString, ReleaseMode};
-use jni::sys::{JNI_FALSE, jboolean, jfloat, jint, jlong, jstring};
-use session::{ABI_VERSION, CANCELLED_ERROR, EngineHandle, VadHandle};
-use starling_engine::{AsrOptions, CancelToken, TranscriptMode};
+use jni::sys::{jint, jlong, jstring};
+use session::{ABI_VERSION, CANCELLED_ERROR, EngineHandle};
+use starling_engine::CancelToken;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -28,15 +28,8 @@ const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(25);
 static NEXT_ENGINE_HANDLE: AtomicI64 = AtomicI64::new(1);
 static ENGINE_HANDLES: OnceLock<Mutex<HashMap<jlong, Arc<EngineHandle>>>> = OnceLock::new();
 
-static NEXT_VAD_HANDLE: AtomicI64 = AtomicI64::new(1);
-static VAD_HANDLES: OnceLock<Mutex<HashMap<jlong, Arc<VadHandle>>>> = OnceLock::new();
-
 fn engine_table() -> &'static Mutex<HashMap<jlong, Arc<EngineHandle>>> {
     ENGINE_HANDLES.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn vad_table() -> &'static Mutex<HashMap<jlong, Arc<VadHandle>>> {
-    VAD_HANDLES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn insert_engine(handle: EngineHandle) -> jlong {
@@ -59,28 +52,6 @@ fn remove_engine(id: jlong) -> Option<Arc<EngineHandle>> {
         return None;
     }
     engine_table().lock().ok()?.remove(&id)
-}
-
-fn insert_vad(handle: VadHandle) -> jlong {
-    let id = NEXT_VAD_HANDLE.fetch_add(1, Ordering::Relaxed);
-    if let Ok(mut map) = vad_table().lock() {
-        map.insert(id, Arc::new(handle));
-    }
-    id
-}
-
-fn get_vad(id: jlong) -> Option<Arc<VadHandle>> {
-    if id <= 0 {
-        return None;
-    }
-    vad_table().lock().ok()?.get(&id).cloned()
-}
-
-fn remove_vad(id: jlong) -> Option<Arc<VadHandle>> {
-    if id <= 0 {
-        return None;
-    }
-    vad_table().lock().ok()?.remove(&id)
 }
 
 thread_local! {
@@ -339,9 +310,7 @@ fn transcribe_impl(
     handle: jlong,
     samples: &JFloatArray<'_>,
     sample_rate: jint,
-    options_override: Option<AsrOptions>,
     cancel_obj: Option<&JObject<'_>>,
-    json_output: bool,
 ) -> jstring {
     clear_thread_error();
     let Some(engine) = get_engine(handle) else {
@@ -352,18 +321,12 @@ fn transcribe_impl(
     let result = with_float_slice(env, samples, |pcm| {
         let token = CancelToken::new();
         run_with_prepared_cancel(prepared_cancel, token, |tok| {
-            engine.transcribe(pcm, sample_rate, options_override, tok.clone())
+            engine.transcribe(pcm, sample_rate, None, tok.clone())
         })
     });
     match result {
-        Ok(Ok(out)) => {
-            let text_res = if json_output {
-                serde_json::to_string(&out)
-                    .map_err(|e| format!("failed to serialize transcript JSON: {e}"))
-                    .and_then(|s| to_jstring(env, &s))
-            } else {
-                to_jstring(env, &out.text)
-            };
+        Ok(Ok(text)) => {
+            let text_res = to_jstring(env, &text);
             match text_res {
                 Ok(js) => {
                     engine.clear_last_error();
@@ -433,7 +396,7 @@ pub extern "system" fn Java_dev_starling_mobile_engine_StarlingNative_transcribe
     sample_rate: jint,
 ) -> jstring {
     catch_jni(std::ptr::null_mut(), || {
-        transcribe_impl(&mut env, handle, &samples, sample_rate, None, None, false)
+        transcribe_impl(&mut env, handle, &samples, sample_rate, None)
     })
 }
 
@@ -447,129 +410,8 @@ pub extern "system" fn Java_dev_starling_mobile_engine_StarlingNative_transcribe
     cancel: JObject<'_>,
 ) -> jstring {
     catch_jni(std::ptr::null_mut(), || {
-        transcribe_impl(
-            &mut env,
-            handle,
-            &samples,
-            sample_rate,
-            None,
-            Some(&cancel),
-            false,
-        )
+        transcribe_impl(&mut env, handle, &samples, sample_rate, Some(&cancel))
     })
-}
-
-#[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
-pub extern "system" fn Java_dev_starling_mobile_engine_StarlingNative_transcribeWithOptions(
-    mut env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-    samples: JFloatArray<'_>,
-    sample_rate: jint,
-    language: JString<'_>,
-    clean_mode: jboolean,
-    punctuation: jboolean,
-    word_timestamps: jboolean,
-    cancel: JObject<'_>,
-) -> jstring {
-    catch_jni(std::ptr::null_mut(), || {
-        clear_thread_error();
-        let lang = if language.is_null() {
-            None
-        } else {
-            match read_jstring(&mut env, &language) {
-                Ok(s) => {
-                    let trimmed = s.trim();
-                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
-                }
-                Err(e) => {
-                    if let Some(engine) = get_engine(handle) {
-                        engine.set_last_error(e);
-                    } else {
-                        set_thread_error(e);
-                    }
-                    return std::ptr::null_mut();
-                }
-            }
-        };
-        let opts = AsrOptions {
-            language: lang,
-            mode: if clean_mode != JNI_FALSE {
-                TranscriptMode::Clean
-            } else {
-                TranscriptMode::Verbatim
-            },
-            punctuation: punctuation != JNI_FALSE,
-            word_timestamps: word_timestamps != JNI_FALSE,
-            draft_text: None,
-        };
-        let cancel_opt = if cancel.is_null() {
-            None
-        } else {
-            Some(&cancel)
-        };
-        transcribe_impl(
-            &mut env,
-            handle,
-            &samples,
-            sample_rate,
-            Some(opts),
-            cancel_opt,
-            true,
-        )
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_starling_mobile_engine_StarlingNative_cancel(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-) {
-    catch_jni((), || {
-        if let Some(engine) = get_engine(handle) {
-            engine.cancel_active();
-        }
-    });
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_starling_mobile_engine_StarlingNative_setDecodeOptions(
-    mut env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-    language: JString<'_>,
-    clean_mode: jboolean,
-    punctuation: jboolean,
-    word_timestamps: jboolean,
-) {
-    catch_jni((), || {
-        clear_thread_error();
-        let Some(engine) = get_engine(handle) else {
-            set_thread_error("invalid engine handle");
-            return;
-        };
-        let lang = if language.is_null() {
-            None
-        } else {
-            match read_jstring(&mut env, &language) {
-                Ok(s) => Some(s),
-                Err(e) => {
-                    engine.set_last_error(e);
-                    return;
-                }
-            }
-        };
-        if let Err(e) = engine.set_decode_options(
-            lang,
-            clean_mode != JNI_FALSE,
-            punctuation != JNI_FALSE,
-            word_timestamps != JNI_FALSE,
-        ) {
-            engine.set_last_error(e);
-        }
-    });
 }
 
 #[unsafe(no_mangle)]
@@ -584,39 +426,6 @@ pub extern "system" fn Java_dev_starling_mobile_engine_StarlingNative_describe(
         };
         to_jstring(&mut env, &engine.describe()).unwrap_or(std::ptr::null_mut())
     })
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_starling_mobile_engine_StarlingNative_telemetryJson(
-    mut env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-) -> jstring {
-    catch_jni(std::ptr::null_mut(), || {
-        let Some(engine) = get_engine(handle) else {
-            return std::ptr::null_mut();
-        };
-        match engine
-            .telemetry_json()
-            .and_then(|json| to_jstring(&mut env, &json))
-        {
-            Ok(s) => s,
-            Err(e) => {
-                engine.set_last_error(e);
-                std::ptr::null_mut()
-            }
-        }
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_starling_mobile_engine_StarlingNative_recommendedMemoryBytes(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    model_bytes: jlong,
-    kind: jint,
-) -> jlong {
-    session::recommended_memory_bytes(model_bytes, kind)
 }
 
 #[unsafe(no_mangle)]
@@ -650,76 +459,4 @@ pub extern "system" fn Java_dev_starling_mobile_engine_StarlingNative_lastError(
             None => std::ptr::null_mut(),
         }
     })
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_starling_mobile_engine_StarlingNative_vadLoad(
-    mut env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    weights_path: JString<'_>,
-) -> jlong {
-    catch_jni(0, || {
-        clear_thread_error();
-        let path_str = match read_jstring(&mut env, &weights_path) {
-            Ok(s) => s,
-            Err(e) => {
-                set_thread_error(e);
-                return 0;
-            }
-        };
-        match VadHandle::load(&PathBuf::from(path_str)) {
-            Ok(vad) => insert_vad(vad),
-            Err(e) => {
-                set_thread_error(e);
-                0
-            }
-        }
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_starling_mobile_engine_StarlingNative_vadProcessWindow(
-    mut env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-    samples: JFloatArray<'_>,
-) -> jfloat {
-    catch_jni(-1.0, || {
-        clear_thread_error();
-        let Some(vad) = get_vad(handle) else {
-            set_thread_error("invalid VAD handle");
-            return -1.0;
-        };
-        match with_float_slice(&mut env, &samples, |pcm| vad.process_window(pcm)) {
-            Ok(Ok(prob)) => prob,
-            Ok(Err(e)) | Err(e) => {
-                set_thread_error(e);
-                -1.0
-            }
-        }
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_starling_mobile_engine_StarlingNative_vadReset(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-) {
-    catch_jni((), || {
-        if let Some(vad) = get_vad(handle) {
-            vad.reset();
-        }
-    });
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_starling_mobile_engine_StarlingNative_vadFree(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-) {
-    catch_jni((), || {
-        drop(remove_vad(handle));
-    });
 }

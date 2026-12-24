@@ -42,8 +42,8 @@ use starling_platform::{
     DesktopShortcut, GlobalHotkeyListener, ListenerEvent, NativeAnnouncer, Shortcut, ShortcutFacts, SystemClipboard, ThrottledAnnouncer, Verdict,
 };
 use starling_processing::CancelToken as ProcessingCancelToken;
-use starling_runtime_host::auth::default_policy;
-use starling_runtime_host::platform::{self, Probe, TransportConn, TransportListener};
+use crate::auth::default_policy;
+use crate::platform::{self, Probe, TransportConn, TransportListener};
 
 use crate::capture::{to_16k_mono, ActiveCapture, CaptureFactory, CpalCaptureFactory};
 use crate::cleanup::{run_cleanup, CleanupConfig};

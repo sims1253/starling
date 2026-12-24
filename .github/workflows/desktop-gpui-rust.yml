@@ -11,12 +11,6 @@ on:
       - 'LICENSE'
       - 'packages/contracts/**'
       - 'tests/fixtures/**'
-      - 'cpp/**'
-      - 'backends/native/**'
-      - 'third_party/**'
-      - 'CMakeLists.txt'
-      - 'CMakePresets.json'
-      - 'scripts/apply_ggml_patches.sh'
       - '.github/workflows/desktop-gpui-rust.yml'
       - 'crates/engine/**'
   push:
@@ -40,8 +34,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          # ggml, for the contract fixture below.
-          submodules: recursive
       - name: Install system libs for cpal, wayland, and D-Bus tests
         # dbus-daemon: the GlobalShortcuts portal tests (#221) run the
         # worker against a scripted portal on a private bus, and skip
@@ -60,46 +52,21 @@ jobs:
         with:
           workspaces: apps/desktop-gpui
           save-if: ${{ github.ref == 'refs/heads/master' }}
-      - name: Build the engine contract fixture
-        # The engine lifecycle tests (crates/dictation/tests/engine_*.rs)
-        # drive real sidecars through this deterministic server; the same
-        # target apps.yml builds for the Python contract tests.
-        run: |
-          cmake --preset native-cpu
-          cmake --build build/native-cpu --target starling-serve-contract-fixture -j2
       - name: Generate the third-party notices
         # Fails on a dependency whose license has no text to ship.
         run: python3 scripts/licenses/notices.py
       - name: Test the desktop-gpui workspace
         working-directory: apps/desktop-gpui
-        env:
-          STARLING_CONTRACT_BIN: ${{ github.workspace }}/build/native-cpu/starling-serve-contract-fixture
-          # A missing fixture fails the lifecycle tests instead of letting
-          # them skip and pass vacuously.
-          STARLING_REQUIRE_CONTRACT_FIXTURE: "1"
         run: cargo test --locked --workspace
 
-  # The service host's Windows named-pipe transport and the storage-v2
-  # lease's Windows lock are cfg(windows) — the ubuntu job never compiles
-  # them. Run them for real on a native MSVC runner: the host's portable
-  # suites (IPC conformance, limits, renderer-kill, ownership with the
-  # real binary, adapters) over the named pipe, and the storage-v2
-  # lease/ownership tests over LockFileEx (#220 — their first Windows
-  # run found heap corruption, a pipe I/O deadlock and a lease any
-  # second host could break, none visible to `cargo check`). The
-  # engine suite's fixture-backed tests drive the real starling-serve
-  # contract fixture, built here with MSVC like the ubuntu job builds
-  # it with gcc.
   windows-test:
-    name: cargo test starling-runtime-host (windows)
+    name: cargo test desktop crates (windows)
     runs-on: windows-2025
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          # ggml, for the contract fixture below.
-          submodules: recursive
       - name: Install the pinned toolchain
         # The bare install reads apps/desktop-gpui/rust-toolchain.toml.
         working-directory: apps/desktop-gpui
@@ -109,22 +76,9 @@ jobs:
         with:
           workspaces: apps/desktop-gpui
           save-if: ${{ github.ref == 'refs/heads/master' }}
-      # One command per step: PowerShell only reports the last native
-      # command's exit code, so a combined script could mask a failure.
-      # The runner's default generator is Visual Studio (multi-config),
-      # so the fixture lands in the Release\ subdirectory.
-      - name: Configure the engine contract fixture
-        run: cmake -S . -B build/native-cpu -A x64
-      - name: Build the engine contract fixture
-        run: cmake --build build/native-cpu --config Release --target starling-serve-contract-fixture
-      - name: Test the host crate over the named pipe
+      - name: Test the resident named-pipe transport
         working-directory: apps/desktop-gpui
-        env:
-          STARLING_CONTRACT_BIN: ${{ github.workspace }}\build\native-cpu\Release\starling-serve-contract-fixture.exe
-          # A missing fixture fails the engine tests instead of letting
-          # them skip and pass vacuously.
-          STARLING_REQUIRE_CONTRACT_FIXTURE: "1"
-        run: cargo test --locked -p starling-runtime-host
+        run: cargo test --locked -p starling-resident --lib platform
       - name: Test the storage-v2 lease
         working-directory: apps/desktop-gpui
         run: cargo test --locked -p starling-dictation --lib store_v2
@@ -156,5 +110,5 @@ jobs:
         # Peer credentials, accepted sockets and path limits differ from Linux.
         working-directory: apps/desktop-gpui
         run: |
-          cargo test --locked -p starling-runtime-host --lib platform
+          cargo test --locked -p starling-resident --lib platform
           cargo test --locked -p starling-resident --test ipc_roundtrip

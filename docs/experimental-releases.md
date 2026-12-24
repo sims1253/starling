@@ -75,15 +75,8 @@ for details.
 
 `starling-ios-simulator.zip` contains an unsigned Simulator build of the
 standalone SwiftUI recorder (`apps/ios/`). A physical-device IPA requires Apple
-signing and provisioning. The iOS recorder connects to a standalone
-`starling-serve` server over HTTP/WebSocket.
-
-## Standalone server (`starling-serve`)
-
-Tagged releases publish standalone `starling-serve-<platform>-<backend>`
-archives (CPU, Vulkan, CUDA, ROCm, Metal). See [`docs/native-serving.md`](native-serving.md)
-and [`docs/release-runtime.md`](release-runtime.md) for downloads and driver
-prerequisites.
+signing and provisioning. The iOS recorder connects to an OpenAI-compatible
+transcription server over HTTP/WebSocket (see [`docs/api.md`](api.md)).
 
 ## Bug reports
 

@@ -22,7 +22,7 @@ use starling_resident::{
     ResidentDaemon, ResidentEvent, ResidentReply, ResidentRequest, ResidentResponse, StagedTarget,
     PROTOCOL_VERSION,
 };
-use starling_runtime_host::platform;
+use starling_resident::platform;
 
 struct StubAsr {
     calls: Arc<AtomicUsize>,

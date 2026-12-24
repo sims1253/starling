@@ -4,7 +4,7 @@ package dev.starling.mobile.engine
  * JNI surface of libstarling_jni, the pure-Rust starling-engine bridge
  * (`crates/engine-jni`). Handles are heap-allocated engine sessions; [load]
  * returns 0 on failure and [lastError] then carries the reason. Calls are
- * serialized inside the engine, while [cancel] is safe from any thread.
+ * serialized inside the engine.
  */
 object StarlingNative {
     /** ABI the JNI library is built against; refused on mismatch. */
@@ -28,7 +28,7 @@ object StarlingNative {
 
     /**
      * Polled from a background watcher thread every 25 ms during
-     * [transcribeCancellable] / [transcribeWithOptions]. Implementations must
+     * [transcribeCancellable]. Implementations must
      * be thread-safe and lock-free (must not acquire locks held by the caller).
      */
     fun interface Cancel {
@@ -43,57 +43,13 @@ object StarlingNative {
      */
     external fun transcribeCancellable(handle: Long, samples: FloatArray, sampleRate: Int, cancel: Cancel): String?
 
-    /**
-     * Transcribes with explicit options and returns a JSON payload containing
-     * `text`, optional `words` timestamps, `backend`, `elapsedMs`, `audioMs`,
-     * `rtf`, and `cpuFallbackActive`. Returns null on failure with [lastError].
-     */
-    external fun transcribeWithOptions(
-        handle: Long,
-        samples: FloatArray,
-        sampleRate: Int,
-        language: String?,
-        cleanMode: Boolean,
-        punctuation: Boolean,
-        wordTimestamps: Boolean,
-        cancel: Cancel?,
-    ): String?
-
-    /** Signals cancellation to the in-flight call on [handle] without blocking on it. */
-    external fun cancel(handle: Long)
-
-    /** Sets default decoding options used by subsequent [transcribe] calls. */
-    external fun setDecodeOptions(
-        handle: Long,
-        language: String?,
-        cleanMode: Boolean,
-        punctuation: Boolean,
-        wordTimestamps: Boolean,
-    )
-
-    /** [lastError] of a call stopped by [cancel] or [Cancel]. */
+    /** [lastError] of a call stopped by [Cancel]. */
     const val CANCELLED_ERROR = "cancelled"
 
     /** Non-blocking cached backend/device description for this loaded handle. */
     external fun describe(handle: Long): String?
 
-    /** Returns JSON telemetry for [handle] (backend, quant policy, RTF, fallback state). */
-    external fun telemetryJson(handle: Long): String?
-
-    /** Estimates total RAM required for [modelBytes] of [kind] for [MemoryGate]. */
-    external fun recommendedMemoryBytes(modelBytes: Long, kind: Int): Long
-
     external fun free(handle: Long)
 
     external fun lastError(handle: Long): String?
-
-    /** Loads pure-Rust Silero VAD weights from [weightsPath]; 0 on failure. */
-    external fun vadLoad(weightsPath: String): Long
-
-    /** Evaluates one 16 kHz Silero window (512 samples); negative on failure. */
-    external fun vadProcessWindow(handle: Long, samples: FloatArray): Float
-
-    external fun vadReset(handle: Long)
-
-    external fun vadFree(handle: Long)
 }

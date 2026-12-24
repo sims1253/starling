@@ -4283,47 +4283,6 @@ fn dot_q4_u32_x2_unsigned(word: u32, xa: Vector<f32, Const<4>>, xb: Vector<f32, 
 }
 
 #[cube]
-fn unpack_q4_lo4_scaled(word: u32, sc: f32) -> Vector<f32, Const<4>> {
-    let mut v = Vector::<f32, Const<4>>::empty();
-    v.insert(0usize, (((word & 0x0Fu32) as i32 - 8i32) as f32) * sc);
-    v.insert(
-        1usize,
-        ((((word >> 4u32) & 0x0Fu32) as i32 - 8i32) as f32) * sc,
-    );
-    v.insert(
-        2usize,
-        ((((word >> 8u32) & 0x0Fu32) as i32 - 8i32) as f32) * sc,
-    );
-    v.insert(
-        3usize,
-        ((((word >> 12u32) & 0x0Fu32) as i32 - 8i32) as f32) * sc,
-    );
-    v
-}
-
-#[cube]
-fn unpack_q4_hi4_scaled(word: u32, sc: f32) -> Vector<f32, Const<4>> {
-    let mut v = Vector::<f32, Const<4>>::empty();
-    v.insert(
-        0usize,
-        ((((word >> 16u32) & 0x0Fu32) as i32 - 8i32) as f32) * sc,
-    );
-    v.insert(
-        1usize,
-        ((((word >> 20u32) & 0x0Fu32) as i32 - 8i32) as f32) * sc,
-    );
-    v.insert(
-        2usize,
-        ((((word >> 24u32) & 0x0Fu32) as i32 - 8i32) as f32) * sc,
-    );
-    v.insert(
-        3usize,
-        ((((word >> 28u32) & 0x0Fu32) as i32 - 8i32) as f32) * sc,
-    );
-    v
-}
-
-#[cube]
 fn dot_vec4_f32(a: Vector<f32, Const<4>>, b: Vector<f32, Const<4>>) -> f32 {
     let p = a * b;
     (p.extract(0usize) + p.extract(1usize)) + (p.extract(2usize) + p.extract(3usize))

@@ -23,7 +23,7 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 
 use crate::engine::catalog::CatalogEntry;
-use crate::engine::manager::InstallState;
+use crate::engine::InstallState;
 
 /// The suffix for in-flight downloads.
 pub const PART_SUFFIX: &str = "part";
@@ -99,7 +99,7 @@ pub fn verify_placed_file(models_dir: &Path, entry: &CatalogEntry) -> Result<(),
     if meta.len() != entry.size_bytes {
         return Err(wrong_size_message(&files.final_path, meta.len(), entry));
     }
-    let digest = crate::engine::bundle::sha256_file(&files.final_path)
+    let digest = crate::engine::sha256_file(&files.final_path)
         .map_err(|error| format!("cannot read {}: {error}", files.final_path.display()))?;
     if !digest.eq_ignore_ascii_case(&entry.sha256) {
         return Err(format!(
@@ -413,7 +413,7 @@ async fn download_async(
             got: done,
         });
     }
-    let digest = crate::engine::bundle::to_hex(&hasher.finalize());
+    let digest = crate::engine::to_hex(&hasher.finalize());
     if !digest.eq_ignore_ascii_case(&entry.sha256) {
         let _ = fs::remove_file(&files.part_path);
         return Err(DownloadError::ChecksumMismatch);
@@ -550,7 +550,7 @@ mod tests {
             "parakeet",
             url,
             bytes.len() as u64,
-            &crate::engine::bundle::to_hex(&hasher.finalize()),
+            &crate::engine::to_hex(&hasher.finalize()),
             false,
             "test",
         )

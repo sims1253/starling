@@ -2,8 +2,7 @@
 
 This Cargo workspace holds Starling's desktop Rust core: the resident dictation
 daemon (`starlingd`), the `starling` CLI, the native floating pill
-(`starling-pill`), and the platform, insertion, processing, storage, and
-runtime crates.
+(`starling-pill`), and the platform, insertion, processing, and dictation crates.
 
 The on-demand Electron + Effect desktop UI lives in
 [`apps/desktop/`](../desktop/README.md) and connects to `starlingd` over
@@ -15,13 +14,11 @@ was removed; shared Plumage fonts now live in [`assets/fonts/`](../../assets/fon
 | Crate | Binaries | Role |
 | --- | --- | --- |
 | `crates/resident` (`starling-resident`) | `starlingd`, `starling` | Always-on resident daemon and CLI for `apps/desktop`. Directly links pure-Rust `starling-engine` (Cohere 2.0-nano, Cohere 2.0 2B, Silero VAD) with 5-minute idle eviction, `store_v2` SQLite + FLAC history, 3-tier cleanup, and Resident IPC v1. |
-| `crates/pill` (`starling-pill`) | `pill-snapshot` | Cross-platform floating recording pill rendered with `tiny-skia` and `cosmic-text` (Wayland, X11, Windows, macOS). Driven by `starlingd`. |
+| `crates/pill` (`starling-pill`) | — | Cross-platform floating recording pill rendered with `tiny-skia` and `cosmic-text` (Wayland, X11, Windows, macOS). Driven by `starlingd`. |
 | `crates/platform` (`starling-platform`) | — | OS orchestration without UI dependencies: global shortcuts (`global-hotkey` and Wayland GlobalShortcuts portal), active-app metadata, system checks, screen-reader announcements, clipboard, audio ducking, and focus-safe delivery. |
 | `crates/insertion` (`starling-insertion`) | — | Focus-safe cross-app text insertion and AT-SPI cursor-boundary reads (X11, Wayland, Windows, macOS). |
-| `crates/processing` (`starling-processing`) | — | Staged draft editor, mode routing, spoken commands/instructions, and transcript cleanup providers. |
-| `crates/dictation` (`starling-dictation`) | — | Audio prep, `cpal` capture (with Bluetooth HFP avoidance), `store_v2` (SQLite + fsynced audio journals + FLAC), `starling-serve` HTTP/WS client, sidecar supervisor, speedcheck, and vocabulary miner. |
-| `crates/runtime` (`starling-runtime`) | — | Versioned capture, jobs, context/mode, documents/revisions, and delivery state machines. |
-| `crates/host` (`starling-runtime-host`) | `starling-runtime-host`, `mcp-dictation`, `renderer-double` | Per-user recording host and stdio MCP dictation bridge ([`docs/mcp-dictation.md`](../../docs/mcp-dictation.md)). |
+| `crates/processing` (`starling-processing`) | — | Insertion boundary rules, deterministic spoken command transforms, and cleanup provider contract. |
+| `crates/dictation` (`starling-dictation`) | — | Audio prep, `cpal` capture (with Bluetooth HFP avoidance), `store_v2` (SQLite + fsynced audio journals + FLAC), model downloads, and vocabulary miner. |
 
 ## Build and test
 
@@ -46,11 +43,3 @@ PipeWire/PulseAudio microphone source.
 Nightly desktop releases (`.github/workflows/package-desktop.yml`) package the
 Electron UI (`apps/desktop/`) together with `starlingd` and `starling` for
 Linux x64, Windows x64, and macOS arm64.
-
-To stage standalone `starling-serve` binaries locally for `starling-dictation`
-integration tests, use `scripts/stage-engines.sh`:
-
-```bash
-scripts/stage-engines.sh --cpu build-cpu/starling-serve \
-  [--vulkan build-vulkan/starling-serve] --out /tmp/engines
-```

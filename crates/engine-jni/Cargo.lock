@@ -4123,8 +4123,6 @@ name = "starling-engine-jni"
 version = "0.1.0"
 dependencies = [
  "jni",
- "serde",
- "serde_json",
  "starling-engine",
 ]
 
