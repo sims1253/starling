@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use starling_runtime_host::platform::{self, TransportConn};
+use crate::platform::{self, TransportConn};
 
 use crate::protocol::{
     read_frame, write_frame, ResidentCommand, ResidentReply, ResidentRequest, ResidentResponse,

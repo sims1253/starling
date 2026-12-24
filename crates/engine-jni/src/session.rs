@@ -3,14 +3,9 @@
 //! Kept free of JNI types so lifecycle, cancellation, telemetry, memory-gate
 //! sizing, and GPU->CPU fallback semantics are directly unit-testable on host.
 
-use serde::Serialize;
 use starling_engine::backend::{BackendKind, BackendPreference};
 use starling_engine::cohere2::Cohere2Model;
-use starling_engine::loader::CheckpointFile;
-use starling_engine::vad::{SileroVad, SileroWeights, VadConfig};
-use starling_engine::{
-    AsrOptions, AsrProvider, CancelToken, EngineError, TranscriptMode, VadProvider, WordSpan,
-};
+use starling_engine::{AsrOptions, AsrProvider, CancelToken, EngineError};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,14 +26,6 @@ pub const MODEL_KIND_COHERE2: i32 = 13;
 /// Error string reported by `lastError(handle)` when a call is cancelled.
 /// Must match `StarlingNative.CANCELLED_ERROR` in Kotlin.
 pub const CANCELLED_ERROR: &str = "cancelled";
-
-const PARAKEET_WORKING_SET_BYTES: u64 = 128 * 1024 * 1024;
-/// Pure-Rust CPU Cohere2 holds repacked owned weights (~1-2x file size depending
-/// on quant format) plus encoder/decoder activations and KV cache.
-const COHERE2_CPU_WORKING_SET_BYTES: u64 = 512 * 1024 * 1024;
-/// Pure-Rust GPU Cohere2 keeps host weights plus device-resident weights
-/// (FP16 encoder / Q8 decoder or expanded F32) and staging buffers.
-const COHERE2_GPU_WORKING_SET_BYTES: u64 = 768 * 1024 * 1024;
 
 /// Process-wide latch set after a genuine GPU initialization or runtime failure
 /// so subsequent `Auto` loads skip the broken mobile Vulkan driver and start
@@ -123,38 +110,6 @@ pub fn validate_model_kind(kind: i32) -> Result<(), String> {
     }
 }
 
-/// Estimates peak RAM required to load `model_bytes` of `kind` under the
-/// pure-Rust engine (owned repacked host weights; GPU additionally holds a
-/// device-resident copy plus upload staging buffers on unified mobile memory).
-pub fn recommended_memory_bytes_for_mode(model_bytes: i64, kind: i32, use_gpu: bool) -> i64 {
-    let base = model_bytes.max(0) as u64;
-    let total = match (kind, use_gpu) {
-        (MODEL_KIND_PARAKEET, _) => base.saturating_add(PARAKEET_WORKING_SET_BYTES),
-        (MODEL_KIND_COHERE2, true) => base
-            .saturating_mul(3)
-            .saturating_add(COHERE2_GPU_WORKING_SET_BYTES),
-        (MODEL_KIND_COHERE2, false) => base
-            .saturating_mul(2)
-            .saturating_add(COHERE2_CPU_WORKING_SET_BYTES),
-        (_, true) => base
-            .saturating_mul(3)
-            .saturating_add(COHERE2_GPU_WORKING_SET_BYTES),
-        (_, false) => base
-            .saturating_mul(2)
-            .saturating_add(COHERE2_CPU_WORKING_SET_BYTES),
-    };
-    total.min(i64::MAX as u64) as i64
-}
-
-/// Estimates peak RAM required to load `model_bytes` of `kind` with the default
-/// backend policy (GPU when compiled in and not wedged).
-pub fn recommended_memory_bytes(model_bytes: i64, kind: i32) -> i64 {
-    let gpu_compiled = cfg!(any(feature = "wgpu", feature = "vulkan"));
-    let (pref, _) = resolve_env_backend_preference();
-    let use_gpu = gpu_compiled && pref != BackendPreference::Cpu;
-    recommended_memory_bytes_for_mode(model_bytes, kind, use_gpu)
-}
-
 fn format_panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
         (*s).to_owned()
@@ -237,47 +192,6 @@ struct Telemetry {
     transcriptions_count: u64,
     cancelled_count: u64,
     fallback_count: u64,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TelemetrySnapshot {
-    pub engine: &'static str,
-    pub backend: &'static str,
-    pub device_name: String,
-    pub model_name: String,
-    pub quant_policy: Option<String>,
-    pub supports_word_timestamps: bool,
-    pub cpu_fallback_active: bool,
-    pub gpu_wedged: bool,
-    pub gpu_fallback_reason: Option<String>,
-    pub last_transcribe_ms: f64,
-    pub last_audio_ms: f64,
-    pub last_rtf: f64,
-    pub transcriptions_count: u64,
-    pub cancelled_count: u64,
-    pub fallback_count: u64,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WordSpanJson {
-    pub byte_start: usize,
-    pub byte_end: usize,
-    pub start_s: f32,
-    pub end_s: f32,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TranscribeJson {
-    pub text: String,
-    pub words: Option<Vec<WordSpanJson>>,
-    pub backend: &'static str,
-    pub elapsed_ms: f64,
-    pub audio_ms: f64,
-    pub rtf: f64,
-    pub cpu_fallback_active: bool,
 }
 
 struct EngineState {
@@ -402,42 +316,6 @@ impl EngineHandle {
         })
     }
 
-    /// Signals cancellation to the currently executing transcription, if any.
-    /// Never blocks behind `state`.
-    pub fn cancel_active(&self) {
-        if let Ok(guard) = self.active_cancel.lock()
-            && let Some(ref token) = *guard
-        {
-            token.cancel();
-        }
-    }
-
-    /// Updates default decoding options used by `transcribe`.
-    pub fn set_decode_options(
-        &self,
-        language: Option<String>,
-        clean_mode: bool,
-        punctuation: bool,
-        word_timestamps: bool,
-    ) -> Result<(), String> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| "engine state lock poisoned".to_owned())?;
-        state.default_options = AsrOptions {
-            language: language.filter(|s| !s.trim().is_empty()),
-            mode: if clean_mode {
-                TranscriptMode::Clean
-            } else {
-                TranscriptMode::Verbatim
-            },
-            punctuation,
-            word_timestamps,
-            draft_text: None,
-        };
-        Ok(())
-    }
-
     /// Records a JNI-layer error on this handle so `lastError(handle)` reflects
     /// the most recent failure rather than a stale prior error.
     pub fn set_last_error(&self, msg: impl Into<String>) {
@@ -473,35 +351,6 @@ impl EngineHandle {
         }
     }
 
-    /// Returns structured telemetry as JSON.
-    pub fn telemetry_json(&self) -> Result<String, String> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| "engine state lock poisoned".to_owned())?;
-        let Some(ref model) = state.model else {
-            return Err("model is unloaded".to_owned());
-        };
-        let snapshot = TelemetrySnapshot {
-            engine: "starling-engine",
-            backend: backend_kind_label(model.active_backend_kind()),
-            device_name: model.active_device_name().to_owned(),
-            model_name: model.model_name().to_owned(),
-            quant_policy: model.active_gpu_quant_policy().map(|p| format!("{p:?}")),
-            supports_word_timestamps: model.supports_word_timestamps(),
-            cpu_fallback_active: state.cpu_fallback_active,
-            gpu_wedged: is_gpu_wedged(),
-            gpu_fallback_reason: state.gpu_fallback_reason.clone(),
-            last_transcribe_ms: state.telemetry.last_transcribe_ms,
-            last_audio_ms: state.telemetry.last_audio_ms,
-            last_rtf: state.telemetry.last_rtf,
-            transcriptions_count: state.telemetry.transcriptions_count,
-            cancelled_count: state.telemetry.cancelled_count,
-            fallback_count: state.telemetry.fallback_count,
-        };
-        serde_json::to_string(&snapshot).map_err(|e| format!("failed to serialize telemetry: {e}"))
-    }
-
     /// Transcribes mono `f32` PCM samples using either `options_override` or the
     /// handle's default options, automatically falling back to CPU SIMD once if
     /// `allow_cpu_fallback` is enabled and a genuine GPU backend failure occurs.
@@ -511,7 +360,7 @@ impl EngineHandle {
         sample_rate: i32,
         options_override: Option<AsrOptions>,
         cancel: CancelToken,
-    ) -> Result<TranscribeJson, String> {
+    ) -> Result<String, String> {
         // Acquire `state` FIRST so queued callers never overwrite the active
         // call's cancellation token or clear a successor's token on exit.
         let mut state = self
@@ -675,68 +524,13 @@ impl EngineHandle {
         } else {
             0.0
         };
-        let backend_label = backend_kind_label(
-            state
-                .model
-                .as_ref()
-                .expect("model present")
-                .active_backend_kind(),
-        );
         state.last_error = None;
         state.telemetry.last_transcribe_ms = elapsed_ms;
         state.telemetry.last_audio_ms = audio_ms;
         state.telemetry.last_rtf = rtf;
         state.telemetry.transcriptions_count += 1;
 
-        let words = transcript.words.map(|ws: Vec<WordSpan>| {
-            ws.into_iter()
-                .map(|w| WordSpanJson {
-                    byte_start: w.byte_start,
-                    byte_end: w.byte_end,
-                    start_s: w.start_s,
-                    end_s: w.end_s,
-                })
-                .collect()
-        });
-
-        Ok(TranscribeJson {
-            text: transcript.text,
-            words,
-            backend: backend_label,
-            elapsed_ms,
-            audio_ms,
-            rtf,
-            cpu_fallback_active: state.cpu_fallback_active,
-        })
-    }
-}
-
-/// Optional pure-Rust Silero VAD handle exposed over JNI.
-pub struct VadHandle {
-    vad: Mutex<SileroVad>,
-}
-
-impl VadHandle {
-    pub fn load(path: &Path) -> Result<Self, String> {
-        let ckpt = CheckpointFile::open(path).map_err(|e| e.to_string())?;
-        let weights = SileroWeights::from_source(&ckpt).map_err(|e| e.to_string())?;
-        Ok(Self {
-            vad: Mutex::new(SileroVad::new(weights, VadConfig::default())),
-        })
-    }
-
-    pub fn process_window(&self, samples: &[f32]) -> Result<f32, String> {
-        let mut vad = self
-            .vad
-            .lock()
-            .map_err(|_| "vad lock poisoned".to_owned())?;
-        vad.process_window(samples).map_err(|e| e.to_string())
-    }
-
-    pub fn reset(&self) {
-        if let Ok(mut vad) = self.vad.lock() {
-            vad.reset();
-        }
+        Ok(transcript.text)
     }
 }
 
@@ -777,31 +571,6 @@ mod tests {
         assert_eq!(
             parse_backend_preference(Some("vulkan"), Some("ggml")),
             (BackendPreference::Specific(BackendKind::CubeclVulkan), true)
-        );
-    }
-
-    #[test]
-    fn memory_gate_bytes_reflect_owned_and_gpu_footprints_without_overflow() {
-        let mib = 1024 * 1024;
-        assert_eq!(
-            recommended_memory_bytes_for_mode(600 * mib, MODEL_KIND_PARAKEET, false),
-            728 * mib
-        );
-        assert_eq!(
-            recommended_memory_bytes_for_mode(600 * mib, MODEL_KIND_COHERE2, false),
-            1712 * mib
-        );
-        assert_eq!(
-            recommended_memory_bytes_for_mode(600 * mib, MODEL_KIND_COHERE2, true),
-            2568 * mib
-        );
-        assert_eq!(
-            recommended_memory_bytes_for_mode(-10, MODEL_KIND_COHERE2, false),
-            512 * mib
-        );
-        assert_eq!(
-            recommended_memory_bytes_for_mode(i64::MAX, MODEL_KIND_COHERE2, true),
-            i64::MAX
         );
     }
 

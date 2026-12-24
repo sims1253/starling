@@ -1,17 +1,23 @@
 use starling_engine::audio::{FrontendConfig, MelFrontend, split_audio_chunks_energy};
+#[cfg(any(
+    feature = "wgpu",
+    feature = "vulkan",
+    feature = "metal",
+    feature = "cuda",
+    feature = "rocm",
+    feature = "cubecl-cpu"
+))]
+use starling_engine::backend::try_default_gpu;
 use starling_engine::backend::{
-    BackendKind, BackendPreference, ComputeBackend, CpuSimdBackend, GpuQuantPolicy, try_default_gpu,
+    BackendKind, BackendPreference, ComputeBackend, CpuSimdBackend, GpuQuantPolicy,
 };
-use starling_engine::cohere2::Cohere2Model;
 use starling_engine::cohere2::alignment::{
     AlignmentConfig, align_chunk_words, ctc_forced_align, normalize_word_for_align,
 };
 use starling_engine::cohere2::tokenizer::Cohere2Tokenizer;
 use starling_engine::conformer::ConformerConvModule;
 use starling_engine::tensor::{Dtype, LinearWeight, TensorData};
-use starling_engine::{AsrOptions, AsrProvider, CancelToken, EngineError};
 use std::collections::HashMap;
-use std::path::PathBuf;
 
 fn assert_all_close(label: &str, a: &[f32], b: &[f32], tol: f32) {
     assert_eq!(a.len(), b.len(), "{label}: length mismatch");
@@ -303,208 +309,6 @@ fn bn_fold_matches_explicit_depthwise_then_bn() {
 }
 
 #[test]
-fn cubecl_backend_validates_buffers_and_matches_cpu_simd() {
-    let cpu = CpuSimdBackend::new();
-    let Some(gpu) = try_default_gpu() else {
-        eprintln!("SKIP: no GPU adapter available for CubeCL parity test");
-        return;
-    };
-    eprintln!("Testing CubeCL parity on: {}", gpu.device_name());
-
-    // Buffer length validation must reject mismatched slices without launching unchecked kernels.
-    assert!(matches!(
-        gpu.swiglu(&[1.0; 20000], &[1.0; 100], &mut vec![0.0; 20000]),
-        Err(EngineError::InvalidInput(_))
-    ));
-    assert!(matches!(
-        gpu.rms_norm(
-            &[1.0; 16384],
-            16,
-            1024,
-            &[1.0; 512],
-            1e-5,
-            &mut vec![0.0; 16384]
-        ),
-        Err(EngineError::InvalidInput(_))
-    ));
-
-    // 1. RMSNorm across multiple dims including odd & large dims
-    for (rows, dim) in [(32usize, 768usize), (36, 257), (16, 769)] {
-        let x: Vec<f32> = (0..rows * dim)
-            .map(|i| ((i as f32) * 0.013).sin())
-            .collect();
-        let w: Vec<f32> = (0..dim)
-            .map(|i| 0.5 + ((i as f32) * 0.07).cos() * 0.5)
-            .collect();
-        let mut y_cpu = vec![0.0f32; rows * dim];
-        let mut y_gpu = vec![0.0f32; rows * dim];
-        cpu.rms_norm(&x, rows, dim, &w, 1e-5, &mut y_cpu).unwrap();
-        gpu.rms_norm(&x, rows, dim, &w, 1e-5, &mut y_gpu).unwrap();
-        assert_all_close(&format!("rmsnorm({rows}x{dim})"), &y_cpu, &y_gpu, 1e-4);
-    }
-
-    // 2. SwiGLU
-    let n = 32768;
-    let g: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.003).sin() * 2.0).collect();
-    let u: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.005).cos()).collect();
-    let mut s_cpu = vec![0.0f32; n];
-    let mut s_gpu = vec![0.0f32; n];
-    cpu.swiglu(&g, &u, &mut s_cpu).unwrap();
-    gpu.swiglu(&g, &u, &mut s_gpu).unwrap();
-    assert_all_close("swiglu", &s_cpu, &s_gpu, 1e-4);
-
-    // 3. GLU sigmoid
-    let (gr, gd) = (64, 512);
-    let gx: Vec<f32> = (0..gr * 2 * gd)
-        .map(|i| ((i as f32) * 0.009).sin())
-        .collect();
-    let mut go_cpu = vec![0.0f32; gr * gd];
-    let mut go_gpu = vec![0.0f32; gr * gd];
-    cpu.glu_sigmoid(&gx, gr, gd, &mut go_cpu).unwrap();
-    gpu.glu_sigmoid(&gx, gr, gd, &mut go_gpu).unwrap();
-    assert_all_close("glu_sigmoid", &go_cpu, &go_gpu, 1e-4);
-
-    // 4. RoPE NeoX
-    let (seq, heads, hd) = (64, 8, 96);
-    let mut r_cpu: Vec<f32> = (0..seq * heads * hd)
-        .map(|i| ((i as f32) * 0.011).sin())
-        .collect();
-    let mut r_gpu = r_cpu.clone();
-    cpu.rope_neox(&mut r_cpu, seq, heads, hd, 3, 10_000.0)
-        .unwrap();
-    gpu.rope_neox(&mut r_gpu, seq, heads, hd, 3, 10_000.0)
-        .unwrap();
-    assert_all_close("rope_neox", &r_cpu, &r_gpu, 1e-3);
-
-    // 5. Linear F32 with bias (irregular dims exercising edge guards)
-    for (m, k, out_n) in [(32usize, 128usize, 256usize), (19, 133, 71)] {
-        let lx: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.017).sin()).collect();
-        let lw: Vec<f32> = (0..out_n * k)
-            .map(|i| ((i as f32) * 0.019).cos() * 0.2)
-            .collect();
-        let lb: Vec<f32> = (0..out_n).map(|i| (i as f32) * 0.001).collect();
-        let lin = LinearWeight::from_f32(out_n, k, lw, Some(lb)).unwrap();
-        let mut lo_cpu = vec![0.0f32; m * out_n];
-        let mut lo_gpu = vec![0.0f32; m * out_n];
-        cpu.linear(&lx, m, &lin, &mut lo_cpu).unwrap();
-        gpu.linear(&lx, m, &lin, &mut lo_gpu).unwrap();
-        assert_all_close(&format!("linear({m}x{k}->{out_n})"), &lo_cpu, &lo_gpu, 1e-3);
-    }
-
-    // 6. Depthwise Conv1d + SiLU
-    let (ct, cc, ck) = (64, 512, 9);
-    let cx: Vec<f32> = (0..ct * cc).map(|i| ((i as f32) * 0.007).sin()).collect();
-    let cw: Vec<f32> = (0..cc * ck)
-        .map(|i| ((i as f32) * 0.023).cos() * 0.2)
-        .collect();
-    let cb: Vec<f32> = (0..cc).map(|i| ((i as f32) * 0.031).sin() * 0.1).collect();
-    let mut co_cpu = vec![0.0f32; ct * cc];
-    let mut co_gpu = vec![0.0f32; ct * cc];
-    cpu.depthwise_conv1d_time_major(&cx, ct, cc, &cw, &cb, ck, 4, true, &mut co_cpu)
-        .unwrap();
-    gpu.depthwise_conv1d_time_major(&cx, ct, cc, &cw, &cb, ck, 4, true, &mut co_gpu)
-        .unwrap();
-    assert_all_close("depthwise_conv1d", &co_cpu, &co_gpu, 1e-4);
-
-    // 7. Regression test for WGPU 65,535-workgroup limit (> 20.46s audio subsampler activation!)
-    let big_n = 16_777_216usize; // 65,536 * 256 -> exceeds 65,535 1D workgroups
-    let mut big_gpu = vec![0.5f32; big_n];
-    gpu.silu_inplace(&mut big_gpu).unwrap();
-    let expected_silu = 0.5f32 / (1.0f32 + (-0.5f32).exp());
-    assert!(
-        (big_gpu[0] - expected_silu).abs() < 1e-4
-            && (big_gpu[big_n - 1] - expected_silu).abs() < 1e-4,
-        "large silu dispatch failed at edges"
-    );
-}
-
-fn find_cached_cohere2_nano() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let base = PathBuf::from(home)
-        .join(".cache/huggingface/hub/models--CohereLabs--cohere-transcribe-2.0-nano/snapshots");
-    let entries = std::fs::read_dir(base).ok()?;
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.join("model.safetensors").exists() && p.join("config.json").exists() {
-            return Some(p);
-        }
-    }
-    None
-}
-
-fn read_wav_f32(path: &std::path::Path) -> (Vec<f32>, u32) {
-    let bytes = std::fs::read(path).expect("read wav");
-    let sr = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
-    let bits = u16::from_le_bytes(bytes[34..36].try_into().unwrap());
-    assert_eq!(bits, 16, "expected 16-bit PCM WAV");
-    let mut pos = 12;
-    while pos + 8 <= bytes.len() {
-        let id = &bytes[pos..pos + 4];
-        let sz = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
-        if id == b"data" {
-            let data = &bytes[pos + 8..(pos + 8 + sz).min(bytes.len())];
-            let pcm = data
-                .chunks_exact(2)
-                .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
-                .collect();
-            return (pcm, sr);
-        }
-        pos += 8 + sz;
-    }
-    panic!("missing data chunk in WAV");
-}
-
-#[test]
-#[ignore = "loads full 450M Cohere2-nano weights from HF cache; run with --release -- --ignored"]
-fn real_cohere2_nano_end_to_end_golden_parity() {
-    let Some(snapshot) = find_cached_cohere2_nano() else {
-        eprintln!("SKIP: cohere-transcribe-2.0-nano not found in HF cache");
-        return;
-    };
-    let wav =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/2086-149220-0033.wav");
-    let (pcm, sr) = read_wav_f32(&wav);
-    assert_eq!(sr, 16_000);
-
-    let model = Cohere2Model::load_hf_snapshot(&snapshot, None).expect("load cohere2-nano");
-    assert!(model.supports_word_timestamps());
-
-    let res = model
-        .transcribe(
-            &pcm,
-            &AsrOptions {
-                language: None,
-                punctuation: true,
-                word_timestamps: true,
-                ..Default::default()
-            },
-            &CancelToken::new(),
-        )
-        .expect("transcribe");
-    eprintln!("TRANSCRIPT: {:?}", res.text);
-    // Verify canonical words match LibriSpeech 2086-149220-0033 reference.
-    let lower = res.text.to_lowercase();
-    for expected in ["well", "don't wish", "observed phoebe", "old portrait"] {
-        assert!(
-            lower.contains(expected),
-            "missing {expected:?} in {:?}",
-            res.text
-        );
-    }
-    let words = res.words.expect("word timestamps");
-    assert!(!words.is_empty());
-    let mut prev_start = 0.0f32;
-    for w in &words {
-        assert!(w.byte_start <= w.byte_end && w.byte_end <= res.text.len());
-        assert!(w.start_s.is_finite() && w.end_s.is_finite());
-        assert!(w.start_s <= w.end_s);
-        assert!(w.start_s + 1e-4 >= prev_start);
-        prev_start = w.start_s;
-        let _ = &res.text[w.byte_start..w.byte_end];
-    }
-}
-
-#[test]
 fn backend_preference_parsing() {
     assert_eq!(
         BackendPreference::parse("auto").unwrap(),
@@ -570,9 +374,9 @@ fn gpu_resident_kernels_match_cpu_simd() {
     use cubecl::calculate_cube_count_elemwise;
     use cubecl::prelude::{BufferArg, CubeCount, CubeDim, CubeElement};
     use starling_engine::backend::gpu_session::{
-        GpuWeight, argmax_dev_kernel, embed_lookup_bf16_dev_kernel, embed_lookup_f32_dev_kernel,
-        fixed_plane_size, flash_attention_gqa_dev_kernel, glu_mask_dev_kernel,
-        launch_flash_attention_dev, launch_linear_dev, rmsnorm_rope_neox_dev_kernel,
+        GpuWeight, embed_lookup_bf16_dev_kernel, embed_lookup_f32_dev_kernel, fixed_plane_size,
+        flash_attention_gqa_dev_kernel, glu_mask_dev_kernel, launch_flash_attention_dev,
+        launch_linear_dev,
     };
 
     let cpu = CpuSimdBackend::new();
@@ -855,40 +659,6 @@ fn gpu_resident_kernels_match_cpu_simd() {
         }
     }
 
-    // 3. Fused RMSNorm + NeoX RoPE
-    let (seq, nh, hd) = (17usize, 8usize, 96usize);
-    let rx: Vec<f32> = (0..seq * nh * hd)
-        .map(|i| ((i as f32) * 0.019).sin())
-        .collect();
-    let nw: Vec<f32> = (0..hd)
-        .map(|i| 0.7 + ((i as f32) * 0.05).cos() * 0.3)
-        .collect();
-    let mut r_cpu = vec![0.0f32; seq * nh * hd];
-    cpu.rms_norm(&rx, seq * nh, hd, &nw, 1e-5, &mut r_cpu)
-        .unwrap();
-    cpu.rope_neox(&mut r_cpu, seq, nh, hd, 5, 10_000.0).unwrap();
-    let r_h = client.create_from_slice(f32::as_bytes(&rx));
-    let nw_h = client.create_from_slice(f32::as_bytes(&nw));
-    unsafe {
-        rmsnorm_rope_neox_dev_kernel::launch_unchecked(
-            client,
-            CubeCount::Static((seq * nh) as u32, 1, 1),
-            CubeDim::new_1d(64),
-            BufferArg::from_raw_parts(r_h.clone(), rx.len()),
-            BufferArg::from_raw_parts(nw_h, hd),
-            seq as u32,
-            nh as u32,
-            hd as u32,
-            5u32,
-            1e-5f32,
-            10_000.0f32,
-            32u32,
-            64usize,
-        );
-    }
-    let r_gpu = read_f32(r_h, rx.len());
-    assert_all_close("rmsnorm_rope_neox_dev", &r_cpu, &r_gpu, 1e-3);
-
     // 4. Online-softmax FlashAttention GQA (bidirectional, causal, pos_offset, valid_kv mask)
     for (q_len, kv_len, n_heads, n_kv, head_dim, causal, pos_off, valid_kv) in [
         (
@@ -1063,42 +833,6 @@ fn gpu_resident_kernels_match_cpu_simd() {
         1e-6,
     );
 
-    // Argmax: basic max, NaN at index 0, and lowest-index tie break ([0, 5, 5] -> 1).
-    let run_argmax = |vals: &[f32]| -> (u32, f32) {
-        let lh = client.create_from_slice(f32::as_bytes(vals));
-        let ih = client.empty(4);
-        let vh = client.empty(4);
-        unsafe {
-            argmax_dev_kernel::launch_unchecked(
-                client,
-                CubeCount::Static(1, 1, 1),
-                CubeDim::new_1d(256),
-                BufferArg::from_raw_parts(lh, vals.len()),
-                BufferArg::from_raw_parts(ih.clone(), 1),
-                BufferArg::from_raw_parts(vh.clone(), 1),
-                vals.len() as u32,
-                128u32,
-                f32::NEG_INFINITY,
-                256usize,
-            );
-        }
-        let both = client.read(vec![ih, vh]).expect("read argmax");
-        (u32::from_bytes(&both[0])[0], f32::from_bytes(&both[1])[0])
-    };
-    let mut logits: Vec<f32> = (0..16384)
-        .map(|i| ((i as f32) * 0.001).sin() - 5.0)
-        .collect();
-    logits[12345] = 42.5;
-    assert_eq!(run_argmax(&logits), (12345, 42.5));
-    let mut nan0 = vec![-1.0f32; 512];
-    nan0[0] = f32::NAN;
-    nan0[300] = 7.25;
-    assert_eq!(run_argmax(&nan0), (300, 7.25));
-    let tie = vec![0.0f32, 5.0, 5.0, 2.0];
-    assert_eq!(run_argmax(&tie), (1, 5.0));
-    let all_nan = vec![f32::NAN; 64];
-    assert!(!run_argmax(&all_nan).1.is_finite());
-
     // 6. Transposed Q4_0 W^T GEMM (32x128 & 64x128 + non-128-multiple N=192 + residual)
     //    and tiled FP16 FlashAttention-2 (q_len=40, head_dim=96, valid_kv < kv_len).
     for (rows, k, n) in [(37usize, 128usize, 192usize), (173, 128, 192)] {
@@ -1223,187 +957,6 @@ fn gpu_resident_kernels_match_cpu_simd() {
         1,
         &mut empty_out,
     );
-}
-
-#[test]
-#[ignore = "compares full 450M Cohere2-nano CPU vs GPU-resident end-to-end; run with --release -- --ignored"]
-fn real_cohere2_nano_cpu_vs_gpu_parity_and_bench() {
-    let Some(snapshot) = find_cached_cohere2_nano() else {
-        eprintln!("SKIP: cohere-transcribe-2.0-nano not found in HF cache");
-        return;
-    };
-    let wav =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/2086-149220-0033.wav");
-    let (pcm, sr) = read_wav_f32(&wav);
-    assert_eq!(sr, 16_000);
-    let audio_s = pcm.len() as f64 / sr as f64;
-    let opts = AsrOptions {
-        language: None,
-        punctuation: true,
-        word_timestamps: true,
-        ..Default::default()
-    };
-
-    let t0 = std::time::Instant::now();
-    let cpu_model =
-        Cohere2Model::load_hf_snapshot_with_preference(&snapshot, BackendPreference::Cpu)
-            .expect("load cpu");
-    let cpu_load_s = t0.elapsed().as_secs_f64();
-    let t1 = std::time::Instant::now();
-    let cpu_res = cpu_model
-        .transcribe(&pcm, &opts, &CancelToken::new())
-        .expect("cpu transcribe");
-    let cpu_tx_s = t1.elapsed().as_secs_f64();
-    eprintln!(
-        "[CPU {}] audio={audio_s:.2}s load={cpu_load_s:.2}s transcribe={cpu_tx_s:.3}s RTF={:.3} text={:?}",
-        cpu_model.active_device_name(),
-        cpu_tx_s / audio_s,
-        cpu_res.text
-    );
-
-    let t2 = std::time::Instant::now();
-    let gpu_model =
-        Cohere2Model::load_hf_snapshot_with_preference(&snapshot, BackendPreference::Gpu)
-            .expect("load gpu");
-    let gpu_load_s = t2.elapsed().as_secs_f64();
-    // Warmup run (compiles CubeCL pipelines once).
-    let gpu_warm = gpu_model
-        .transcribe(&pcm, &opts, &CancelToken::new())
-        .expect("gpu warmup");
-    let gpu_warm_s = t2.elapsed().as_secs_f64() - gpu_load_s;
-    let t3 = std::time::Instant::now();
-    let gpu_res = gpu_model
-        .transcribe(&pcm, &opts, &CancelToken::new())
-        .expect("gpu transcribe");
-    let gpu_tx_s = t3.elapsed().as_secs_f64();
-    eprintln!(
-        "[GPU {}] audio={audio_s:.2}s load={gpu_load_s:.2}s warmup={gpu_warm_s:.3}s transcribe={gpu_tx_s:.3}s RTF={:.3} text={:?}",
-        gpu_model.active_device_name(),
-        gpu_tx_s / audio_s,
-        gpu_res.text
-    );
-    assert_eq!(gpu_warm.text, gpu_res.text);
-    assert_eq!(cpu_res.text, gpu_res.text, "CPU vs GPU transcript mismatch");
-}
-
-#[test]
-#[ignore = "benchmarks cold vs warm mmap GPU weight cache on cohere-transcribe-2.0-nano; run with --release -- --ignored"]
-fn real_cohere2_nano_weight_cache_cold_vs_warm_and_parity() {
-    let Some(snapshot) = find_cached_cohere2_nano() else {
-        eprintln!("SKIP: cohere-transcribe-2.0-nano not found in HF cache");
-        return;
-    };
-    if try_default_gpu().is_none() {
-        eprintln!("SKIP: no GPU adapter available");
-        return;
-    }
-    let wav =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/2086-149220-0033.wav");
-    let (pcm, sr) = read_wav_f32(&wav);
-    assert_eq!(sr, 16_000);
-    let opts = AsrOptions {
-        language: None,
-        punctuation: true,
-        word_timestamps: false,
-        ..Default::default()
-    };
-
-    // Measure baseline load with cache disabled.
-    unsafe {
-        std::env::set_var("STARLING_GPU_CACHE", "0");
-    }
-    let t_base = std::time::Instant::now();
-    let base_model =
-        Cohere2Model::load_hf_snapshot_with_preference(&snapshot, BackendPreference::Gpu)
-            .expect("baseline load gpu");
-    let base_load_s = t_base.elapsed().as_secs_f64();
-    drop(base_model);
-    unsafe {
-        std::env::remove_var("STARLING_GPU_CACHE");
-    }
-
-    // Write cache to a temp directory so HF cache stays clean.
-    let cache_dir =
-        std::env::temp_dir().join(format!("starling-wcache-bench-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&cache_dir);
-    std::fs::create_dir_all(&cache_dir).unwrap();
-    // SAFETY: single-threaded ignored test sets test-scoped cache dir env var.
-    unsafe {
-        std::env::set_var("STARLING_GPU_CACHE_DIR", &cache_dir);
-    }
-
-    let t_cold = std::time::Instant::now();
-    let cold_model =
-        Cohere2Model::load_hf_snapshot_with_preference(&snapshot, BackendPreference::Gpu)
-            .expect("cold load gpu");
-    let cold_load_s = t_cold.elapsed().as_secs_f64();
-    assert!(!cold_model.loaded_gpu_cache(), "cold load must miss cache");
-    let cold_tx = cold_model
-        .transcribe(&pcm, &opts, &CancelToken::new())
-        .expect("cold transcribe");
-    let device = cold_model.active_device_name().to_owned();
-    let quant_policy = cold_model
-        .active_gpu_quant_policy()
-        .unwrap_or(GpuQuantPolicy::HybridF16EncQ8Dec);
-    drop(cold_model);
-
-    let cache_files: Vec<_> = std::fs::read_dir(&cache_dir)
-        .unwrap()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("wcache"))
-        .collect();
-    assert_eq!(
-        cache_files.len(),
-        1,
-        "expected 1 .wcache file for {quant_policy:?}, got {cache_files:?}"
-    );
-    let cache_mb = std::fs::metadata(&cache_files[0])
-        .expect("cache file should exist after cold load")
-        .len() as f64
-        / (1024.0 * 1024.0);
-
-    let t_warm1 = std::time::Instant::now();
-    let warm_model =
-        Cohere2Model::load_hf_snapshot_with_preference(&snapshot, BackendPreference::Gpu)
-            .expect("warm load gpu");
-    let warm1_load_s = t_warm1.elapsed().as_secs_f64();
-    assert!(
-        warm_model.loaded_gpu_cache(),
-        "warm1 load MUST hit mmap cache"
-    );
-    let warm_tx = warm_model
-        .transcribe(&pcm, &opts, &CancelToken::new())
-        .expect("warm transcribe");
-    drop(warm_model);
-
-    let t_warm2 = std::time::Instant::now();
-    let warm_model2 =
-        Cohere2Model::load_hf_snapshot_with_preference(&snapshot, BackendPreference::Gpu)
-            .expect("warm load gpu 2");
-    let warm2_load_s = t_warm2.elapsed().as_secs_f64();
-    assert!(
-        warm_model2.loaded_gpu_cache(),
-        "warm2 load MUST hit mmap cache"
-    );
-    drop(warm_model2);
-
-    eprintln!(
-        "[WCACHE {device}] cache={cache_mb:.1}MB base={base_load_s:.3}s cold_write={cold_load_s:.3}s warm1={warm1_load_s:.3}s warm2={warm2_load_s:.3}s base/warm1={:.2}x base/warm2={:.2}x cold_text={:?} warm_text={:?}",
-        base_load_s / warm1_load_s,
-        base_load_s / warm2_load_s,
-        cold_tx.text,
-        warm_tx.text
-    );
-    assert_eq!(
-        cold_tx.text, warm_tx.text,
-        "cold vs warm transcript mismatch"
-    );
-
-    let _ = std::fs::remove_dir_all(&cache_dir);
-    unsafe {
-        std::env::remove_var("STARLING_GPU_CACHE_DIR");
-    }
 }
 
 #[cfg(any(

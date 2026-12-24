@@ -7,22 +7,12 @@ on:
   pull_request:
     paths: &paths
       - 'tests/**'
-      - 'benchmarks/**'
       - 'scripts/**'
       - 'docs/**'
-      - 'quants/**'
       - 'packages/**'
-      - 'tools/**'
-      - 'apps/desktop-gpui/crates/dictation/src/client.rs'
-      - 'cpp/**'
-      - 'backends/**'
-      - 'third_party/**'
-      - 'CMakeLists.txt'
-      - 'CMakePresets.json'
       - 'pyproject.toml'
       - 'uv.lock'
       - '.github/workflows/test.yml'
-      - '.github/workflows/release-starling-serve.yml'
       - '.github/workflows/nightly.yml'
   push:
     branches: [master]

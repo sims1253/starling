@@ -16,6 +16,7 @@
 //! - [`daemon`] — always-on OS-local IPC daemon (`starlingd`).
 //! - [`client`] — synchronous IPC client used by `starling` CLI and tests.
 
+pub mod auth;
 pub mod capture;
 pub mod cleanup;
 pub mod client;
@@ -24,6 +25,7 @@ pub mod download;
 pub mod engine_worker;
 pub mod gpu_probe;
 pub mod models;
+pub mod platform;
 pub mod protocol;
 pub mod schema;
 pub mod store;

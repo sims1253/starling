@@ -8,11 +8,6 @@ repository = "https://github.com/sims1253/starling"
 description = "Starling desktop dictation core: audio prep, transcription client, session storage, and capture"
 
 [dependencies]
-# `Bytes::from_owner` wraps the caller's shared recording buffer without
-# copying it, so the transcription upload adds no second WAV in memory
-# (issue #235). Already in the tree via reqwest/hyper. `from_owner` needs
-# bytes >= 1.9.
-bytes = "1.9"
 # Lossless at-rest history audio (#342): flacenc encodes, claxon (an
 # independent implementation) decodes and verifies every file before the
 # journal it replaces is removed; md-5 checks the FLAC STREAMINFO signature

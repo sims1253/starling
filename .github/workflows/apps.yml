@@ -41,22 +41,11 @@ jobs:
         with:
           base: master
           filters: |
-            native: &native
-              - 'cpp/**'
-              - 'backends/native/**'
-              - 'third_party/**'
-              - 'CMakeLists.txt'
-              - 'CMakePresets.json'
-              - 'scripts/apply_ggml_patches.sh'
-              - '.github/workflows/apps.yml'
             contracts:
-              - *native
-              - 'benchmarks/experiments/**'
-              - 'backends/**'
-              - 'quants/**'
               - 'packages/**'
               - 'pyproject.toml'
               - 'uv.lock'
+              - '.github/workflows/apps.yml'
             android:
               - 'apps/mobile/**'
               - 'packages/contracts/**'
@@ -74,25 +63,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          submodules: recursive
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
       - name: Fail on uv lockfile drift
-        # Root pyproject.toml gate (E16): the starling-tools dependency set.
-        # quants is gated by --locked below.
         run: uv lock --check
-      - name: Build real HTTP handlers with a deterministic test engine
-        run: |
-          cmake --preset native-cpu
-          cmake --build build/native-cpu --target starling-serve-contract-fixture -j2
-      - name: Test the experiments harness against the same fixture
-        run: |
-          uv run --no-project --python 3.12 python -m unittest discover -s benchmarks/experiments -p 'test_*.py'
-          uv run --no-project --python 3.12 python benchmarks/experiments/run_experiment.py demo \
-            --binary build/native-cpu/starling-serve-contract-fixture --out-dir build/experiments/demo
-      - run: python -m unittest discover -s backends/native/tests -v
-      - run: python -m unittest discover -s quants/tests -v
-      - run: uv run --project quants --locked starling-quants check
       - name: Validate OpenAPI
         run: uv run --no-project --with openapi-spec-validator python -c "import json; from openapi_spec_validator import validate; validate(json.load(open('packages/contracts/openapi.json')))"
 

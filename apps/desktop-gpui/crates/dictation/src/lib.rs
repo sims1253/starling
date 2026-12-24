@@ -1,5 +1,5 @@
-//! Dictation logic and IO without UI: audio prep, the transcription
-//! client, storage v2, settings, the bundled engine, and capture.
+//! Dictation logic and IO without UI: audio prep, cancellation token,
+//! storage v2, dictation settings, model downloads, and capture.
 
 pub mod audio;
 pub mod client;
@@ -13,5 +13,4 @@ pub mod recorder;
 pub mod settings;
 pub mod storage;
 pub mod store_v2;
-pub mod speedcheck;
 pub mod vocab_miner;

@@ -5,17 +5,11 @@
 //! All launches validate buffer lengths, integer widths, and WGPU 65,535-workgroup
 //! dimension limits before invoking `unsafe { launch_unchecked }`.
 
-use crate::backend::{
-    BackendKind, ComputeBackend, ComputeDeviceInfo, CpuSimdBackend, check_linear_dims, checked_mul,
-};
-use crate::tensor::{LinearWeight, PackedWeightData};
+use crate::backend::{BackendKind, ComputeBackend, ComputeDeviceInfo, CpuSimdBackend};
+use crate::tensor::LinearWeight;
 use crate::{EngineError, Result};
-use cubecl::calculate_cube_count_elemwise;
 use cubecl::prelude::*;
 use std::sync::Arc;
-
-const MAX_WG_PER_DIM: usize = 65_535;
-const ELEMWISE_BLOCK: usize = 256;
 
 // ---------------------------------------------------------------------------
 // CubeCL kernel definitions
@@ -83,127 +77,6 @@ pub fn swiglu_kernel(gate: &[f32], up: &[f32], out: &mut [f32], n: u32) {
     }
 }
 
-/// Elementwise in-place SiLU activation: `x[i] = x[i] / (1 + exp(-x[i]))`.
-#[cube(launch_unchecked)]
-pub fn silu_kernel(x: &mut [f32], n: u32) {
-    let idx = ABSOLUTE_POS;
-    if idx < n as usize {
-        let v = x[idx];
-        x[idx] = v / (1.0f32 + (-v).exp());
-    }
-}
-
-/// Gated Linear Unit with sigmoid gate over `[rows, 2 * dim]`.
-#[cube(launch_unchecked)]
-pub fn glu_sigmoid_kernel(x: &[f32], out: &mut [f32], total: u32, dim: u32) {
-    let idx = ABSOLUTE_POS;
-    if idx < total as usize {
-        let d = dim as usize;
-        let r = idx / d;
-        let c = idx % d;
-        let a = x[r * 2usize * d + c];
-        let b = x[r * 2usize * d + d + c];
-        out[idx] = a / (1.0f32 + (-b).exp());
-    }
-}
-
-/// In-place NeoX (`rotate_half`) RoPE kernel over `[seq_len, num_heads, head_dim]`.
-#[cube(launch_unchecked)]
-pub fn rope_neox_kernel(
-    x: &mut [f32],
-    total_pairs: u32,
-    num_heads: u32,
-    head_dim: u32,
-    pos_offset: u32,
-    theta: f32,
-) {
-    let idx = ABSOLUTE_POS;
-    if idx < total_pairs as usize {
-        let half = (head_dim / 2u32) as usize;
-        let i = idx % half;
-        let rem = idx / half;
-        let nh = num_heads as usize;
-        let h = rem % nh;
-        let t = rem / nh;
-        let hd = head_dim as usize;
-        let base = (t * nh + h) * hd;
-        let exp_val = (2usize * i) as f32 / (head_dim as f32);
-        let inv_freq = 1.0f32 / theta.powf(exp_val);
-        let angle = ((pos_offset as usize + t) as f32) * inv_freq;
-        let c = angle.cos();
-        let s = angle.sin();
-        let x0 = x[base + i];
-        let x1 = x[base + half + i];
-        x[base + i] = x0 * c - x1 * s;
-        x[base + half + i] = x1 * c + x0 * s;
-    }
-}
-
-/// Shared-memory 16x16 tiled linear GEMM kernel with coalesced weight loads:
-/// `out[row, col] = sum_k x[row, k] * w[col, k] + bias[col]`.
-#[cube(launch_unchecked)]
-pub fn linear_f32_tiled_kernel(
-    x: &[f32],
-    w: &[f32],
-    bias: &[f32],
-    out: &mut [f32],
-    rows: u32,
-    in_features: u32,
-    out_features: u32,
-    has_bias: u32,
-    #[comptime] tile: usize,
-) {
-    let tx = UNIT_POS_X as usize;
-    let ty = UNIT_POS_Y as usize;
-    let row = CUBE_POS_Y as usize * tile + ty;
-    let col = CUBE_POS_X as usize * tile + tx;
-    let m = rows as usize;
-    let k_dim = in_features as usize;
-    let n_dim = out_features as usize;
-
-    // Pad tile stride by 1 to avoid shared-memory bank conflicts on transposed writes.
-    let stride_s = tile + 1usize;
-    let mut tile_x: Shared<[f32]> = Shared::new_slice(tile * stride_s);
-    let mut tile_w: Shared<[f32]> = Shared::new_slice(tile * stride_s);
-
-    let mut acc = 0.0f32;
-    let tile_u = tile as u32;
-    let num_tiles = in_features.div_ceil(tile_u);
-    let mut kt = 0u32;
-    while kt < num_tiles {
-        let kx = (kt * tile_u) as usize + tx;
-        if row < m && kx < k_dim {
-            tile_x[ty * stride_s + tx] = x[row * k_dim + kx];
-        } else {
-            tile_x[ty * stride_s + tx] = 0.0f32;
-        }
-        // Coalesced load: adjacent tx lanes read contiguous K elements of row (cube_x * tile + ty).
-        let w_row = CUBE_POS_X as usize * tile + ty;
-        if w_row < n_dim && kx < k_dim {
-            tile_w[tx * stride_s + ty] = w[w_row * k_dim + kx];
-        } else {
-            tile_w[tx * stride_s + ty] = 0.0f32;
-        }
-        sync_cube();
-
-        let mut p = 0u32;
-        while p < tile_u {
-            let pus = p as usize;
-            acc += tile_x[ty * stride_s + pus] * tile_w[pus * stride_s + tx];
-            p += 1u32;
-        }
-        sync_cube();
-        kt += 1u32;
-    }
-
-    if row < m && col < n_dim {
-        if has_bias != 0u32 {
-            acc += bias[col];
-        }
-        out[row * n_dim + col] = acc;
-    }
-}
-
 /// Depthwise 1D convolution over time-major `[seq_len, channels]` input with bias & optional SiLU.
 #[cube(launch_unchecked)]
 pub fn depthwise_conv1d_kernel(
@@ -267,39 +140,6 @@ impl CubeclBackend {
             cpu_fallback: CpuSimdBackend::new(),
         }
     }
-
-    #[inline]
-    fn alloc_f32(&self, data: &[f32]) -> cubecl::server::Handle {
-        self.client.create_from_slice(f32::as_bytes(data))
-    }
-
-    #[inline]
-    fn read_f32(&self, handle: cubecl::server::Handle, dst: &mut [f32]) -> Result<()> {
-        let bytes = self
-            .client
-            .read_one(handle)
-            .map_err(|e| EngineError::Backend {
-                backend: self.device_name.clone(),
-                message: format!("GPU readback failed: {e:?}"),
-            })?;
-        let slice = f32::from_bytes(&bytes);
-        if slice.len() < dst.len() {
-            return Err(EngineError::Backend {
-                backend: self.device_name.clone(),
-                message: format!(
-                    "truncated readback: got {} floats, expected {}",
-                    slice.len(),
-                    dst.len()
-                ),
-            });
-        }
-        dst.copy_from_slice(&slice[..dst.len()]);
-        Ok(())
-    }
-
-    fn elemwise_count(&self, total: usize) -> CubeCount {
-        calculate_cube_count_elemwise(&self.client, total, CubeDim::new_1d(ELEMWISE_BLOCK as u32))
-    }
 }
 
 impl ComputeBackend for CubeclBackend {
@@ -316,55 +156,7 @@ impl ComputeBackend for CubeclBackend {
     }
 
     fn linear(&self, x: &[f32], rows: usize, w: &LinearWeight, out: &mut [f32]) -> Result<()> {
-        check_linear_dims(x, rows, w, out)?;
-        // Single-token GEMV & quantized/BF16 weights stay on SIMD CPU for host-resident models
-        // to avoid uploading full weight matrices on every call.
-        let PackedWeightData::F32(wf) = w.data() else {
-            return self.cpu_fallback.linear(x, rows, w, out);
-        };
-        let flops = rows
-            .saturating_mul(w.out_features())
-            .saturating_mul(w.in_features());
-        const TILE: usize = 16;
-        let gx = w.out_features().div_ceil(TILE);
-        let gy = rows.div_ceil(TILE);
-        if rows < 8 || flops < 64 * 1024 || gx > MAX_WG_PER_DIM || gy > MAX_WG_PER_DIM {
-            return self.cpu_fallback.linear(x, rows, w, out);
-        }
-        let (Ok(rows_u), Ok(in_u), Ok(out_u)) = (
-            u32::try_from(rows),
-            u32::try_from(w.in_features()),
-            u32::try_from(w.out_features()),
-        ) else {
-            return self.cpu_fallback.linear(x, rows, w, out);
-        };
-
-        let x_h = self.alloc_f32(x);
-        let w_h = self.alloc_f32(wf);
-        let zero_bias = [0.0f32; 1];
-        let (b_h, b_len, has_bias) = match w.bias() {
-            Some(b) => (self.alloc_f32(b), b.len(), 1u32),
-            None => (self.alloc_f32(&zero_bias), 1usize, 0u32),
-        };
-        let out_h = self.client.empty(out.len() * std::mem::size_of::<f32>());
-
-        unsafe {
-            linear_f32_tiled_kernel::launch_unchecked(
-                &self.client,
-                CubeCount::Static(gx as u32, gy as u32, 1),
-                CubeDim::new_2d(TILE as u32, TILE as u32),
-                BufferArg::from_raw_parts(x_h, x.len()),
-                BufferArg::from_raw_parts(w_h, wf.len()),
-                BufferArg::from_raw_parts(b_h, b_len),
-                BufferArg::from_raw_parts(out_h.clone(), out.len()),
-                rows_u,
-                in_u,
-                out_u,
-                has_bias,
-                TILE,
-            );
-        }
-        self.read_f32(out_h, out)
+        self.cpu_fallback.linear(x, rows, w, out)
     }
 
     fn rms_norm(
@@ -376,41 +168,7 @@ impl ComputeBackend for CubeclBackend {
         eps: f32,
         out: &mut [f32],
     ) -> Result<()> {
-        if dim == 0 {
-            return Err(EngineError::InvalidInput("rms_norm dim must be > 0".into()));
-        }
-        let total = checked_mul(rows, dim, "rms_norm")?;
-        if x.len() != total || out.len() != total || weight.len() != dim {
-            return Err(EngineError::InvalidInput(
-                "rms_norm buffer length mismatch".into(),
-            ));
-        }
-        let Ok(dim_u) = u32::try_from(dim) else {
-            return self.cpu_fallback.rms_norm(x, rows, dim, weight, eps, out);
-        };
-        if total < 8192 || rows == 0 || rows > MAX_WG_PER_DIM {
-            return self.cpu_fallback.rms_norm(x, rows, dim, weight, eps, out);
-        }
-        let x_h = self.alloc_f32(x);
-        let w_h = self.alloc_f32(weight);
-        let out_h = self.client.empty(total * std::mem::size_of::<f32>());
-        const BLOCK: usize = 256;
-        debug_assert!(BLOCK.is_power_of_two());
-        unsafe {
-            rmsnorm_kernel::launch_unchecked(
-                &self.client,
-                CubeCount::Static(rows as u32, 1, 1),
-                CubeDim::new_1d(BLOCK as u32),
-                BufferArg::from_raw_parts(x_h, x.len()),
-                BufferArg::from_raw_parts(w_h, weight.len()),
-                BufferArg::from_raw_parts(out_h.clone(), total),
-                dim_u,
-                eps,
-                (BLOCK / 2) as u32,
-                BLOCK,
-            );
-        }
-        self.read_f32(out_h, out)
+        self.cpu_fallback.rms_norm(x, rows, dim, weight, eps, out)
     }
 
     fn rope_neox(
@@ -422,129 +180,20 @@ impl ComputeBackend for CubeclBackend {
         pos_offset: usize,
         theta: f32,
     ) -> Result<()> {
-        if !head_dim.is_multiple_of(2) {
-            return Err(EngineError::InvalidInput(format!(
-                "rope_neox requires even head_dim, got {head_dim}"
-            )));
-        }
-        let total = checked_mul(checked_mul(seq_len, num_heads, "rope")?, head_dim, "rope")?;
-        if x.len() != total {
-            return Err(EngineError::InvalidInput(
-                "rope_neox buffer length mismatch".into(),
-            ));
-        }
-        let total_pairs = total / 2;
-        if total_pairs < 8192 {
-            return self
-                .cpu_fallback
-                .rope_neox(x, seq_len, num_heads, head_dim, pos_offset, theta);
-        }
-        let (Ok(tp_u), Ok(nh_u), Ok(hd_u), Ok(po_u)) = (
-            u32::try_from(total_pairs),
-            u32::try_from(num_heads),
-            u32::try_from(head_dim),
-            u32::try_from(pos_offset),
-        ) else {
-            return self
-                .cpu_fallback
-                .rope_neox(x, seq_len, num_heads, head_dim, pos_offset, theta);
-        };
-        let x_h = self.alloc_f32(x);
-        unsafe {
-            rope_neox_kernel::launch_unchecked(
-                &self.client,
-                self.elemwise_count(total_pairs),
-                CubeDim::new_1d(ELEMWISE_BLOCK as u32),
-                BufferArg::from_raw_parts(x_h.clone(), total),
-                tp_u,
-                nh_u,
-                hd_u,
-                po_u,
-                theta,
-            );
-        }
-        self.read_f32(x_h, x)
+        self.cpu_fallback
+            .rope_neox(x, seq_len, num_heads, head_dim, pos_offset, theta)
     }
 
     fn swiglu(&self, gate: &[f32], up: &[f32], out: &mut [f32]) -> Result<()> {
-        if gate.len() != up.len() || gate.len() != out.len() {
-            return Err(EngineError::InvalidInput(
-                "swiglu buffer length mismatch".into(),
-            ));
-        }
-        let n = gate.len();
-        let Ok(n_u) = u32::try_from(n) else {
-            return self.cpu_fallback.swiglu(gate, up, out);
-        };
-        if n < 16_384 {
-            return self.cpu_fallback.swiglu(gate, up, out);
-        }
-        let g_h = self.alloc_f32(gate);
-        let u_h = self.alloc_f32(up);
-        let o_h = self.client.empty(n * std::mem::size_of::<f32>());
-        unsafe {
-            swiglu_kernel::launch_unchecked(
-                &self.client,
-                self.elemwise_count(n),
-                CubeDim::new_1d(ELEMWISE_BLOCK as u32),
-                BufferArg::from_raw_parts(g_h, n),
-                BufferArg::from_raw_parts(u_h, n),
-                BufferArg::from_raw_parts(o_h.clone(), n),
-                n_u,
-            );
-        }
-        self.read_f32(o_h, out)
+        self.cpu_fallback.swiglu(gate, up, out)
     }
 
     fn silu_inplace(&self, x: &mut [f32]) -> Result<()> {
-        let n = x.len();
-        let Ok(n_u) = u32::try_from(n) else {
-            return self.cpu_fallback.silu_inplace(x);
-        };
-        if n < 16_384 {
-            return self.cpu_fallback.silu_inplace(x);
-        }
-        let x_h = self.alloc_f32(x);
-        unsafe {
-            silu_kernel::launch_unchecked(
-                &self.client,
-                self.elemwise_count(n),
-                CubeDim::new_1d(ELEMWISE_BLOCK as u32),
-                BufferArg::from_raw_parts(x_h.clone(), n),
-                n_u,
-            );
-        }
-        self.read_f32(x_h, x)
+        self.cpu_fallback.silu_inplace(x)
     }
 
     fn glu_sigmoid(&self, x: &[f32], rows: usize, dim: usize, out: &mut [f32]) -> Result<()> {
-        let total = checked_mul(rows, dim, "glu_sigmoid")?;
-        let in_len = checked_mul(total, 2, "glu_sigmoid")?;
-        if x.len() != in_len || out.len() != total {
-            return Err(EngineError::InvalidInput(
-                "glu_sigmoid buffer length mismatch".into(),
-            ));
-        }
-        let (Ok(tot_u), Ok(dim_u)) = (u32::try_from(total), u32::try_from(dim)) else {
-            return self.cpu_fallback.glu_sigmoid(x, rows, dim, out);
-        };
-        if total < 16_384 {
-            return self.cpu_fallback.glu_sigmoid(x, rows, dim, out);
-        }
-        let x_h = self.alloc_f32(x);
-        let o_h = self.client.empty(total * std::mem::size_of::<f32>());
-        unsafe {
-            glu_sigmoid_kernel::launch_unchecked(
-                &self.client,
-                self.elemwise_count(total),
-                CubeDim::new_1d(ELEMWISE_BLOCK as u32),
-                BufferArg::from_raw_parts(x_h, in_len),
-                BufferArg::from_raw_parts(o_h.clone(), total),
-                tot_u,
-                dim_u,
-            );
-        }
-        self.read_f32(o_h, out)
+        self.cpu_fallback.glu_sigmoid(x, rows, dim, out)
     }
 
     fn attention_gqa(
@@ -580,68 +229,17 @@ impl ComputeBackend for CubeclBackend {
         apply_silu: bool,
         out: &mut [f32],
     ) -> Result<()> {
-        let total = checked_mul(seq_len, channels, "dwconv1d")?;
-        let w_len = checked_mul(channels, kernel_size, "dwconv1d weight")?;
-        if x.len() != total || out.len() != total || weight.len() != w_len || bias.len() != channels
-        {
-            return Err(EngineError::InvalidInput(
-                "depthwise_conv1d buffer length mismatch".into(),
-            ));
-        }
-        let (Ok(tot_u), Ok(sl_u), Ok(ch_u), Ok(ks_u), Ok(pad_u)) = (
-            u32::try_from(total),
-            u32::try_from(seq_len),
-            u32::try_from(channels),
-            u32::try_from(kernel_size),
-            u32::try_from(padding),
-        ) else {
-            return self.cpu_fallback.depthwise_conv1d_time_major(
-                x,
-                seq_len,
-                channels,
-                weight,
-                bias,
-                kernel_size,
-                padding,
-                apply_silu,
-                out,
-            );
-        };
-        if total < 16_384 {
-            return self.cpu_fallback.depthwise_conv1d_time_major(
-                x,
-                seq_len,
-                channels,
-                weight,
-                bias,
-                kernel_size,
-                padding,
-                apply_silu,
-                out,
-            );
-        }
-        let x_h = self.alloc_f32(x);
-        let w_h = self.alloc_f32(weight);
-        let b_h = self.alloc_f32(bias);
-        let o_h = self.client.empty(total * std::mem::size_of::<f32>());
-        unsafe {
-            depthwise_conv1d_kernel::launch_unchecked(
-                &self.client,
-                self.elemwise_count(total),
-                CubeDim::new_1d(ELEMWISE_BLOCK as u32),
-                BufferArg::from_raw_parts(x_h, total),
-                BufferArg::from_raw_parts(w_h, w_len),
-                BufferArg::from_raw_parts(b_h, channels),
-                BufferArg::from_raw_parts(o_h.clone(), total),
-                tot_u,
-                sl_u,
-                ch_u,
-                ks_u,
-                pad_u,
-                u32::from(apply_silu),
-            );
-        }
-        self.read_f32(o_h, out)
+        self.cpu_fallback.depthwise_conv1d_time_major(
+            x,
+            seq_len,
+            channels,
+            weight,
+            bias,
+            kernel_size,
+            padding,
+            apply_silu,
+            out,
+        )
     }
 }
 
