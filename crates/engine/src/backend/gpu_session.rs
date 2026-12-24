@@ -3482,9 +3482,9 @@ pub fn launch_linear_dev(
 
     // Fast small-batch GEMM for decoder prompt prefill and speculative verification
     // (`1 <= rows <= 16`): uses coalesced 4-row × multi-plane kernels (100% coalesced
-    // k-contiguous weight loads shared via 3-5 KB LDS across 1/2/4 planes, zero register
-    // spills, exact f32 parity with GEMV).
-    if rows <= 16 && k.is_multiple_of(32) {
+    // k-contiguous weight loads shared via 2-5 KB LDS across 1/2/4 planes, zero register
+    // spills, exact f32 input + f32 accumulation parity with GEMV).
+    if rows <= 16 {
         let max_units = client.properties().hardware.max_units_per_cube;
         if let Some(ps) = fixed_plane_size(client) {
             let num_planes = if rows <= 4 {
@@ -3496,7 +3496,29 @@ pub fn launch_linear_dev(
             };
             if ps.saturating_mul(num_planes as u32) <= max_units {
                 match &w.kind {
-                    GpuWeightKind::PackedQ4_0 { scales, qs_u32 } => {
+                    GpuWeightKind::PackedF16(wh) if k.is_multiple_of(4) => {
+                        unsafe {
+                            super::gpu_wt_kernels::gemm_f16_4row_mplane_kernel::launch_unchecked(
+                                client,
+                                CubeCount::Static(n.div_ceil(4) as u32, 1, 1),
+                                CubeDim::new_2d(ps, num_planes as u32),
+                                BufferArg::from_raw_parts(x.clone(), rows * k / 4),
+                                BufferArg::from_raw_parts(wh.clone(), n * k / 4),
+                                BufferArg::from_raw_parts(b_h, b_len),
+                                BufferArg::from_raw_parts(out.clone(), rows * n),
+                                rows as u32,
+                                k as u32,
+                                n as u32,
+                                has_bias,
+                                add_r,
+                                res_scale,
+                                ps,
+                                num_planes,
+                            );
+                        }
+                        return;
+                    }
+                    GpuWeightKind::PackedQ4_0 { scales, qs_u32 } if k.is_multiple_of(32) => {
                         unsafe {
                             super::gpu_wt_kernels::gemm_q4_0_4row_mplane_kernel::launch_unchecked(
                                 client,
@@ -3520,7 +3542,8 @@ pub fn launch_linear_dev(
                         return;
                     }
                     GpuWeightKind::PackedQ8_0 { scales, qs_u32 }
-                        if super::gpu_fast_gemm::supports_vec4_u32(client) =>
+                        if k.is_multiple_of(32)
+                            && super::gpu_fast_gemm::supports_vec4_u32(client) =>
                     {
                         unsafe {
                             super::gpu_wt_kernels::gemm_q8_0_4row_mplane_kernel::launch_unchecked(
@@ -4260,7 +4283,10 @@ fn launch_ffn_swiglu_dev(
                     }
                 }
             }
-            (GpuWeightKind::PackedF16(wg), GpuWeightKind::PackedF16(wu)) if rows > 1 => {
+            // Keep small-M (`rows <= 16`) `PackedF16` on the `f32`-input / `f32`-accumulating
+            // `gemm_f16_4row_mplane_kernel` path below so decoder speculative verification matches
+            // single-token greedy arithmetic instead of rounding activations/partial sums to `f16`.
+            (GpuWeightKind::PackedF16(wg), GpuWeightKind::PackedF16(wu)) if rows > 16 => {
                 unsafe {
                     super::gpu_fast_gemm::gemm_f16_pre_32x64_swiglu_kernel::launch_unchecked(
                         client,
@@ -5027,7 +5053,7 @@ impl GpuCohere2Session {
                     !prefer_cmma && max_bindings >= 8
                 }
                 (GpuWeightKind::PackedF16Wt(_), GpuWeightKind::PackedF16Wt(_)) => !prefer_cmma,
-                (GpuWeightKind::PackedF16(_), GpuWeightKind::PackedF16(_)) => t_enc > 1,
+                (GpuWeightKind::PackedF16(_), GpuWeightKind::PackedF16(_)) => t_enc > 16,
                 _ => false,
             }
         };
@@ -6145,7 +6171,48 @@ impl GpuCohere2Session {
         spec: &mut crate::cohere2::decoder::SpeculativeOptions<'_>,
         cancel: &CancelToken,
     ) -> Result<(Vec<i32>, crate::cohere2::decoder::SpeculativeStats)> {
-        if spec.max_draft == 0 {
+        // `PackedF16` weights match single-token greedy's `f32`-input / `f32`-accumulator
+        // arithmetic only on `gemm_f16_4row_mplane_kernel` (up to `4 * max_planes <= 16` rows).
+        // Larger batches or subgroup-less devices would fall back to `gemm_f16_pre_*`, which
+        // rounds activations and 16-tap partial sums to `f16` and can diverge on close logits.
+        let has_f16_dec = matches!(self.dec_embed.kind, GpuWeightKind::PackedF16(_))
+            || self.dec_layers.iter().any(|dl| {
+                matches!(dl.self_qkv.kind, GpuWeightKind::PackedF16(_))
+                    || matches!(dl.self_o.kind, GpuWeightKind::PackedF16(_))
+                    || matches!(dl.cross_q.kind, GpuWeightKind::PackedF16(_))
+                    || matches!(dl.cross_o.kind, GpuWeightKind::PackedF16(_))
+                    || matches!(dl.ffn_gate.kind, GpuWeightKind::PackedF16(_))
+                    || matches!(dl.ffn_up.kind, GpuWeightKind::PackedF16(_))
+                    || matches!(dl.ffn_down.kind, GpuWeightKind::PackedF16(_))
+            });
+        let effective_max_draft = if has_f16_dec {
+            let max_f32_batch = if self.dec_hidden.is_multiple_of(4)
+                && self.dec_inter.is_multiple_of(4)
+                && let Some(ps) = fixed_plane_size(&self.client)
+            {
+                let max_planes = (self.client.properties().hardware.max_units_per_cube / ps).min(4);
+                if max_planes >= 4 {
+                    16usize
+                } else if max_planes >= 2 {
+                    8usize
+                } else if max_planes >= 1 {
+                    4usize
+                } else {
+                    1usize
+                }
+            } else {
+                1usize
+            };
+            if max_f32_batch <= 1 {
+                let toks =
+                    self.decode_greedy_dev(enc_proj, t_enc, valid_enc, prompt_ids, eos_id, cancel)?;
+                return Ok((toks, crate::cohere2::decoder::SpeculativeStats::default()));
+            }
+            spec.max_draft.min(max_f32_batch - 1)
+        } else {
+            spec.max_draft
+        };
+        if effective_max_draft == 0 {
             let toks =
                 self.decode_greedy_dev(enc_proj, t_enc, valid_enc, prompt_ids, eos_id, cancel)?;
             return Ok((toks, crate::cohere2::decoder::SpeculativeStats::default()));
@@ -6200,7 +6267,7 @@ impl GpuCohere2Session {
             })
             .collect();
 
-        let max_batch = 1 + spec.max_draft;
+        let max_batch = 1 + effective_max_draft;
         let max_l = prompt_ids.len().max(max_batch);
         let dh = self.client.empty(max_l * h_dec * f32_b);
         let u = self.client.empty(max_l * h_dec * f32_b);
@@ -6375,7 +6442,7 @@ impl GpuCohere2Session {
                 break;
             }
 
-            let cap = spec.max_draft.min(remaining_kv - 1);
+            let cap = effective_max_draft.min(remaining_kv - 1);
             let mut draft = if cap > 0 {
                 let mut d = (spec.propose)(&out_tokens, cap);
                 if d.len() > cap {

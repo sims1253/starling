@@ -1665,4 +1665,73 @@ fn gpu_packed_q4_0_and_small_m_q8_0_and_argmax_rows_match_cpu() {
             assert!((v - 3.5).abs() < 1e-6);
         }
     }
+
+    // 5. Small-M PackedF16 verification GEMM (`gemm_f16_4row_mplane_kernel`) keeps
+    // `f32` activations + `f32` accumulation across 1/2/4-plane batch sizes.
+    {
+        let (k, n) = (128usize, 67usize);
+        let wf: Vec<f32> = (0..n * k)
+            .map(|i| ((i as f32) * 0.029).sin() * 0.6)
+            .collect();
+        let mut f16_bytes = Vec::with_capacity(wf.len() * 2);
+        for &v in &wf {
+            f16_bytes.extend_from_slice(&half::f16::from_f32(v).to_bits().to_le_bytes());
+        }
+        let w = LinearWeight::from_view(
+            starling_engine::tensor::TensorView {
+                dtype: Dtype::F16,
+                shape: &[n, k],
+                data: &f16_bytes,
+            },
+            None,
+        )
+        .unwrap();
+        let ref_f16 = LinearWeight::from_f32(
+            n,
+            k,
+            wf.iter()
+                .map(|&v| half::f16::from_f32(v).to_f32())
+                .collect(),
+            None,
+        )
+        .unwrap();
+        let gw_f16 = GpuWeight::upload_with_policy(client, &w, GpuQuantPolicy::F16, true).unwrap();
+        assert!(matches!(
+            gw_f16.kind,
+            GpuWeightKind::PackedF16(_) | GpuWeightKind::PackedBf16(_)
+        ));
+        for rows in [1usize, 2, 4, 7, 13, 16] {
+            // Include large activations (`~250.0`) so any accidental `f16` rounding of `x`
+            // (`f16` ULP = 0.25) or 16-tap partial sums (`f16` ULP = 2.0) would cause > 5.0
+            // error, while `f32` accumulation stays within ~1e-2 (a few f32 ULPs at ~1e4).
+            let x: Vec<f32> = (0..rows * k)
+                .map(|i| ((i as f32) * 0.017).cos() * 250.0)
+                .collect();
+            let mut y_f16w_f32acc = vec![0.0f32; rows * n];
+            cpu.linear(&x, rows, &ref_f16, &mut y_f16w_f32acc).unwrap();
+            let x_h = client.create_from_slice(f32::as_bytes(&x));
+            let y_h = client.empty(rows * n * 4);
+            launch_linear_dev(client, &x_h, rows, &gw_f16, &y_h, &zero_bias, false, 1.0);
+            let y_gpu = read_f32(y_h, rows * n);
+            assert_all_close(
+                &format!("gemm_f16_4row_mplane(rows={rows})"),
+                &y_f16w_f32acc,
+                &y_gpu,
+                2e-2,
+            );
+            // Also verify batch row 0 matches single-row GPU GEMV (`rows=1`).
+            if rows > 1 {
+                let x0_h = client.create_from_slice(f32::as_bytes(&x[..k]));
+                let y0_h = client.empty(n * 4);
+                launch_linear_dev(client, &x0_h, 1, &gw_f16, &y0_h, &zero_bias, false, 1.0);
+                let y0_gpu = read_f32(y0_h, n);
+                assert_all_close(
+                    &format!("gemm_f16_4row_mplane_vs_gemv(rows={rows})"),
+                    &y0_gpu,
+                    &y_gpu[..n],
+                    2e-2,
+                );
+            }
+        }
+    }
 }

@@ -26,7 +26,35 @@ fn make_linear(seed: &mut usize, out_f: usize, in_f: usize, scale: f32) -> Linea
     LinearWeight::from_f32(out_f, in_f, make_vec(seed, out_f * in_f, scale, 0.0), None).unwrap()
 }
 
-fn tiny_decoder(max_length: usize) -> Cohere2Decoder {
+#[cfg(any(
+    feature = "wgpu",
+    feature = "vulkan",
+    feature = "metal",
+    feature = "cuda",
+    feature = "rocm",
+    feature = "cubecl-cpu"
+))]
+fn make_linear_bf16(seed: &mut usize, out_f: usize, in_f: usize, scale: f32) -> LinearWeight {
+    let vals = make_vec(seed, out_f * in_f, scale, 0.0);
+    let mut bytes = Vec::with_capacity(vals.len() * 2);
+    for v in vals {
+        bytes.extend_from_slice(&half::bf16::from_f32(v).to_bits().to_le_bytes());
+    }
+    LinearWeight::from_view(
+        starling_engine::tensor::TensorView {
+            dtype: Dtype::Bf16,
+            shape: &[out_f, in_f],
+            data: &bytes,
+        },
+        None,
+    )
+    .unwrap()
+}
+
+fn tiny_decoder_with(
+    max_length: usize,
+    mk_lin: fn(&mut usize, usize, usize, f32) -> LinearWeight,
+) -> Cohere2Decoder {
     let cfg = DecoderConfig {
         vocab_size: 64,
         hidden_size: 32,
@@ -41,29 +69,29 @@ fn tiny_decoder(max_length: usize) -> Cohere2Decoder {
         max_length,
     };
     let mut seed = 1usize;
-    let embed = make_linear(&mut seed, cfg.vocab_size, cfg.hidden_size, 0.3);
+    let embed = mk_lin(&mut seed, cfg.vocab_size, cfg.hidden_size, 0.3);
     let final_norm = make_vec(&mut seed, cfg.hidden_size, 0.1, 1.0);
     let kv_dim = cfg.num_kv_heads * cfg.head_dim;
     let layers = (0..cfg.num_layers)
         .map(|_| DecoderLayer {
             self_norm: make_vec(&mut seed, cfg.hidden_size, 0.1, 1.0),
-            self_q: make_linear(&mut seed, cfg.hidden_size, cfg.hidden_size, 0.2),
-            self_k: make_linear(&mut seed, kv_dim, cfg.hidden_size, 0.2),
-            self_v: make_linear(&mut seed, kv_dim, cfg.hidden_size, 0.2),
-            self_o: make_linear(&mut seed, cfg.hidden_size, cfg.hidden_size, 0.2),
+            self_q: mk_lin(&mut seed, cfg.hidden_size, cfg.hidden_size, 0.2),
+            self_k: mk_lin(&mut seed, kv_dim, cfg.hidden_size, 0.2),
+            self_v: mk_lin(&mut seed, kv_dim, cfg.hidden_size, 0.2),
+            self_o: mk_lin(&mut seed, cfg.hidden_size, cfg.hidden_size, 0.2),
             self_q_norm: make_vec(&mut seed, cfg.head_dim, 0.1, 1.0),
             self_k_norm: make_vec(&mut seed, cfg.head_dim, 0.1, 1.0),
             cross_norm: make_vec(&mut seed, cfg.hidden_size, 0.1, 1.0),
-            cross_q: make_linear(&mut seed, cfg.hidden_size, cfg.hidden_size, 0.2),
-            cross_k: make_linear(&mut seed, cfg.hidden_size, cfg.hidden_size, 0.2),
-            cross_v: make_linear(&mut seed, cfg.hidden_size, cfg.hidden_size, 0.2),
-            cross_o: make_linear(&mut seed, cfg.hidden_size, cfg.hidden_size, 0.2),
+            cross_q: mk_lin(&mut seed, cfg.hidden_size, cfg.hidden_size, 0.2),
+            cross_k: mk_lin(&mut seed, cfg.hidden_size, cfg.hidden_size, 0.2),
+            cross_v: mk_lin(&mut seed, cfg.hidden_size, cfg.hidden_size, 0.2),
+            cross_o: mk_lin(&mut seed, cfg.hidden_size, cfg.hidden_size, 0.2),
             cross_q_norm: make_vec(&mut seed, cfg.head_dim, 0.1, 1.0),
             cross_k_norm: make_vec(&mut seed, cfg.head_dim, 0.1, 1.0),
             ffn_norm: make_vec(&mut seed, cfg.hidden_size, 0.1, 1.0),
-            ffn_gate: make_linear(&mut seed, cfg.intermediate_size, cfg.hidden_size, 0.2),
-            ffn_up: make_linear(&mut seed, cfg.intermediate_size, cfg.hidden_size, 0.2),
-            ffn_down: make_linear(&mut seed, cfg.hidden_size, cfg.intermediate_size, 0.2),
+            ffn_gate: mk_lin(&mut seed, cfg.intermediate_size, cfg.hidden_size, 0.2),
+            ffn_up: mk_lin(&mut seed, cfg.intermediate_size, cfg.hidden_size, 0.2),
+            ffn_down: mk_lin(&mut seed, cfg.hidden_size, cfg.intermediate_size, 0.2),
         })
         .collect();
     Cohere2Decoder {
@@ -72,6 +100,22 @@ fn tiny_decoder(max_length: usize) -> Cohere2Decoder {
         layers,
         final_norm,
     }
+}
+
+fn tiny_decoder(max_length: usize) -> Cohere2Decoder {
+    tiny_decoder_with(max_length, make_linear)
+}
+
+#[cfg(any(
+    feature = "wgpu",
+    feature = "vulkan",
+    feature = "metal",
+    feature = "cuda",
+    feature = "rocm",
+    feature = "cubecl-cpu"
+))]
+fn tiny_decoder_bf16(max_length: usize) -> Cohere2Decoder {
+    tiny_decoder_with(max_length, make_linear_bf16)
 }
 
 fn tiny_enc_proj(t_enc: usize, h_dec: usize) -> Vec<f32> {
@@ -337,7 +381,7 @@ fn tokenizer_encode_for_draft_roundtrip_and_byte_fallback() {
 #[test]
 fn gpu_speculative_verifier_matches_greedy_across_q8_and_q4() {
     use cubecl::prelude::CubeElement;
-    use starling_engine::backend::gpu_session::GpuCohere2Session;
+    use starling_engine::backend::gpu_session::{GpuCohere2Session, GpuWeight, GpuWeightKind};
     use starling_engine::backend::{GpuQuantPolicy, try_default_gpu};
     use starling_engine::conformer::{ConvSubsampler, FastConformerConfig, FastConformerEncoder};
 
@@ -346,7 +390,9 @@ fn gpu_speculative_verifier_matches_greedy_across_q8_and_q4() {
         return;
     };
     let client = gpu.cubecl_client().expect("cubecl client").clone();
-    let dec = tiny_decoder(24);
+    // Use BF16 weights (matching real checkpoints) so each GpuQuantPolicy actually uploads
+    // PackedQ8_0, PackedQ4_0, PackedF16, and PackedBf16 rather than keeping F32.
+    let dec = tiny_decoder_bf16(24);
     let h_dec = dec.config.hidden_size;
     let enc_cfg = FastConformerConfig {
         n_mels: 32,
@@ -400,7 +446,25 @@ fn gpu_speculative_verifier_matches_greedy_across_q8_and_q4() {
     for policy in [
         GpuQuantPolicy::HybridF16EncQ8Dec,
         GpuQuantPolicy::HybridF16EncQ4Dec,
+        GpuQuantPolicy::F16,
+        GpuQuantPolicy::Bf16,
     ] {
+        let probe = GpuWeight::upload_with_policy(&client, &dec.embed, policy, true)
+            .expect("upload probe weight");
+        match policy {
+            GpuQuantPolicy::HybridF16EncQ8Dec => {
+                assert!(matches!(probe.kind, GpuWeightKind::PackedQ8_0 { .. }))
+            }
+            GpuQuantPolicy::HybridF16EncQ4Dec => {
+                assert!(matches!(probe.kind, GpuWeightKind::PackedQ4_0 { .. }))
+            }
+            GpuQuantPolicy::F16 => assert!(matches!(
+                probe.kind,
+                GpuWeightKind::PackedF16(_) | GpuWeightKind::PackedBf16(_)
+            )),
+            GpuQuantPolicy::Bf16 => assert!(matches!(probe.kind, GpuWeightKind::PackedBf16(_))),
+            GpuQuantPolicy::AllQ8_0 => unreachable!(),
+        }
         let session = GpuCohere2Session::upload(
             client.clone(),
             gpu.device_name().to_owned(),
@@ -417,13 +481,15 @@ fn gpu_speculative_verifier_matches_greedy_across_q8_and_q4() {
         assert!(!greedy.is_empty());
 
         // 1. Perfect oracle draft: 100% accepted, strictly fewer steps, exact parity.
+        // Use `max_draft = 20` (> 15) on `F16` too to verify batch clamping keeps
+        // `PackedF16` on the `f32`-accumulating verification kernel.
         {
             let mut propose = |prefix: &[i32], cap: usize| {
                 let off = prefix.len().min(greedy.len());
                 greedy[off..off + cap.min(greedy.len() - off)].to_vec()
             };
             let mut spec = SpeculativeOptions {
-                max_draft: 6,
+                max_draft: if policy == GpuQuantPolicy::F16 { 20 } else { 6 },
                 propose: &mut propose,
             };
             let (out, stats) = session

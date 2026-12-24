@@ -4324,16 +4324,6 @@ fn unpack_q4_hi4_scaled(word: u32, sc: f32) -> Vector<f32, Const<4>> {
 }
 
 #[cube]
-fn unpack_q8_u32_scaled(word: u32, sc: f32) -> Vector<f32, Const<4>> {
-    let mut v = Vector::<f32, Const<4>>::empty();
-    v.insert(0usize, ((((word << 24u32) as i32) >> 24i32) as f32) * sc);
-    v.insert(1usize, ((((word << 16u32) as i32) >> 24i32) as f32) * sc);
-    v.insert(2usize, ((((word << 8u32) as i32) >> 24i32) as f32) * sc);
-    v.insert(3usize, (((word as i32) >> 24i32) as f32) * sc);
-    v
-}
-
-#[cube]
 fn dot_vec4_f32(a: Vector<f32, Const<4>>, b: Vector<f32, Const<4>>) -> f32 {
     let p = a * b;
     (p.extract(0usize) + p.extract(1usize)) + (p.extract(2usize) + p.extract(3usize))
@@ -4644,162 +4634,6 @@ pub fn gemv_q4_0_smem_kernel(
             out[col] = out[col] + val;
         } else {
             out[col] = val;
-        }
-    }
-}
-
-/// Fast small-batch (`2 <= rows <= max_m`, `max_m <= 16`) `PackedQ4_0` plane GEMM.
-///
-/// Each plane owns 1 output row and streams each 4-bit weight block ONCE from DRAM
-/// while multiplying against all `rows` tokens of `x` hot in L1/L2 cache.
-/// Grid: `CubeCount::Static(n_dim, 1, 1)`, `CubeDim::new_1d(plane_size)`.
-#[cube(launch_unchecked)]
-pub fn gemm_q4_0_small_m_plane_kernel(
-    x: &[Vector<f32, Const<4>>],
-    w_scales: &[f32],
-    w_qs: &[Vector<u32, Const<2>>],
-    bias: &[f32],
-    out: &mut [f32],
-    rows: u32,
-    k_dim: u32,
-    n_dim: u32,
-    has_bias: u32,
-    add_residual: u32,
-    res_scale: f32,
-    #[comptime] plane_size: u32,
-    #[comptime] max_m: usize,
-) {
-    let row = CUBE_POS_X as usize;
-    let lane = UNIT_POS_X;
-    let m_u = rows as usize;
-    let n_u = n_dim as usize;
-    if row < n_u {
-        let k_s16 = k_dim / 16u32;
-        let k_v4 = (k_dim / 4u32) as usize;
-        let qb = row * (k_s16 as usize);
-        let sb = row * ((k_dim / 32u32) as usize);
-
-        let mut acc = Array::<f32>::new(max_m);
-        #[unroll]
-        for m in 0..max_m {
-            acc[m] = 0.0f32;
-        }
-
-        let mut ks = lane;
-        while ks < k_s16 {
-            let ksu = ks as usize;
-            let v = w_qs[qb + ksu];
-            let sc = w_scales[sb + ksu / 2usize];
-            let w0 = v.extract(0usize);
-            let w1 = v.extract(1usize);
-            let wa = unpack_q4_lo4_scaled(w0, sc);
-            let wb = unpack_q4_hi4_scaled(w0, sc);
-            let wc = unpack_q4_lo4_scaled(w1, sc);
-            let wd = unpack_q4_hi4_scaled(w1, sc);
-            let k4 = ksu * 4usize;
-
-            #[unroll]
-            for m in 0..max_m {
-                if m < m_u {
-                    let xb = m * k_v4 + k4;
-                    let d = (dot_vec4_f32(wa, x[xb]) + dot_vec4_f32(wb, x[xb + 1usize]))
-                        + (dot_vec4_f32(wc, x[xb + 2usize]) + dot_vec4_f32(wd, x[xb + 3usize]));
-                    acc[m] = acc[m] + d;
-                }
-            }
-            ks += plane_size;
-        }
-
-        let b_val = if has_bias != 0u32 { bias[row] } else { 0.0f32 };
-        #[unroll]
-        for m in 0..max_m {
-            let s = plane_sum(acc[m]);
-            if lane == 0u32 && m < m_u {
-                let val = s + b_val;
-                let oidx = m * n_u + row;
-                if add_residual != 0u32 {
-                    out[oidx] = out[oidx] + val * res_scale;
-                } else {
-                    out[oidx] = val;
-                }
-            }
-        }
-    }
-}
-
-/// Fast small-batch (`2 <= rows <= max_m`, `max_m <= 16`) `PackedQ8_0` plane GEMM.
-///
-/// Streams each 8-bit weight block ONCE from DRAM across all `rows` tokens (turning
-/// speculative verification & prompt prefill into ~1-token DRAM cost for `M <= 16`).
-/// Grid: `CubeCount::Static(n_dim, 1, 1)`, `CubeDim::new_1d(plane_size)`.
-#[cube(launch_unchecked)]
-pub fn gemm_q8_0_small_m_plane_kernel(
-    x: &[Vector<f32, Const<4>>],
-    w_scales: &[f32],
-    w_qs: &[Vector<u32, Const<4>>],
-    bias: &[f32],
-    out: &mut [f32],
-    rows: u32,
-    k_dim: u32,
-    n_dim: u32,
-    has_bias: u32,
-    add_residual: u32,
-    res_scale: f32,
-    #[comptime] plane_size: u32,
-    #[comptime] max_m: usize,
-) {
-    let row = CUBE_POS_X as usize;
-    let lane = UNIT_POS_X;
-    let m_u = rows as usize;
-    let n_u = n_dim as usize;
-    if row < n_u {
-        let k_s16 = k_dim / 16u32;
-        let k_v4 = (k_dim / 4u32) as usize;
-        let qb = row * (k_s16 as usize);
-        let sb = row * ((k_dim / 32u32) as usize);
-
-        let mut acc = Array::<f32>::new(max_m);
-        #[unroll]
-        for m in 0..max_m {
-            acc[m] = 0.0f32;
-        }
-
-        let mut ks = lane;
-        while ks < k_s16 {
-            let ksu = ks as usize;
-            let v = w_qs[qb + ksu];
-            let sc = w_scales[sb + ksu / 2usize];
-            let wa = unpack_q8_u32_scaled(v.extract(0usize), sc);
-            let wb = unpack_q8_u32_scaled(v.extract(1usize), sc);
-            let wc = unpack_q8_u32_scaled(v.extract(2usize), sc);
-            let wd = unpack_q8_u32_scaled(v.extract(3usize), sc);
-            let k4 = ksu * 4usize;
-
-            #[unroll]
-            for m in 0..max_m {
-                if m < m_u {
-                    let xb = m * k_v4 + k4;
-                    let d = (dot_vec4_f32(wa, x[xb]) + dot_vec4_f32(wb, x[xb + 1usize]))
-                        + (dot_vec4_f32(wc, x[xb + 2usize]) + dot_vec4_f32(wd, x[xb + 3usize]));
-                    acc[m] = acc[m] + d;
-                }
-            }
-            ks += plane_size;
-        }
-
-        let b_val = if has_bias != 0u32 { bias[row] } else { 0.0f32 };
-        #[unroll]
-        for m in 0..max_m {
-            let s = plane_sum(acc[m]);
-            if lane == 0u32 && m < m_u {
-                let val = s + b_val;
-                let oidx = m * n_u + row;
-                if add_residual != 0u32 {
-                    out[oidx] = out[oidx] + val * res_scale;
-                } else {
-                    out[oidx] = val;
-                }
-            }
         }
     }
 }
@@ -5677,6 +5511,261 @@ pub fn gemm_q8_0_4row_mplane_kernel(
             sync_cube();
         }
         ks_base += plane_size;
+    }
+
+    let r00 = plane_sum(a00);
+    let r01 = plane_sum(a01);
+    let r02 = plane_sum(a02);
+    let r03 = plane_sum(a03);
+    let r10 = plane_sum(a10);
+    let r11 = plane_sum(a11);
+    let r12 = plane_sum(a12);
+    let r13 = plane_sum(a13);
+    let r20 = plane_sum(a20);
+    let r21 = plane_sum(a21);
+    let r22 = plane_sum(a22);
+    let r23 = plane_sum(a23);
+    let r30 = plane_sum(a30);
+    let r31 = plane_sum(a31);
+    let r32 = plane_sum(a32);
+    let r33 = plane_sum(a33);
+
+    if lane == 0u32 {
+        let b0 = if has_bias != 0u32 && base_col < n_u {
+            bias[base_col]
+        } else {
+            0.0f32
+        };
+        let b1 = if has_bias != 0u32 && base_col + 1usize < n_u {
+            bias[base_col + 1usize]
+        } else {
+            0.0f32
+        };
+        let b2 = if has_bias != 0u32 && base_col + 2usize < n_u {
+            bias[base_col + 2usize]
+        } else {
+            0.0f32
+        };
+        let b3 = if has_bias != 0u32 && base_col + 3usize < n_u {
+            bias[base_col + 3usize]
+        } else {
+            0.0f32
+        };
+        #[unroll]
+        for mi in 0..4usize {
+            let m = m0 + mi;
+            if m < m_u {
+                let (v0, v1, v2, v3) = if mi == 0usize {
+                    (r00 + b0, r01 + b1, r02 + b2, r03 + b3)
+                } else if mi == 1usize {
+                    (r10 + b0, r11 + b1, r12 + b2, r13 + b3)
+                } else if mi == 2usize {
+                    (r20 + b0, r21 + b1, r22 + b2, r23 + b3)
+                } else {
+                    (r30 + b0, r31 + b1, r32 + b2, r33 + b3)
+                };
+                let ob = m * n_u + base_col;
+                if add_residual != 0u32 {
+                    if base_col < n_u {
+                        out[ob] = out[ob] + v0 * res_scale;
+                    }
+                    if base_col + 1usize < n_u {
+                        out[ob + 1usize] = out[ob + 1usize] + v1 * res_scale;
+                    }
+                    if base_col + 2usize < n_u {
+                        out[ob + 2usize] = out[ob + 2usize] + v2 * res_scale;
+                    }
+                    if base_col + 3usize < n_u {
+                        out[ob + 3usize] = out[ob + 3usize] + v3 * res_scale;
+                    }
+                } else {
+                    if base_col < n_u {
+                        out[ob] = v0;
+                    }
+                    if base_col + 1usize < n_u {
+                        out[ob + 1usize] = v1;
+                    }
+                    if base_col + 2usize < n_u {
+                        out[ob + 2usize] = v2;
+                    }
+                    if base_col + 3usize < n_u {
+                        out[ob + 3usize] = v3;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Small-batch (`1 <= rows <= 16`) `PackedF16` decoder verification GEMM with exact
+/// `f32`-input and `f32`-accumulator arithmetic (matching `gemv_f16_vec4_plane_kernel`).
+///
+/// Cooperative 100%-coalesced `Vector<f16, 4>` weight loads across `num_planes` (`1`, `2`,
+/// or `4`) into 2 KB LDS; each plane accumulates 4 tokens × 4 rows in scalar `f32` registers
+/// with zero `f16` rounding of activations or partial sums.
+/// Requires `k_dim % 4 == 0`.
+/// Grid: `CubeCount::Static(n_dim.div_ceil(4), 1, 1)`, `CubeDim::new_2d(plane_size, num_planes)`.
+#[cube(launch_unchecked)]
+pub fn gemm_f16_4row_mplane_kernel(
+    x: &[Vector<f32, Const<4>>],
+    w_f16: &[Vector<f16, Const<4>>],
+    bias: &[f32],
+    out: &mut [f32],
+    rows: u32,
+    k_dim: u32,
+    n_dim: u32,
+    has_bias: u32,
+    add_residual: u32,
+    res_scale: f32,
+    #[comptime] plane_size: u32,
+    #[comptime] num_planes: usize,
+) {
+    let lane = UNIT_POS_X;
+    let lane_us = lane as usize;
+    let plane_id = UNIT_POS_Y as usize;
+    let ps_us = comptime!(plane_size as usize);
+    let m_u = rows as usize;
+    let n_u = n_dim as usize;
+    let base_col = CUBE_POS_X as usize * 4usize;
+    let c0 = if base_col < n_u {
+        base_col
+    } else {
+        n_u - 1usize
+    };
+    let c1 = if base_col + 1usize < n_u {
+        base_col + 1usize
+    } else {
+        n_u - 1usize
+    };
+    let c2 = if base_col + 2usize < n_u {
+        base_col + 2usize
+    } else {
+        n_u - 1usize
+    };
+    let c3 = if base_col + 3usize < n_u {
+        base_col + 3usize
+    } else {
+        n_u - 1usize
+    };
+
+    let k_v4 = k_dim / 4u32;
+    let k_v4_us = k_v4 as usize;
+    let wb0 = c0 * k_v4_us;
+    let wb1 = c1 * k_v4_us;
+    let wb2 = c2 * k_v4_us;
+    let wb3 = c3 * k_v4_us;
+
+    let mut sm_w: Shared<[Vector<f16, Const<4>>]> = Shared::new_slice(comptime!(4usize * ps_us));
+
+    let m0 = plane_id * 4usize;
+    let m1 = m0 + 1usize;
+    let m2 = m0 + 2usize;
+    let m3 = m0 + 3usize;
+
+    let mut a00 = 0.0f32;
+    let mut a01 = 0.0f32;
+    let mut a02 = 0.0f32;
+    let mut a03 = 0.0f32;
+    let mut a10 = 0.0f32;
+    let mut a11 = 0.0f32;
+    let mut a12 = 0.0f32;
+    let mut a13 = 0.0f32;
+    let mut a20 = 0.0f32;
+    let mut a21 = 0.0f32;
+    let mut a22 = 0.0f32;
+    let mut a23 = 0.0f32;
+    let mut a30 = 0.0f32;
+    let mut a31 = 0.0f32;
+    let mut a32 = 0.0f32;
+    let mut a33 = 0.0f32;
+
+    let mut kv_base = 0u32;
+    while kv_base < k_v4 {
+        let kv = kv_base + lane;
+        let in_k = kv < k_v4;
+        let kvu = if in_k { kv as usize } else { 0usize };
+
+        if comptime!(num_planes == 4usize) {
+            if in_k {
+                let wb = if plane_id == 0usize {
+                    wb0
+                } else if plane_id == 1usize {
+                    wb1
+                } else if plane_id == 2usize {
+                    wb2
+                } else {
+                    wb3
+                };
+                sm_w[plane_id * ps_us + lane_us] = w_f16[wb + kvu];
+            }
+            sync_cube();
+        } else if comptime!(num_planes == 2usize) {
+            if in_k {
+                if plane_id == 0usize {
+                    sm_w[lane_us] = w_f16[wb0 + kvu];
+                    sm_w[ps_us + lane_us] = w_f16[wb1 + kvu];
+                } else {
+                    sm_w[2usize * ps_us + lane_us] = w_f16[wb2 + kvu];
+                    sm_w[3usize * ps_us + lane_us] = w_f16[wb3 + kvu];
+                }
+            }
+            sync_cube();
+        }
+
+        if in_k {
+            let (h0, h1, h2, h3) = if comptime!(num_planes == 1usize) {
+                (
+                    w_f16[wb0 + kvu],
+                    w_f16[wb1 + kvu],
+                    w_f16[wb2 + kvu],
+                    w_f16[wb3 + kvu],
+                )
+            } else {
+                (
+                    sm_w[lane_us],
+                    sm_w[ps_us + lane_us],
+                    sm_w[2usize * ps_us + lane_us],
+                    sm_w[3usize * ps_us + lane_us],
+                )
+            };
+            let w0 = Vector::<f32, Const<4>>::cast_from(h0);
+            let w1 = Vector::<f32, Const<4>>::cast_from(h1);
+            let w2 = Vector::<f32, Const<4>>::cast_from(h2);
+            let w3 = Vector::<f32, Const<4>>::cast_from(h3);
+
+            if m0 < m_u {
+                let xv = x[m0 * k_v4_us + kvu];
+                a00 += dot_vec4_f32(xv, w0);
+                a01 += dot_vec4_f32(xv, w1);
+                a02 += dot_vec4_f32(xv, w2);
+                a03 += dot_vec4_f32(xv, w3);
+            }
+            if m1 < m_u {
+                let xv = x[m1 * k_v4_us + kvu];
+                a10 += dot_vec4_f32(xv, w0);
+                a11 += dot_vec4_f32(xv, w1);
+                a12 += dot_vec4_f32(xv, w2);
+                a13 += dot_vec4_f32(xv, w3);
+            }
+            if m2 < m_u {
+                let xv = x[m2 * k_v4_us + kvu];
+                a20 += dot_vec4_f32(xv, w0);
+                a21 += dot_vec4_f32(xv, w1);
+                a22 += dot_vec4_f32(xv, w2);
+                a23 += dot_vec4_f32(xv, w3);
+            }
+            if m3 < m_u {
+                let xv = x[m3 * k_v4_us + kvu];
+                a30 += dot_vec4_f32(xv, w0);
+                a31 += dot_vec4_f32(xv, w1);
+                a32 += dot_vec4_f32(xv, w2);
+                a33 += dot_vec4_f32(xv, w3);
+            }
+        }
+        if comptime!(num_planes > 1usize) {
+            sync_cube();
+        }
+        kv_base += plane_size;
     }
 
     let r00 = plane_sum(a00);
