@@ -2,8 +2,7 @@
 
 This Cargo workspace holds Starling's desktop Rust core: the resident dictation
 daemon (`starlingd`), the `starling` CLI, the native floating pill
-(`starling-pill`), and the platform, insertion, processing, storage, and
-runtime crates.
+(`starling-pill`), and the platform, insertion, processing, and dictation crates.
 
 The on-demand Electron + Effect desktop UI lives in
 [`apps/desktop/`](../desktop/README.md) and connects to `starlingd` over

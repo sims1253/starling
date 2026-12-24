@@ -54,7 +54,7 @@ for downloads and setup steps.
   `libstarling_jni.so` engine and Cohere Transcribe 2.0-nano. Audio stays on
   the phone.
 - **iOS** ([`apps/ios/`](apps/ios/README.md)): standalone SwiftUI recorder that
-  connects to a `starling-serve` endpoint over HTTP and WebSocket.
+  connects to an OpenAI-compatible transcription endpoint over HTTP/WebSocket.
 
 ## Workspace
 

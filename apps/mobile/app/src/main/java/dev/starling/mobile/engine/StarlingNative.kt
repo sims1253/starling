@@ -4,7 +4,7 @@ package dev.starling.mobile.engine
  * JNI surface of libstarling_jni, the pure-Rust starling-engine bridge
  * (`crates/engine-jni`). Handles are heap-allocated engine sessions; [load]
  * returns 0 on failure and [lastError] then carries the reason. Calls are
- * serialized inside the engine, while [cancel] is safe from any thread.
+ * serialized inside the engine.
  */
 object StarlingNative {
     /** ABI the JNI library is built against; refused on mismatch. */
@@ -28,7 +28,7 @@ object StarlingNative {
 
     /**
      * Polled from a background watcher thread every 25 ms during
-     * [transcribeCancellable] / [transcribeWithOptions]. Implementations must
+     * [transcribeCancellable]. Implementations must
      * be thread-safe and lock-free (must not acquire locks held by the caller).
      */
     fun interface Cancel {

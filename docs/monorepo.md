@@ -1,8 +1,8 @@
 # Starling architecture and platform status
 
-Starling runs local speech recognition across desktop, mobile, and self-hosted
-servers. Every target keeps CPU as a baseline and adds GPU acceleration behind
-its engine boundary.
+Starling runs local speech recognition across desktop and mobile using a
+pure-Rust inference engine (`starling-engine`). Every target keeps CPU SIMD as
+a baseline and adds CubeCL GPU acceleration behind its engine boundary.
 
 ## Architecture
 
@@ -12,24 +12,13 @@ flowchart LR
   Daemon --> RustEngine["starling-engine · Pure Rust<br/>crates/engine (CubeCL GPU + AVX2/NEON)"]
   Android["Android · Kotlin<br/>apps/mobile (recorder + voice keyboard)"] -->|JNI| RustJni["libstarling_jni.so<br/>crates/engine-jni"]
   RustJni --> RustEngine
-  iOS["iOS · SwiftUI<br/>apps/ios (recorder)"] -->|HTTP / WS| Serve["starling-serve · C++/GGML<br/>backends/native + cpp"]
+  iOS["iOS · SwiftUI<br/>apps/ios (recorder)"] -->|HTTP / WS| Api["OpenAI-compatible server<br/>(docs/api.md)"]
 ```
-
-Two inference stacks coexist during the transition to pure Rust:
-
-- **Pure-Rust stack (`crates/engine/`, `crates/engine-jni/`, `starlingd`,
-  `apps/desktop/`, `apps/mobile/`):** CubeCL GPU backends (Vulkan, Metal, CUDA,
-  ROCm, WGPU) with AVX2/NEON CPU SIMD fallback. Runs Cohere Transcribe
-  2.0-nano (450M), Cohere Transcribe 2.0 (2B), and pure-Rust Silero VAD v5.
-- **C++/GGML stack (`cpp/`, `backends/native/`, `starling-serve`,
-  `apps/ios/`):** `libstarling_ggml` (ABI 12) behind the OpenAI-compatible HTTP
-  and WebSocket server. Supports `cohere2`, `parakeet`, `moss`, `ark`, `ark06`,
-  `granite`, `qwen3`, `qwen3_06`, and `s1`.
 
 Each build system owns its own boundary: Cargo owns `crates/engine*` and
 `apps/desktop-gpui/`, npm owns `apps/desktop/`, Gradle + Cargo own
-`apps/mobile/`, CMake owns `backends/native/` and `cpp/`, SwiftPM + XcodeGen
-own `apps/ios/`, and `uv` owns the root dev/conversion scripts and `quants/`.
+`apps/mobile/`, SwiftPM + XcodeGen own `apps/ios/`, and `uv` owns the root
+Python tooling.
 
 ## Workspace map
 
@@ -38,26 +27,21 @@ own `apps/ios/`, and `uv` owns the root dev/conversion scripts and `quants/`.
 | `crates/engine` | Pure-Rust CubeCL + SIMD speech engine (`Cohere2Model`, `SileroVad`, GGUF and safetensors loaders) |
 | `crates/engine-jni` | Panic-fenced Android JNI library (`libstarling_jni.so`, ABI 12) |
 | `apps/desktop` | On-demand Electron + Effect desktop UI talking to `starlingd` over Resident IPC v1 |
-| `apps/desktop-gpui` | Desktop Rust workspace: `resident` (`starlingd`, `starling`), `pill`, `platform`, `insertion`, `processing`, `dictation`, `runtime`, and `host` |
+| `apps/desktop-gpui` | Desktop Rust workspace: `resident` (`starlingd`, `starling`), `pill`, `platform`, `insertion`, `processing`, `dictation` |
 | `apps/mobile` | Native Kotlin Android recorder, voice keyboard, and system speech recognizer |
-| `apps/ios` | Standalone SwiftUI iOS recorder (HTTP/WS client for `starling-serve`) |
-| `backends/native`, `cpp` | C++/GGML engine (`libstarling_ggml`), `starling-serve`, `starling-quantize`, `starling-bench` |
-| `packages/contracts` | Shared schemas and fixtures (`resident-ipc`, `openapi.json`, `runtime-protocol`, `insertion-boundary`, `mode-routing`, `fidelity-corpus`, `capabilities`, `insight-events`, `multilingual`, `personalization`) |
-| `quants` | Calibrated GGUF quant recipes and catalog validation CLI |
-| `scripts`, `tests`, `tools`, `benchmarks` | GGUF converters, golden capture, parity/conformance suites, paired benchmark harness |
-
-The retired Python/CUDA research backend (`src/starling`, `backends/python`)
-remains archived at git tag `python-research-final`.
+| `apps/ios` | Standalone SwiftUI iOS recorder (HTTP/WS client for OpenAI-compatible transcription servers) |
+| `packages/contracts` | Shared schemas and fixtures (`resident-ipc`, `openapi.json`, `insertion-boundary`, `mode-routing`, `fidelity-corpus`) |
+| `scripts`, `tests` | Cohere2 GGUF converter, third-party license notices, nightly release tooling |
 
 ## Platform status
 
 | Target | Active runtime | Notes |
 | --- | --- | --- |
 | Linux desktop | `starlingd` + `apps/desktop` (Electron) | Packaged in nightly releases (`starling-desktop-linux-x64.tar.gz`) |
-| Windows desktop | `starlingd` + `apps/desktop` (Electron) | Packaged in nightly releases (`starling-desktop-windows-x64.zip`, unsigned); named-pipe host tests run on Windows CI |
+| Windows desktop | `starlingd` + `apps/desktop` (Electron) | Packaged in nightly releases (`starling-desktop-windows-x64.zip`, unsigned); named-pipe transport tests run on Windows CI |
 | macOS desktop | `starlingd` + `apps/desktop` (Electron) | Packaged in nightly releases (`starling-desktop-macos-arm64.zip`, not notarized) |
 | Android | Pure-Rust `libstarling_jni.so` (Cohere 2.0-nano) | Recorder, voice keyboard, and system speech recognizer run offline; signed arm64 APK in nightly releases |
-| iOS / iPadOS | SwiftUI recorder -> `starling-serve` | Standalone recorder with share/copy (unsigned Simulator zip in nightly releases; no keyboard extension or on-device engine) |
+| iOS / iPadOS | SwiftUI recorder -> HTTP/WS server | Standalone recorder with share/copy (unsigned Simulator zip in nightly releases; no keyboard extension or on-device engine) |
 
 ## Durability and fidelity rules
 

@@ -1,8 +1,8 @@
 # Dependency policy
 
-Starling builds across six ecosystems plus GitHub Actions. Any PR that edits a
-manifest, lockfile, submodule pin, vendored header, or CI tool install must
-note what changed and why in the PR description.
+Starling builds across five ecosystems plus GitHub Actions. Any PR that edits a
+manifest, lockfile, or CI tool install must note what changed and why in the PR
+description.
 
 ## Ecosystems and CI gates
 
@@ -12,22 +12,16 @@ note what changed and why in the PR description.
 | Desktop Rust workspace | `apps/desktop-gpui/Cargo.toml` | `apps/desktop-gpui/Cargo.lock` | `desktop-gpui-rust.yml` |
 | Desktop Electron UI | `apps/desktop/package.json` | `apps/desktop/package-lock.json` | `desktop-electron.yml` |
 | Android app | `apps/mobile/app/build.gradle.kts` | Direct versions + Gradle wrapper (`apps/mobile/gradle/wrapper/`) | `apps.yml`, `android-emulator.yml` |
-| Native C++/GGML | `backends/native/CMakeLists.txt`, `third_party/` | `third_party/ggml` submodule + `ggml-patches/`, vendored `dr_wav.h` & `httplib.h` | `ci-starling-serve.yml`, `apps.yml` |
 | iOS app | `apps/ios/Package.swift` | Zero external packages | `apps.yml` (`ios`) |
-| Python tools & quants | `pyproject.toml`, `quants/pyproject.toml` | `uv.lock`, `quants/uv.lock` | `apps.yml` (`uv lock --check`), `test.yml` |
+| Python tools | `pyproject.toml` | `uv.lock` | `apps.yml` (`uv lock --check`), `test.yml` |
 | GitHub Actions | `.github/workflows/*.yml` | 40-char commit SHA pins | Weekly Dependabot |
-
-No Starling CMake file uses `FetchContent`, `ExternalProject`, or
-`file(DOWNLOAD)`.
 
 ## Rules for dependency changes
 
 1. **Regenerate lockfiles in the same PR.** Never hand-edit lockfiles:
    - Rust: `cargo update` / `cargo check --locked`
    - npm (`apps/desktop`): `npm install` (commit `package-lock.json`)
-   - Python: `uv lock` and `uv lock --project quants`, then verify with `uv lock --check`
-   - Vendored C++ headers: preserve version macros and re-apply `[starling]` hunks in `third_party/httplib.h`
-   - `third_party/ggml`: update the submodule pointer and verify `scripts/apply_ggml_patches.sh`
+   - Python: `uv lock`, then verify with `uv lock --check`
 2. **Keep third-party notices green.** Desktop (`scripts/licenses/notices.py`)
    and Android (`ThirdPartyNoticesTask` in `apps/mobile/app/build.gradle.kts`)
    generate shipped license notices from the dependency graph and

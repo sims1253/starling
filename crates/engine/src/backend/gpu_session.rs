@@ -4104,7 +4104,6 @@ impl GpuCohere2Session {
                     !prefer_cmma && max_bindings >= 8
                 }
                 (GpuWeightKind::PackedF16Wt(_), GpuWeightKind::PackedF16Wt(_)) => !prefer_cmma,
-                (GpuWeightKind::PackedF16(_), GpuWeightKind::PackedF16(_)) => t_enc > 16,
                 _ => false,
             }
         };
