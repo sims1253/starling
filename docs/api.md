@@ -1,10 +1,9 @@
 # Transcription API
 
-Starling's native server implements a subset of the
-[OpenAI transcription API](https://developers.openai.com/api/reference/python/resources/audio/subresources/transcriptions/methods/create)
+Starling's HTTP/WebSocket clients (such as the iOS recorder) speak a subset of
+the [OpenAI transcription API](https://developers.openai.com/api/reference/python/resources/audio/subresources/transcriptions/methods/create)
 and [model list API](https://developers.openai.com/api/reference/python/resources/models/methods/list).
-This is wire compatibility for local clients; it does not call OpenAI or reuse
-another project's inference backend.
+This is wire compatibility for local or self-hosted transcription servers.
 
 ## OpenAI-compatible routes
 
@@ -58,11 +57,9 @@ The [OpenAPI document](../packages/contracts/openapi.json) records this subset.
 
 ## App configuration
 
-Configure the apps with the server root, such as `http://127.0.0.1:8181`, and
+Configure the client with the server root, such as `http://127.0.0.1:8181`, and
 use the model slug returned by `GET /v1/models`. Send mono PCM16 WAV at 16 kHz.
-The server rejects other sample rates. The apps also use Starling's `WS /stream` for live dictation where supported.
-Read [native serving](native-serving.md) for queueing, cancellation, streaming,
-and model loading.
+Clients also use `WS /stream` for live dictation where supported.
 
 ## Fidelity and recovery
 
