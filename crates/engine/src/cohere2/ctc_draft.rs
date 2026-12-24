@@ -95,17 +95,37 @@ pub struct CopyDrafter {
 impl CopyDrafter {
     /// Creates a new [`CopyDrafter`] bounded by `max_k` (clamped to `1..=16`).
     pub fn new(source: Vec<i32>, max_k: usize, max_skip: usize) -> Self {
+        Self::with_initial_k(source, 2, max_k, max_skip)
+    }
+
+    /// Creates a [`CopyDrafter`] with an explicit starting speculation depth `initial_k`.
+    pub fn with_initial_k(
+        source: Vec<i32>,
+        initial_k: usize,
+        max_k: usize,
+        max_skip: usize,
+    ) -> Self {
         let max_k = max_k.clamp(1, 16);
+        let k = initial_k.clamp(1, max_k);
         Self {
             source,
             last_draft: Vec::new(),
             position: 0,
             observed: 0,
             max_k,
-            k: 2.min(max_k),
+            k,
             max_skip,
             misses: 0,
         }
+    }
+
+    /// Creates a [`CopyDrafter`] tuned for high-overlap live-preview / sliding-window
+    /// re-transcriptions: starts at `k = 12.min(max_k)` and allows wide initial window
+    /// alignment (`max_skip = 128`) so sliding preview windows lock onto the matching
+    /// phrase immediately.
+    pub fn with_overlap_defaults(source: Vec<i32>, max_k: usize) -> Self {
+        let max_k = max_k.clamp(1, 15);
+        Self::with_initial_k(source, 12.min(max_k), max_k, 128)
     }
 
     /// Proposes up to `cap` draft tokens following the verified `prefix`.
@@ -131,7 +151,12 @@ impl CopyDrafter {
                 accepted += 1;
             }
             if accepted == self.last_draft.len() {
-                self.k = self.max_k.min(self.k + 1);
+                let next_k = if self.max_k >= 8 {
+                    (self.k * 2).max(self.k + 2)
+                } else {
+                    self.k + 1
+                };
+                self.k = self.max_k.min(next_k);
             } else {
                 self.k = 1.max(self.k / 2);
             }

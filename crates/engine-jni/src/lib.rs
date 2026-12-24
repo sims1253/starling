@@ -502,6 +502,7 @@ pub extern "system" fn Java_dev_starling_mobile_engine_StarlingNative_transcribe
             },
             punctuation: punctuation != JNI_FALSE,
             word_timestamps: word_timestamps != JNI_FALSE,
+            draft_text: None,
         };
         let cancel_opt = if cancel.is_null() {
             None

@@ -23,6 +23,9 @@ pub struct AsrOptions {
     pub punctuation: bool,
     /// Run auxiliary alignment heads to populate [`Transcript::words`].
     pub word_timestamps: bool,
+    /// Optional prior/preview transcript used solely to accelerate greedy decoding via
+    /// lossless speculative verification (guaranteed bit-identical output to greedy decode).
+    pub draft_text: Option<String>,
 }
 
 impl Default for AsrOptions {
@@ -32,6 +35,7 @@ impl Default for AsrOptions {
             mode: TranscriptMode::Verbatim,
             punctuation: true,
             word_timestamps: false,
+            draft_text: None,
         }
     }
 }
