@@ -15,6 +15,10 @@ fun gradleFlag(name: String): Boolean {
 val starlingExperimental = gradleFlag("starlingExperimental")
 val starlingPlayStore = gradleFlag("starlingPlayStore")
 val starlingArm64Only = gradleFlag("starlingArm64Only")
+val starlingX64Only = gradleFlag("starlingX64Only")
+require(!(starlingArm64Only && starlingX64Only)) {
+    "starlingArm64Only and starlingX64Only cannot both be true"
+}
 // Cargo feature set for crates/engine-jni: "wgpu" (default, CubeCL Vulkan/WGPU
 // with automatic CPU SIMD fallback), "vulkan" (direct SPIR-V), or "cpu-only".
 val starlingRustFeatures = providers.gradleProperty("starlingRustFeatures").orElse("wgpu").get()
@@ -418,7 +422,11 @@ fun runtimeModules(root: org.gradle.api.artifacts.result.ResolvedComponentResult
     return modules.toList()
 }
 
-val enabledAbis = if (starlingArm64Only) listOf("arm64-v8a") else listOf("arm64-v8a", "x86_64")
+val enabledAbis = when {
+    starlingArm64Only -> listOf("arm64-v8a")
+    starlingX64Only -> listOf("x86_64")
+    else -> listOf("arm64-v8a", "x86_64")
+}
 val enabledRustTargets = enabledAbis.map { abi ->
     when (abi) {
         "arm64-v8a" -> "aarch64-linux-android"
