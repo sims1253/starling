@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 UI = ROOT / "apps/desktop"
@@ -124,6 +125,31 @@ def assemble(staging: Path, binaries: Path) -> Path:
     return bundle
 
 
+def archive_bundle(bundle: Path, out: Path) -> None:
+    """Package `bundle` into a platform archive using native/parallel tools when available."""
+    if sys.platform == "darwin":
+        subprocess.run(["ditto", "-c", "-k", "--keepParent", bundle, out.with_suffix(".zip")], check=True)
+        return
+    if sys.platform == "win32":
+        archive_path = out.with_suffix(".zip")
+        base_parent = bundle.parent
+        with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=3) as zf:
+            for item in sorted(bundle.rglob("*")):
+                arcname = item.relative_to(base_parent).as_posix()
+                if item.is_dir():
+                    zf.mkdir(arcname)
+                else:
+                    zf.write(item, arcname)
+        return
+    archive_path = out.with_suffix(".tar.gz")
+    if shutil.which("pigz"):
+        subprocess.run(["tar", "-I", "pigz", "-cf", str(archive_path), "-C", str(bundle.parent), bundle.name], check=True)
+    elif shutil.which("tar"):
+        subprocess.run(["tar", "-czf", str(archive_path), "-C", str(bundle.parent), bundle.name], check=True)
+    else:
+        shutil.make_archive(str(out), "gztar", bundle.parent, bundle.name)
+
+
 def main():
     name = {
         ("linux", "x86_64"): "linux-x64",
@@ -137,10 +163,7 @@ def main():
     out.parent.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
         bundle = assemble(Path(tmp), binaries)
-        if sys.platform == "darwin":
-            subprocess.run(["ditto", "-c", "-k", "--keepParent", bundle, out.with_suffix(".zip")], check=True)
-        else:
-            shutil.make_archive(str(out), "zip" if sys.platform == "win32" else "gztar", tmp, bundle.name)
+        archive_bundle(bundle, out)
 
 
 if __name__ == "__main__":

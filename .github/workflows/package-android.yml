@@ -50,27 +50,42 @@ jobs:
           ref: ${{ inputs.source-ref }}
           persist-credentials: false
 
+      - name: Start installing Android NDK 28.2.13676358
+        # Overlap NDK installation (~25s) with Java, Gradle, and Rust setup.
+        run: |
+          (
+            set -e
+            trap 'echo $? > "$RUNNER_TEMP/ndk-status"' EXIT
+            if [ ! -d "$ANDROID_HOME/ndk/28.2.13676358" ]; then
+              SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+              { yes || true; } | "$SDKMANAGER" "ndk;28.2.13676358" > /dev/null
+              test -d "$ANDROID_HOME/ndk/28.2.13676358"
+            fi
+          ) > "$RUNNER_TEMP/ndk.log" 2>&1 < /dev/null &
+
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
         with:
           distribution: temurin
           java-version: 17
-          cache: gradle
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          cache-read-only: ${{ github.ref_type != 'tag' && github.ref != 'refs/heads/master' }}
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: '1.98.1'
-          targets: aarch64-linux-android,x86_64-linux-android
+          targets: ${{ inputs.experimental && 'aarch64-linux-android' || 'aarch64-linux-android,x86_64-linux-android' }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: crates/engine-jni
           shared-key: android-rust-jni
-          save-if: ${{ github.ref_type == 'tag' }}
-      - name: Ensure Android NDK 28.2.13676358 is installed
+          save-if: ${{ github.ref_type == 'tag' || github.ref == 'refs/heads/master' }}
+      - name: Finish installing Android NDK 28.2.13676358
+        timeout-minutes: 5
         run: |
-          if [ ! -d "$ANDROID_HOME/ndk/28.2.13676358" ]; then
-            SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
-            { yes || true; } | "$SDKMANAGER" "ndk;28.2.13676358" > /dev/null
-            test -d "$ANDROID_HOME/ndk/28.2.13676358"
-          fi
+          for _ in $(seq 280); do test -s "$RUNNER_TEMP/ndk-status" && break; sleep 1; done
+          cat "$RUNNER_TEMP/ndk.log"
+          test -s "$RUNNER_TEMP/ndk-status" || { echo "::error::NDK install did not finish in 280s"; exit 1; }
+          exit "$(cat "$RUNNER_TEMP/ndk-status")"
 
       - name: Derive version from the tag
         id: version
@@ -114,11 +129,14 @@ jobs:
           VERSION_NAME: ${{ steps.version.outputs.name }}
           VERSION_CODE: ${{ steps.version.outputs.code }}
         run: |
+          tasks=(testDebugUnitTest assembleRelease)
           properties=()
           if [ "$EXPERIMENTAL" = true ]; then
+            # Nightly builds package master commits that already passed apps.yml's JVM tests.
+            tasks=(assembleRelease)
             properties=(-PstarlingExperimental=true -PstarlingArm64Only=true)
           fi
-          ./gradlew --no-daemon testDebugUnitTest assembleRelease \
+          ./gradlew "${tasks[@]}" \
             -PstarlingVersionName="$VERSION_NAME" -PstarlingVersionCode="$VERSION_CODE" "${properties[@]}"
 
       # Keep the release keystore and passwords out of Gradle and Cargo.
