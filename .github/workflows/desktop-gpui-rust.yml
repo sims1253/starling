@@ -25,24 +25,43 @@ concurrency:
   group: desktop-gpui-rust-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_INCREMENTAL: '0'
+  # Strip debuginfo in CI dev/test builds: cuts 1.5–2.0 GB target caches by
+  # >60% and speeds up codegen/linking across Ubuntu, Windows, and macOS.
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+
 jobs:
   test:
     name: cargo test (ubuntu)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    env:
+      RUSTFLAGS: -C link-arg=-fuse-ld=lld
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Install system libs for cpal, wayland, and D-Bus tests
+      - name: Start installing system libs and lld
         # dbus-daemon: the GlobalShortcuts portal tests (#221) run the
         # worker against a scripted portal on a private bus, and skip
-        # without one.
+        # without one. Overlaps toolchain install, cache restore, and
+        # third-party notice generation.
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libasound2-dev \
-            libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
-            dbus-daemon
+          (
+            set +e
+            update() {
+              sudo apt-get update -o Acquire::Languages=none \
+                -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false \
+                -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false
+            }
+            { update || { sleep 10 && update; }; } && \
+              sudo apt-get install -y --no-install-recommends libasound2-dev \
+                libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+                dbus-daemon lld
+            echo "$?" > "$RUNNER_TEMP/apt-status"
+          ) > "$RUNNER_TEMP/apt.log" 2>&1 < /dev/null &
       - name: Install the pinned toolchain
         # The bare install reads apps/desktop-gpui/rust-toolchain.toml.
         working-directory: apps/desktop-gpui
@@ -51,10 +70,18 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: apps/desktop-gpui
+          prefix-key: v1-nodebug
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Generate the third-party notices
         # Fails on a dependency whose license has no text to ship.
         run: python3 scripts/licenses/notices.py
+      - name: Finish installing system libs and lld
+        timeout-minutes: 5
+        run: |
+          for _ in $(seq 280); do test -s "$RUNNER_TEMP/apt-status" && break; sleep 1; done
+          cat "$RUNNER_TEMP/apt.log"
+          test -s "$RUNNER_TEMP/apt-status" || { echo "::error::apt did not finish in 280s"; exit 1; }
+          exit "$(cat "$RUNNER_TEMP/apt-status")"
       - name: Test the desktop-gpui workspace
         working-directory: apps/desktop-gpui
         run: cargo test --locked --workspace
@@ -67,6 +94,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - name: Exclude workspace and Cargo directories from Windows Defender
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo", $env:RUNNER_TEMP
+          } catch {
+            Write-Warning "Could not add Defender exclusions: $_"
+          }
       - name: Install the pinned toolchain
         # The bare install reads apps/desktop-gpui/rust-toolchain.toml.
         working-directory: apps/desktop-gpui
@@ -75,7 +110,11 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: apps/desktop-gpui
+          prefix-key: v1-nodebug
           save-if: ${{ github.ref == 'refs/heads/master' }}
+      - name: Compile resident and dictation test binaries
+        working-directory: apps/desktop-gpui
+        run: cargo test --locked -p starling-resident -p starling-dictation --lib --no-run
       - name: Test the resident named-pipe transport
         working-directory: apps/desktop-gpui
         run: cargo test --locked -p starling-resident --lib platform
@@ -102,13 +141,16 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: apps/desktop-gpui
+          prefix-key: v1-nodebug
           save-if: ${{ github.ref == 'refs/heads/master' }}
+      - name: Test the resident over its Unix socket
+        # Peer credentials, accepted sockets and path limits differ from Linux.
+        # Build both test targets in one pass to avoid compiling/linking twice.
+        working-directory: apps/desktop-gpui
+        run: |
+          cargo test --locked -p starling-resident --lib --test ipc_roundtrip --no-run
+          cargo test --locked -p starling-resident --lib platform
+          cargo test --locked -p starling-resident --test ipc_roundtrip
       - name: Check the resident, pill, platform, and insertion crates
         working-directory: apps/desktop-gpui
         run: cargo check --locked -p starling-insertion -p starling-platform -p starling-pill -p starling-resident --all-targets
-      - name: Test the resident over its Unix socket
-        # Peer credentials, accepted sockets and path limits differ from Linux.
-        working-directory: apps/desktop-gpui
-        run: |
-          cargo test --locked -p starling-resident --lib platform
-          cargo test --locked -p starling-resident --test ipc_roundtrip
