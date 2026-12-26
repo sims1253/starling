@@ -10,6 +10,7 @@ import android.speech.RecognizerIntent
 import android.view.KeyEvent
 import android.widget.Button
 import android.widget.TextView
+import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -74,6 +75,7 @@ class RecognizeSpeechActivityTest {
             }
             scenario.onActivity { it.findViewById<Button>(R.id.recognize_cancel_button).performClick() }
             assertTrue(scenario.result.resultCode != Activity.RESULT_OK)
+            awaitDestroyed(scenario)
         }
     }
 
@@ -83,6 +85,7 @@ class RecognizeSpeechActivityTest {
             assumeTrue("no microphone on this emulator", listening(scenario))
             scenario.onActivity { it.findViewById<Button>(R.id.recognize_cancel_button).performClick() }
             assertEquals(Activity.RESULT_CANCELED, scenario.result.resultCode)
+            awaitDestroyed(scenario)
         }
     }
 
@@ -93,6 +96,7 @@ class RecognizeSpeechActivityTest {
             // The error stays on screen; closing it keeps the error code.
             scenario.onActivity { it.findViewById<Button>(R.id.recognize_done_button).performClick() }
             assertEquals(RecognizerIntent.RESULT_AUDIO_ERROR, scenario.result.resultCode)
+            awaitDestroyed(scenario)
         }
     }
 
@@ -105,6 +109,7 @@ class RecognizeSpeechActivityTest {
                 assertEquals(200, shown.length)
             }
             scenario.onActivity { it.findViewById<Button>(R.id.recognize_cancel_button).performClick() }
+            awaitDestroyed(scenario)
         }
     }
 
@@ -133,6 +138,20 @@ class RecognizeSpeechActivityTest {
             val result = scenario.result
             assertEquals(Activity.RESULT_CANCELED, result.resultCode)
             assertTrue(result.resultData?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS).isNullOrEmpty())
+            awaitDestroyed(scenario)
+        }
+    }
+
+    /**
+     * Wait for an already-finishing dialog activity to reach DESTROYED before
+     * `ActivityScenario.close()` runs; otherwise `InstrumentationActivityInvoker`
+     * can race with the finishing BootstrapActivity/dialog on API 35 and stall
+     * for its 45-second EmptyActivity timeout.
+     */
+    private fun awaitDestroyed(scenario: ActivityScenario<RecognizeSpeechActivity>) {
+        val deadline = System.nanoTime() + 5_000_000_000L
+        while (scenario.state != Lifecycle.State.DESTROYED && System.nanoTime() < deadline) {
+            Thread.sleep(25)
         }
     }
 

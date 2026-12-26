@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.Intent
 import android.speech.RecognizerIntent
 import android.widget.Button
+import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -105,6 +106,10 @@ class TakeRecorderDeviceTest {
                     it.findViewById<Button>(R.id.recognize_cancel_button).performClick()
                 }
                 assertEquals(Activity.RESULT_CANCELED, scenario.result.resultCode)
+                val destroyDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                while (scenario.state != Lifecycle.State.DESTROYED && System.nanoTime() < destroyDeadline) {
+                    Thread.sleep(25)
+                }
             }
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
             while (app.recordings.get(id!!).status == RecordingStatus.RECORDING && System.nanoTime() < deadline) {

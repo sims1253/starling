@@ -69,16 +69,15 @@ class LicensesActivity : Activity() {
 
     /** A component's name, version and license; tapping it shows or hides its texts. */
     private fun row(component: ThirdPartyNotices.Component, top: Int): View {
-        val body = text(
-            (listOf(component.url) + component.texts).filter(String::isNotEmpty).joinToString("\n\n"),
-            R.style.TextAppearance_Starling_Meta,
-            top = 6,
-        ).apply {
+        // Populate the full license text and selectable-text editor lazily on
+        // first expand: the notices carry ~400 components, and eagerly building
+        // hundreds of selectable TextViews freezes the UI thread on open.
+        val body = text("", R.style.TextAppearance_Starling_Meta, top = 6).apply {
             typeface = Typeface.MONOSPACE
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            setTextIsSelectable(true)
             visibility = View.GONE
         }
+        var populated = false
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(0, dp(top), 0, dp(6))
@@ -98,6 +97,13 @@ class LicensesActivity : Activity() {
             ViewCompat.setStateDescription(this, getString(R.string.licenses_collapsed))
             setOnClickListener {
                 val open = body.visibility == View.GONE
+                if (open && !populated) {
+                    body.text = (listOf(component.url) + component.texts)
+                        .filter(String::isNotEmpty)
+                        .joinToString("\n\n")
+                    body.setTextIsSelectable(true)
+                    populated = true
+                }
                 body.visibility = if (open) View.VISIBLE else View.GONE
                 ViewCompat.setStateDescription(
                     this,
