@@ -22,8 +22,6 @@ jobs:
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=lld
-      # Explicit Electron download cache path shared across Linux, macOS, and Windows.
-      electron_config_cache: ${{ runner.temp }}/electron-cache
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -83,6 +81,9 @@ jobs:
         # The Rust release build and the Electron UI bundle touch disjoint
         # directories, so running them side by side hides 15–36s of npm/Electron work.
         shell: bash
+        env:
+          # Explicit Electron download cache path shared across Linux, macOS, and Windows.
+          electron_config_cache: ${{ runner.temp }}/electron-cache
         run: |
           log_dir=$(mktemp -d)
           pids=() titles=()
