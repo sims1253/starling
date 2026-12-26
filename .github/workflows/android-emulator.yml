@@ -99,6 +99,17 @@ jobs:
         run: |
           npm ci
           npm run check
+      - name: Finish installing ffmpeg and run verifier tests
+        working-directory: apps/mobile/e2e
+        timeout-minutes: 5
+        env:
+          E2E_TELEMETRY_DISABLED: '1'
+        run: |
+          for _ in $(seq 280); do test -s "$RUNNER_TEMP/apt-status" && break; sleep 1; done
+          cat "$RUNNER_TEMP/apt.log"
+          test -s "$RUNNER_TEMP/apt-status" || { echo "::error::apt install did not finish in 280s"; exit 1; }
+          status="$(cat "$RUNNER_TEMP/apt-status")"
+          if [ "$status" -ne 0 ]; then exit "$status"; fi
           npm run test:verifier
       - name: Enable KVM
         shell: bash
@@ -130,18 +141,13 @@ jobs:
         # Keep the Gradle daemon alive across connectedDebugAndroidTest below;
         # gradle/actions/setup-gradle stops it cleanly at job end.
         run: ./gradlew assembleDebug assembleDebugAndroidTest -PstarlingX64Only=true
-      - name: Finish installing ffmpeg and emulator image
+      - name: Finish downloading Android 35 emulator and system image
         timeout-minutes: 5
         run: |
-          for name in apt emu-sdk; do
-            for _ in $(seq 280); do test -s "$RUNNER_TEMP/${name}-status" && break; sleep 1; done
-            echo "::group::${name} install log"
-            cat "$RUNNER_TEMP/${name}.log"
-            echo "::endgroup::"
-            test -s "$RUNNER_TEMP/${name}-status" || { echo "::error::${name} install did not finish in 280s"; exit 1; }
-            status="$(cat "$RUNNER_TEMP/${name}-status")"
-            if [ "$status" -ne 0 ]; then exit "$status"; fi
-          done
+          for _ in $(seq 280); do test -s "$RUNNER_TEMP/emu-sdk-status" && break; sleep 1; done
+          cat "$RUNNER_TEMP/emu-sdk.log"
+          test -s "$RUNNER_TEMP/emu-sdk-status" || { echo "::error::emu-sdk install did not finish in 280s"; exit 1; }
+          exit "$(cat "$RUNNER_TEMP/emu-sdk-status")"
       - name: Run instrumented and acceptance tests
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         with:
