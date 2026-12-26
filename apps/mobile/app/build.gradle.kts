@@ -513,6 +513,8 @@ tasks.withType<Test>().configureEach {
         .withPathSensitivity(PathSensitivity.NONE)
     inputs.file(repoRoot.file("crates/engine-jni/src/session.rs")).withPropertyName("jniSession")
         .withPathSensitivity(PathSensitivity.NONE)
+    inputs.file("src/main/assets/modes/android-profiles.json").withPropertyName("shippedProfiles")
+        .withPathSensitivity(PathSensitivity.NONE)
 }
 
 android {
