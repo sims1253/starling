@@ -70,6 +70,9 @@ jobs:
           persist-credentials: false
       - name: Build unsigned iOS Simulator app
         working-directory: apps/ios
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
         run: |
           brew install xcodegen
           xcodegen generate
