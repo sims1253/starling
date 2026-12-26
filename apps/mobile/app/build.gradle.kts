@@ -500,6 +500,9 @@ androidComponents {
 }
 
 tasks.withType<Test>().configureEach {
+    // Run JVM unit test classes across parallel forks so heavy tests (such as
+    // FlacTest's fidelity-corpus round-trips) overlap with the rest of the suite.
+    maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceAtLeast(1)
     systemProperty("starling.contracts", contractsDir.asFile.absolutePath)
     inputs.dir(contractsDir.dir("mode-routing")).withPropertyName("contracts").withPathSensitivity(PathSensitivity.RELATIVE)
     inputs.dir(contractsDir.dir("insertion-boundary")).withPropertyName("boundaryContract")

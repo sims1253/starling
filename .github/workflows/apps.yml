@@ -83,18 +83,22 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-          cache: gradle
+      # Persists the Gradle Build Cache across runs and cleanly stops the daemon
+      # post-job so both Gradle invocations below share one warm JVM.
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          cache-read-only: ${{ github.ref != 'refs/heads/master' }}
       # The emulator job builds and uploads the debug APK for both ABIs.
       - name: Run Android JVM tests and lint
         working-directory: apps/mobile
-        run: ./gradlew --no-daemon testDebugUnitTest lintDebug
+        run: ./gradlew testDebugUnitTest lintDebug
       - name: Check experimental release branding
         # The experimental release overlays the user-visible names; this
         # guards the overlay against colliding with src/main resources.
         working-directory: apps/mobile
         run: |
           set -euo pipefail
-          ./gradlew --no-daemon -PstarlingExperimental=true :app:mergeReleaseResources
+          ./gradlew -PstarlingExperimental=true :app:mergeReleaseResources
           merged=$(find app/build/intermediates -path '*mergeReleaseResources*merged.dir*' -name values.xml)
           if [ "$(printf '%s\n' "$merged" | grep -c .)" != 1 ]; then
             echo "::error::Expected one merged release values.xml, found: $merged"
@@ -113,12 +117,40 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - name: Start installing xcodegen
+        # Overlap Homebrew installation with SwiftPM cache restore and swift test.
+        run: |
+          (
+            set +e
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen
+            echo "$?" > "$RUNNER_TEMP/brew-status"
+          ) > "$RUNNER_TEMP/brew.log" 2>&1 < /dev/null &
+      - name: Restore SwiftPM build cache
+        id: swift_cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apps/ios/.build
+          key: swift-build-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/ios/Package.swift') }}-${{ github.sha }}
+          restore-keys: swift-build-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/ios/Package.swift') }}-
       - name: Test portable Swift core
         working-directory: apps/ios
         run: swift test
-      - name: Generate Xcode project
+      - name: Save SwiftPM build cache
+        if: github.ref == 'refs/heads/master' && steps.swift_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apps/ios/.build
+          key: ${{ steps.swift_cache.outputs.cache-primary-key }}
+      - name: Finish installing xcodegen and generate Xcode project
         working-directory: apps/ios
-        run: brew install xcodegen && xcodegen generate
+        timeout-minutes: 5
+        run: |
+          for _ in $(seq 280); do test -s "$RUNNER_TEMP/brew-status" && break; sleep 1; done
+          cat "$RUNNER_TEMP/brew.log"
+          test -s "$RUNNER_TEMP/brew-status" || { echo "::error::brew install xcodegen did not finish in 280s"; exit 1; }
+          status="$(cat "$RUNNER_TEMP/brew-status")"
+          if [ "$status" -ne 0 ]; then exit "$status"; fi
+          xcodegen generate
       - name: Build for iOS Simulator
         working-directory: apps/ios
         run: xcodebuild -project StarlingVoice.xcodeproj -scheme StarlingVoice -sdk iphonesimulator -configuration Debug CODE_SIGNING_ALLOWED=NO build
