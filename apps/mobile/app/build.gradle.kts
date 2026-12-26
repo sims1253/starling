@@ -500,10 +500,21 @@ androidComponents {
 }
 
 tasks.withType<Test>().configureEach {
+    // Run JVM unit test classes across parallel forks so heavy tests (such as
+    // FlacTest's fidelity-corpus round-trips) overlap with the rest of the suite.
+    maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceAtLeast(1)
     systemProperty("starling.contracts", contractsDir.asFile.absolutePath)
     inputs.dir(contractsDir.dir("mode-routing")).withPropertyName("contracts").withPathSensitivity(PathSensitivity.RELATIVE)
     inputs.dir(contractsDir.dir("insertion-boundary")).withPropertyName("boundaryContract")
         .withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.file(contractsDir.file("fidelity-corpus/corpus.json")).withPropertyName("fidelityCorpus")
+        .withPathSensitivity(PathSensitivity.NONE)
+    inputs.file(repoRoot.file("tests/fixtures/2086-149220-0033.wav")).withPropertyName("audioFixture")
+        .withPathSensitivity(PathSensitivity.NONE)
+    inputs.file(repoRoot.file("crates/engine-jni/src/session.rs")).withPropertyName("jniSession")
+        .withPathSensitivity(PathSensitivity.NONE)
+    inputs.file("src/main/assets/modes/android-profiles.json").withPropertyName("shippedProfiles")
+        .withPathSensitivity(PathSensitivity.NONE)
 }
 
 android {
