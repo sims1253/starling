@@ -23,6 +23,13 @@ jobs:
     name: cargo test starling-engine (ubuntu)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: '0'
+      # Strip debuginfo in CI dev/test builds: cuts compile/link time and
+      # Swatinem/rust-cache artifact size substantially while keeping full test
+      # coverage and panic messages.
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -32,11 +39,18 @@ jobs:
           toolchain: '1.98.1'
           components: rustfmt
       - name: Check Rust formatting
-        run: cargo fmt --manifest-path crates/engine/Cargo.toml --check
-      # Swatinem/rust-cache v2.9.2. Only master saves; PRs restore its cache.
+        run: |
+          cargo fmt --manifest-path crates/engine/Cargo.toml --check
+          cargo fmt --manifest-path crates/engine-jni/Cargo.toml --check
+      # Swatinem/rust-cache v2.9.2. Cache both crates/engine and crates/engine-jni
+      # so host JNI tests do not recompile starling-engine, faer, and cubecl from
+      # scratch on every run. Only master saves; PRs restore its cache.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
-          workspaces: crates/engine
+          workspaces: |
+            crates/engine
+            crates/engine-jni
+          prefix-key: v1-nodebug
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Test default (wgpu) build
         run: cargo test --locked --manifest-path crates/engine/Cargo.toml --no-fail-fast
@@ -44,7 +58,5 @@ jobs:
         run: cargo test --locked --manifest-path crates/engine/Cargo.toml --no-default-features --no-fail-fast
       - name: Check Vulkan feature build
         run: cargo check --locked --manifest-path crates/engine/Cargo.toml --no-default-features --features vulkan
-      - name: Check engine-jni formatting
-        run: cargo fmt --manifest-path crates/engine-jni/Cargo.toml --check
       - name: Test engine-jni host unit tests
         run: cargo test --locked --manifest-path crates/engine-jni/Cargo.toml --no-default-features --features cpu-only --no-fail-fast
