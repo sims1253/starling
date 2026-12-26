@@ -136,10 +136,7 @@ def archive_bundle(bundle: Path, out: Path) -> None:
         with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=3) as zf:
             for item in sorted(bundle.rglob("*")):
                 arcname = item.relative_to(base_parent).as_posix()
-                if item.is_dir():
-                    zf.mkdir(arcname)
-                else:
-                    zf.write(item, arcname)
+                zf.write(item, arcname)
         return
     archive_path = out.with_suffix(".tar.gz")
     if shutil.which("pigz"):

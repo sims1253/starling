@@ -134,7 +134,7 @@ def test_macos_adhoc_sign_inside_out_order(monkeypatch, tmp_path):
     assert signed[-1] == str(app)
 
 
-def test_archive_bundle_linux_prefers_pigz_and_produces_valid_tar_gz(monkeypatch, tmp_path):
+def test_archive_bundle_linux_prefers_pigz_and_falls_back(monkeypatch, tmp_path):
     import tarfile
 
     desk_spec = importlib.util.spec_from_file_location("nightly_desktop", ROOT / "scripts/nightly/desktop.py")
@@ -146,14 +146,31 @@ def test_archive_bundle_linux_prefers_pigz_and_produces_valid_tar_gz(monkeypatch
     (bundle / "resources" / "hello.txt").write_text("ok")
     out = tmp_path / "dist" / "starling-desktop-linux-x64"
     out.parent.mkdir()
-
     monkeypatch.setattr(desktop.sys, "platform", "linux")
-    desktop.archive_bundle(bundle, out)
 
+    # End-to-end real archive check on the host toolchain.
+    desktop.archive_bundle(bundle, out)
     archive = out.with_suffix(".tar.gz")
     assert archive.is_file()
     with tarfile.open(archive, "r:gz") as tf:
         assert "Starling/resources/hello.txt" in tf.getnames()
+
+    # Explicitly verify compressor preference: pigz -> tar -> shutil.make_archive.
+    calls = []
+    monkeypatch.setattr(desktop.subprocess, "run", lambda cmd, **kw: calls.append(cmd))
+    monkeypatch.setattr(desktop.shutil, "which", lambda name: f"/usr/bin/{name}" if name in ("pigz", "tar") else None)
+    desktop.archive_bundle(bundle, out)
+    assert calls[-1] == ["tar", "-I", "pigz", "-cf", str(archive), "-C", str(bundle.parent), "Starling"]
+
+    monkeypatch.setattr(desktop.shutil, "which", lambda name: "/usr/bin/tar" if name == "tar" else None)
+    desktop.archive_bundle(bundle, out)
+    assert calls[-1] == ["tar", "-czf", str(archive), "-C", str(bundle.parent), "Starling"]
+
+    fallback = Mock()
+    monkeypatch.setattr(desktop.shutil, "which", lambda name: None)
+    monkeypatch.setattr(desktop.shutil, "make_archive", fallback)
+    desktop.archive_bundle(bundle, out)
+    fallback.assert_called_once_with(str(out), "gztar", bundle.parent, "Starling")
 
 
 def test_archive_bundle_windows_creates_valid_zip(monkeypatch, tmp_path):

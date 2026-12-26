@@ -22,6 +22,8 @@ jobs:
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=lld
+      # Explicit Electron download cache path shared across Linux, macOS, and Windows.
+      electron_config_cache: ${{ runner.temp }}/electron-cache
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -60,7 +62,7 @@ jobs:
         id: electron_cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cache/electron
+          path: ${{ runner.temp }}/electron-cache
           key: electron-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/desktop/package-lock.json') }}
       - name: Install pinned Rust
         working-directory: apps/desktop-gpui
@@ -113,7 +115,7 @@ jobs:
         if: github.ref == 'refs/heads/master' && steps.electron_cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cache/electron
+          path: ${{ runner.temp }}/electron-cache
           key: ${{ steps.electron_cache.outputs.cache-primary-key }}
       - name: Assemble and smoke-test the portable app
         shell: bash
