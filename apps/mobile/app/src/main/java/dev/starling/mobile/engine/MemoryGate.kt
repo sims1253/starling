@@ -27,12 +27,11 @@ object MemoryGate {
     }
 
     /**
-     * Evaluates whether [modelBytes] of [kind] may be loaded given Android's
-     * `ActivityManager.MemoryInfo` snapshot.
+     * Evaluates whether a Cohere 2 model of [modelBytes] may be loaded given
+     * Android's `ActivityManager.MemoryInfo` snapshot.
      */
     fun evaluate(
         modelBytes: Long,
-        kind: ModelKind,
         availMem: Long,
         totalMem: Long,
         threshold: Long,

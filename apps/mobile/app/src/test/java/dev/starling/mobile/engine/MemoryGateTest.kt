@@ -14,7 +14,6 @@ class MemoryGateTest {
         // the 768 MiB GPU working floor.
         val result = MemoryGate.evaluate(
             modelBytes = 371L * mib,
-            kind = ModelKind.COHERE2,
             availMem = 900L * mib,
             totalMem = 12L * gib,
             threshold = 216L * mib,
@@ -32,22 +31,22 @@ class MemoryGateTest {
 
         // Low-memory flag always refuses.
         assertTrue(
-            MemoryGate.evaluate(371L * mib, ModelKind.COHERE2, 900L * mib, 12L * gib, 216L * mib, lowMemory = true)
+            MemoryGate.evaluate(371L * mib, 900L * mib, 12L * gib, 216L * mib, lowMemory = true)
                 is MemoryGate.Result.Refused,
         )
         // High-RAM phone below the 768 MiB GPU working floor refuses.
         assertTrue(
-            MemoryGate.evaluate(modelBytes, ModelKind.COHERE2, 500L * mib, 12L * gib, 216L * mib, lowMemory = false, useGpu = true)
+            MemoryGate.evaluate(modelBytes, 500L * mib, 12L * gib, 216L * mib, lowMemory = false, useGpu = true)
                 is MemoryGate.Result.Refused,
         )
         // Small-RAM phone keeps full-footprint check (totalMem < 3x required).
         assertTrue(
-            MemoryGate.evaluate(371L * mib, ModelKind.COHERE2, 900L * mib, 4L * gib, 180L * mib, lowMemory = false, useGpu = true)
+            MemoryGate.evaluate(371L * mib, 900L * mib, 4L * gib, 180L * mib, lowMemory = false, useGpu = true)
                 is MemoryGate.Result.Refused,
         )
         // Exceeding 75% of total RAM always refuses.
         assertTrue(
-            MemoryGate.evaluate(modelBytes, ModelKind.COHERE2, 2600L * mib, 3L * gib, 180L * mib, lowMemory = false, useGpu = true)
+            MemoryGate.evaluate(modelBytes, 2600L * mib, 3L * gib, 180L * mib, lowMemory = false, useGpu = true)
                 is MemoryGate.Result.Refused,
         )
     }

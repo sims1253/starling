@@ -333,12 +333,11 @@ class StarlingApplication : Application() {
      * that lmkd evicts on demand) are not falsely blocked while genuinely
      * memory-constrained phones still fail cleanly instead of being OOM-killed.
      */
-    private fun memoryGate(modelBytes: Long, kind: ModelKind): String? {
+    private fun memoryGate(modelBytes: Long, @Suppress("UNUSED_PARAMETER") kind: ModelKind): String? {
         val manager = getSystemService(ActivityManager::class.java) ?: return null
         val info = ActivityManager.MemoryInfo().also(manager::getMemoryInfo)
         val result = MemoryGate.evaluate(
             modelBytes = modelBytes,
-            kind = kind,
             availMem = info.availMem,
             totalMem = info.totalMem,
             threshold = info.threshold,

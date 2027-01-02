@@ -48,19 +48,19 @@
 //!
 //! # Crash protocol (§4, per take)
 //!
-//! 1. [`StoreV2::begin_take`] creates `staging/<id>.sj` (header fsynced);
+//! 1. [`StoreV2::begin_take_at_rate`] creates `staging/<id>.sj` (header fsynced);
 //!    frames + boundary records are appended and fsynced on the §3 cadence
 //!    by the [`crate::journal`] machinery — acknowledged = boundary fsynced.
 //! 2. [`V2Take::finalize`] writes the trailer (length + content hash),
-//!    fsyncs the file and the staging directory; [`StoreV2::promote`]
-//!    renames into `audio/` and fsyncs both directories.
-//! 3. [`StoreV2::commit_capture`] inserts the `captures` row in one SQLite
+//!    fsyncs the file and the staging directory; promotion renames into
+//!    `audio/` and fsyncs both directories.
+//! 3. `commit_capture_superseding` inserts the `captures` row in one SQLite
 //!    transaction (`synchronous=FULL`, so the commit is on disk) and WAL-
-//!    checkpoints per policy ([`WAL_CHECKPOINT_EVERY_COMMITS`], D11
-//!    tunable). **The durable ack to the capture side is the `Ok` return of
-//!    the combined [`V2Take::finish`] — only after the commit.**
-//! 4. [`StoreV2::gc_staging`] removes staging leftovers whose id already has
-//!    a committed row (the rename in step 2 already took the file itself).
+//!    checkpoints per policy ([`WAL_CHECKPOINT_EVERY_COMMITS`], D11).
+//!    **The durable ack to the capture side is the `Ok` return of
+//!    [`FinalizedTake::commit_marked`] — only after the commit.**
+//! 4. Staging GC removes staging leftovers whose id already has a
+//!    committed row (the rename in step 2 already took the file itself).
 //!
 //! The step boundaries are individually callable so fault-injection tests
 //! can kill between any two steps and assert the documented recovery state.
@@ -109,8 +109,7 @@ pub const SCHEMA_VERSION: u32 = 7;
 /// WAL checkpoint policy (D11): run `PRAGMA wal_checkpoint(PASSIVE)` after
 /// every N metadata commits. Default 64 — frequent enough that the WAL
 /// cannot grow without bound across a session of takes, rare enough that
-/// the checkpoint cost stays off the per-take path on slow disks. Tunable
-/// via [`StoreV2::set_checkpoint_every_commits`].
+/// the checkpoint cost stays off the per-take path on slow disks.
 pub const WAL_CHECKPOINT_EVERY_COMMITS: u32 = 64;
 
 /// Upper bound on one [`StoreV2::list_records`] page (bounded history
@@ -391,7 +390,7 @@ pub struct CaptureRecord {
     pub extra_json: Option<String>,
     /// Captured against a secure/incognito input, or recovered by
     /// [`StoreV2::reconcile`] without its marker: such takes never get
-    /// correction records ([`StoreV2::upsert_correction_record`]). The
+    /// correction records. The
     /// desktop app has no secure-field capture path; a keyboard/IME
     /// integration marks takes when recording.
     pub secure_field: bool,
@@ -488,8 +487,7 @@ pub struct TakeMeta {
     /// get to move aside is never adopted as a second copy.
     pub supersedes_journal: Option<String>,
     /// The take is to be transcribed (#220): a complete commit records
-    /// that intent in its own transaction (see
-    /// [`StoreV2::claim_transcription`]), so a crash right after the
+    /// that intent in its own transaction, so a crash right after the
     /// commit cannot leave the take stored but forgotten.
     pub transcribe: bool,
 }
@@ -1079,8 +1077,7 @@ impl StoreV2 {
     /// back" from "the partial staging journal is still there" — the
     /// leftover is exactly what reconcile would salvage as a duplicate.
     /// Once the removal itself succeeded, the journal is gone; the
-    /// dirent fsync afterwards is best-effort (the same trade
-    /// [`Self::release_lease`] makes after removing the lease files): a
+    /// dirent fsync afterwards is best-effort: a
     /// sync failure must not read as "still there" — the crash window it
     /// leaves (an unsynced deletion can resurface after a crash) is
     /// narrower than the misleading-error alternative.
@@ -3882,7 +3879,7 @@ pub struct RecoveredTake {
     pub torn_tail_bytes: u64,
 }
 
-/// What one explicit [`StoreV2::sweep_retention`] run removed and kept.
+/// What one explicit [`StoreV2::sweep_retention_until`] run removed and kept.
 #[derive(Debug, Default)]
 pub struct SweepReport {
     /// Tombstoned content unlinked, in sweep order: the id, which tree it
@@ -4016,7 +4013,7 @@ impl ClassLimits {
 }
 
 /// The user's retention policy (#342). The default is off: no class has
-/// a limit, and [`StoreV2::apply_retention_policy`] does nothing.
+/// a limit, and [`StoreV2::apply_retention_policy_now`] does nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RetentionPolicy {
     /// Limits per retention class name ([`STANDARD_CLASS`],
@@ -4046,7 +4043,7 @@ impl RetentionPolicy {
     }
 }
 
-/// What one [`StoreV2::apply_retention_policy`] run removed and held.
+/// What one [`StoreV2::apply_retention_policy_now`] run removed and held.
 #[derive(Debug, Default)]
 pub struct RetentionReport {
     pub retired: Vec<RetiredAudio>,
@@ -4114,9 +4111,7 @@ fn local_tz_label() -> String {
         .unwrap_or_else(|_| "UTC".to_string())
 }
 
-/// The `recognition_attempts` INSERT shared by
-/// [`StoreV2::insert_attempt`] and [`StoreV2::begin_recognition`] (which
-/// runs it inside its own write-locked transaction).
+/// Inserts a row into `recognition_attempts` for [`StoreV2::insert_attempt`].
 fn insert_attempt_row(conn: &Connection, attempt: &AttemptRecord) -> Result<(), StoreV2Error> {
     conn.execute(
         "INSERT INTO recognition_attempts(

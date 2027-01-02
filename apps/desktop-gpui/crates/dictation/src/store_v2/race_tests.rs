@@ -290,3 +290,342 @@ fn compression_and_retention_races_under_write_lock_are_safe() {
     let swept = store.sweep_retention_until(|| false).expect("sweep");
     assert_eq!(swept.swept.len(), 1);
 }
+
+fn aged_take(store: &mut StoreV2, days_ago: i64, len: usize) -> String {
+    let id = take_at(store, 16_000, &speechy(len, days_ago as u32 + 1));
+    insert_attempt(store, &id, "completed");
+    backdate(store, &id, days_ago);
+    id
+}
+
+fn class_policy(class: &str, limits: ClassLimits) -> RetentionPolicy {
+    let mut policy = RetentionPolicy::default();
+    policy.limits.insert(class.to_string(), limits);
+    policy
+}
+
+fn age_limit(days: u32) -> ClassLimits {
+    ClassLimits {
+        max_age_days: Some(days),
+        max_total_bytes: None,
+    }
+}
+
+fn size_limit(limit: u64) -> RetentionPolicy {
+    class_policy(
+        STANDARD_CLASS,
+        ClassLimits {
+            max_age_days: None,
+            max_total_bytes: Some(limit),
+        },
+    )
+}
+
+fn retired_ids(report: &RetentionReport) -> Vec<String> {
+    report.retired.iter().map(|item| item.id.clone()).collect()
+}
+
+fn files(store: &StoreV2, id: &str) -> (bool, bool) {
+    (store.audio_path(id).exists(), store.flac_path(id).exists())
+}
+
+struct CompressionRace {
+    older: String,
+    newer: String,
+    prepared: PreparedCompression,
+    limit: u64,
+}
+
+fn compression_race(store: &mut StoreV2) -> CompressionRace {
+    let older = aged_take(store, 120, 16_000);
+    let newer = aged_take(store, 90, 16_000);
+    let job = store
+        .compression_candidates(10)
+        .expect("candidates")
+        .into_iter()
+        .find(|job| job.id == newer)
+        .expect("newer is a candidate");
+    let prepared = prepare_compression(&job).expect("prepare");
+    let limit = prepared.flac_bytes + store.audio_bytes(&older);
+    assert!(store.audio_bytes(&newer) + store.audio_bytes(&older) > limit);
+    CompressionRace {
+        older,
+        newer,
+        prepared,
+        limit,
+    }
+}
+
+#[test]
+fn a_policy_changed_mid_run_stops_before_removing_more() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut store = store_in(&dir);
+    let older = aged_take(&mut store, 120, 16_000);
+    let old = aged_take(&mut store, 90, 16_000);
+    let limited = class_policy(STANDARD_CLASS, age_limit(30));
+    let peer = Connection::open(store.root().join(DB_FILE)).expect("peer");
+    let report = store
+        .apply_retention_policy_now(
+            || {
+                let removed_one = peer
+                    .query_row(
+                        "SELECT 1 FROM tombstones WHERE kind = 'audio' LIMIT 1",
+                        [],
+                        |_| Ok(()),
+                    )
+                    .optional()
+                    .expect("peer read")
+                    .is_some();
+                if removed_one {
+                    RetentionPolicy::default()
+                } else {
+                    limited.clone()
+                }
+            },
+            || false,
+        )
+        .expect("apply");
+    assert!(report.policy_changed);
+    assert_eq!(retired_ids(&report), vec![old]);
+    assert_eq!(store.audio_at_rest(&older).expect("state"), AudioAtRest::Journal);
+}
+
+#[test]
+fn a_class_change_by_a_peer_mid_run_is_respected() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut store = store_in(&dir);
+    let id = aged_take(&mut store, 90, 16_000);
+    let peer = Connection::open(store.root().join(DB_FILE)).expect("peer");
+    peer.busy_timeout(std::time::Duration::from_secs(5))
+        .expect("busy timeout");
+    peer.execute_batch("BEGIN IMMEDIATE")
+        .expect("peer write lock");
+    peer.execute(
+        "UPDATE captures SET retention_class = ?2 WHERE id = ?1",
+        params![id, ARCHIVAL_CLASS],
+    )
+    .expect("peer class change");
+    store.before_retention_lock = Some(TestHook(Box::new(move || {
+        peer.execute_batch("COMMIT").expect("peer commit");
+    })));
+    let pol = class_policy(STANDARD_CLASS, age_limit(30));
+    let report = store
+        .apply_retention_policy_now(|| &pol, || false)
+        .expect("apply");
+    assert!(report.retired.is_empty(), "{report:?}");
+    assert_eq!(store.audio_at_rest(&id).expect("state"), AudioAtRest::Journal);
+}
+
+#[test]
+fn a_size_limit_recounts_after_a_peer_moves_a_newer_take_away() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut store = store_in(&dir);
+    let older = aged_take(&mut store, 120, 16_000);
+    let newer = aged_take(&mut store, 90, 16_000);
+    let limit = store.audio_bytes(&older).max(store.audio_bytes(&newer));
+    let peer = Connection::open(store.root().join(DB_FILE)).expect("peer");
+    peer.busy_timeout(std::time::Duration::from_secs(5))
+        .expect("busy timeout");
+    peer.execute_batch("BEGIN IMMEDIATE")
+        .expect("peer write lock");
+    peer.execute(
+        "UPDATE captures SET retention_class = ?2 WHERE id = ?1",
+        params![newer, ARCHIVAL_CLASS],
+    )
+    .expect("peer class change");
+    store.before_retention_lock = Some(TestHook(Box::new(move || {
+        peer.execute_batch("COMMIT").expect("peer commit");
+    })));
+    let pol = size_limit(limit);
+    let report = store
+        .apply_retention_policy_now(|| &pol, || false)
+        .expect("apply");
+    assert!(report.retired.is_empty(), "{report:?}");
+    assert!(report.over_limit.is_empty(), "{report:?}");
+    assert_eq!(store.audio_at_rest(&older).expect("state"), AudioAtRest::Journal);
+    assert_eq!(store.audio_at_rest(&newer).expect("state"), AudioAtRest::Journal);
+}
+
+#[test]
+fn a_take_a_peer_moved_away_is_never_removed_later_in_the_walk() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut store = store_in(&dir);
+    let oldest = aged_take(&mut store, 150, 16_000);
+    let middle = aged_take(&mut store, 120, 16_000);
+    let newest = aged_take(&mut store, 90, 16_000);
+    let limit = store.audio_bytes(&newest);
+    let peer = Connection::open(store.root().join(DB_FILE)).expect("peer");
+    peer.busy_timeout(std::time::Duration::from_secs(5))
+        .expect("busy timeout");
+    peer.execute_batch("BEGIN IMMEDIATE")
+        .expect("peer write lock");
+    peer.execute(
+        "UPDATE captures SET retention_class = ?2 WHERE id = ?1",
+        params![oldest, ARCHIVAL_CLASS],
+    )
+    .expect("peer class change");
+    store.before_retention_lock = Some(TestHook(Box::new(move || {
+        peer.execute_batch("COMMIT").expect("peer commit");
+    })));
+    let pol = size_limit(limit);
+    let report = store
+        .apply_retention_policy_now(|| &pol, || false)
+        .expect("apply");
+    assert_eq!(retired_ids(&report), vec![middle]);
+    assert_eq!(store.audio_at_rest(&oldest).expect("state"), AudioAtRest::Journal);
+    assert_eq!(store.audio_at_rest(&newest).expect("state"), AudioAtRest::Journal);
+}
+
+#[test]
+fn a_peer_compression_mid_sweep_is_counted_at_its_new_size() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut store = store_in(&dir);
+    let race = compression_race(&mut store);
+    let (journal, flac) = (store.audio_path(&race.newer), store.flac_path(&race.newer));
+    let peer = Connection::open(store.root().join(DB_FILE)).expect("peer");
+    peer.busy_timeout(std::time::Duration::from_secs(5))
+        .expect("busy timeout");
+    let temp = race.prepared.temp.clone();
+    store.before_retention_lock = Some(TestHook(Box::new(move || {
+        peer.execute_batch("BEGIN IMMEDIATE")
+            .expect("peer write lock");
+        std::fs::rename(&temp, &flac).expect("publish");
+        std::fs::remove_file(&journal).expect("journal unlink");
+        peer.execute_batch("COMMIT").expect("peer commit");
+    })));
+    let pol = size_limit(race.limit);
+    let report = store
+        .apply_retention_policy_now(|| &pol, || false)
+        .expect("apply");
+    assert!(report.retired.is_empty(), "{report:?}");
+    assert!(report.over_limit.is_empty(), "{report:?}");
+    assert_eq!(store.audio_at_rest(&race.older).expect("state"), AudioAtRest::Journal);
+    assert_eq!(store.audio_at_rest(&race.newer).expect("state"), AudioAtRest::Flac);
+}
+
+#[test]
+fn a_compression_whose_transaction_rolled_back_is_counted_at_its_files() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut store = store_in(&dir);
+    let race = compression_race(&mut store);
+    let (journal, flac) = (store.audio_path(&race.newer), store.flac_path(&race.newer));
+    let peer = Connection::open(store.root().join(DB_FILE)).expect("peer");
+    let temp = race.prepared.temp.clone();
+    store.before_retention_lock = Some(TestHook(Box::new(move || {
+        peer.execute_batch("BEGIN IMMEDIATE")
+            .expect("peer write lock");
+        std::fs::rename(&temp, &flac).expect("publish");
+        std::fs::remove_file(&journal).expect("journal unlink");
+        peer.execute_batch("ROLLBACK").expect("peer rollback");
+    })));
+    let pol = size_limit(race.limit);
+    let report = store
+        .apply_retention_policy_now(|| &pol, || false)
+        .expect("apply");
+    assert!(report.retired.is_empty(), "{report:?}");
+    assert!(report.over_limit.is_empty(), "{report:?}");
+    assert_eq!(store.audio_at_rest(&race.older).expect("state"), AudioAtRest::Journal);
+    assert_eq!(files(&store, &race.newer), (false, true));
+}
+
+#[test]
+fn a_compressor_that_died_after_publishing_is_counted_at_its_flac() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut store = store_in(&dir);
+    let race = compression_race(&mut store);
+    let flac = store.flac_path(&race.newer);
+    let peer = Connection::open(store.root().join(DB_FILE)).expect("peer");
+    let temp = race.prepared.temp.clone();
+    store.before_retention_lock = Some(TestHook(Box::new(move || {
+        peer.execute_batch("BEGIN IMMEDIATE")
+            .expect("peer write lock");
+        std::fs::rename(&temp, &flac).expect("publish");
+        drop(peer);
+    })));
+    let pol = size_limit(race.limit);
+    let report = store
+        .apply_retention_policy_now(|| &pol, || false)
+        .expect("apply");
+    assert!(report.retired.is_empty(), "{report:?}");
+    assert_eq!(store.audio_at_rest(&race.older).expect("state"), AudioAtRest::Journal);
+    assert_eq!(files(&store, &race.newer), (true, true));
+    let reconciled = store.reconcile().expect("reconcile");
+    assert_eq!(reconciled.completed_compressions, vec![race.newer.clone()]);
+    assert_eq!(files(&store, &race.newer), (false, true));
+}
+
+#[test]
+fn an_adoption_left_in_audio_without_a_row_is_not_a_second_take() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut store = store_in(&dir);
+    let tree = journals_dir(&dir);
+    let audio = dir.path().join("v2").join(AUDIO_DIR);
+    std::fs::create_dir_all(&audio).expect("audio dir");
+    {
+        let mut writer =
+            JournalWriter::create_named(&audio, "j_half_adopted".to_string(), 16_000)
+                .expect("writer");
+        writer.append_frames(&ramp(1_600, 0)).expect("append");
+        writer.finalize().expect("finalize");
+    }
+    let mut meta = TakeMeta::for_device("");
+    meta.supersedes_journal = Some("j_half_adopted".to_string());
+    let mut take = store.begin_take_at_rate(16_000, meta).expect("begin");
+    take.append_and_seal(&ramp(4_800, 0)).expect("append");
+    take.finalize()
+        .expect("finalize")
+        .commit_marked(&mut store, CommitMark::Complete)
+        .expect("commit");
+
+    let report = store.reconcile().expect("reconcile");
+    assert!(report.orphan_sessions.is_empty(), "{report:?}");
+    assert_eq!(report.superseded_journals, vec!["j_half_adopted".to_string()]);
+    assert!(!audio.join("j_half_adopted.sj").exists());
+    assert!(tree.join(SUPERSEDED_SUBDIR).join("j_half_adopted.sj").exists());
+    let count: i64 = store
+        .conn
+        .query_row("SELECT COUNT(*) FROM captures", [], |row| row.get(0))
+        .expect("count");
+    assert_eq!(count, 1);
+}
+
+#[test]
+fn a_peer_compression_landing_before_the_sweep_lock_keeps_the_copy() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut store = store_in(&dir);
+    let tree = journals_dir(&dir);
+    let samples = ramp(4_800, 4);
+    let path = {
+        let mut writer =
+            JournalWriter::create_named(&tree, "j_48k".to_string(), 48_000).expect("writer");
+        writer.append_frames(&samples).expect("append");
+        writer.finalize().expect("finalize");
+        writer.path().to_path_buf()
+    };
+    store.adopt_journal(&path, None).expect("adopt");
+    std::fs::copy(store.audio_path("j_48k"), &path).expect("name comes back");
+    age_file(&path, FINALIZED_ADOPTION_GRACE + std::time::Duration::from_secs(5));
+    let report = store.recover_capture_journals(&tree).expect("scan");
+    assert_eq!(report.superseded, vec!["j_48k".to_string()], "{report:?}");
+
+    let mut peer = store_in(&dir);
+    store.before_sweep_lock = Some(TestHook(Box::new(move || {
+        let job = peer
+            .compression_candidates(10)
+            .expect("candidates")
+            .into_iter()
+            .find(|job| job.id == "j_48k")
+            .expect("j_48k candidate");
+        let prepared = prepare_compression(&job).expect("prepare");
+        assert!(matches!(
+            peer.commit_compression(prepared).expect("commit"),
+            CompressionOutcome::Compressed { .. }
+        ));
+    })));
+    let report = store.sweep_retention_until(|| false).expect("sweep");
+    assert!(report.swept.is_empty(), "{report:?}");
+    assert_eq!(report.retained.len(), 1, "{report:?}");
+    assert_eq!(store.load_audio("j_48k").expect("audio").sample_rate, 16_000);
+    let kept = tree.join(SUPERSEDED_SUBDIR).join("j_48k.sj");
+    assert_eq!(read_audio_journal(&kept).expect("kept whole").samples, samples);
+}

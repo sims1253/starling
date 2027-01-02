@@ -14,8 +14,8 @@
 //! - A dedicated writer task drains the ring continuously (poll cadence
 //!   ~25 ms) into the in-memory sample accumulation, recording a gap span
 //!   whenever the producer overwrote samples it had not yet consumed
-//!   (G01): a full ring overwrites oldest, gaps are flagged via
-//!   [`RecorderHandle::gaps`], never silently joined. Phase 2 additionally
+//!   (G01): a full ring overwrites oldest, gaps are flagged on the
+//!   finished capture, never silently joined. Phase 2 additionally
 //!   mirrors every drained sample into the per-take durable journal
 //!   ([`crate::journal`]) with fsynced boundaries: the journal is the
 //!   authoritative retained audio, the in-memory accumulation a
@@ -1258,9 +1258,7 @@ impl From<StartError> for RecorderError {
     }
 }
 
-/// Starts a mono capture from the input `request` resolves to — the one
-/// start path behind [`start_recording`] and
-/// [`start_recording_with_journal`].
+/// Starts a mono capture from the input `request` resolves to.
 pub fn start_capture(request: CaptureRequest<'_>) -> Result<RecorderHandle, StartError> {
     let (device, route) = microphone::open_input(request.preferred_device)
         .map_err(|problem| StartError { problem, route: None })?;

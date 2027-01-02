@@ -1,6 +1,6 @@
 name: tests
 
-# Python tooling tests and lint (nightly release scripts, converter, notices).
+# Python nightly-script tests and repo-wide ruff lint.
 
 on:
   pull_request:
