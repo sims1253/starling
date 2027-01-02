@@ -12,6 +12,7 @@ dependencies = [
 # GGUF converter (scripts/convert_cohere2_gguf.py).
 convert = [
     "torch>=2.11",
+    "transformers>=5.14.1",
     "safetensors",
     "huggingface-hub>=1.0.0",
 ]
