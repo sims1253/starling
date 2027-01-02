@@ -603,32 +603,6 @@ fn write_cleanup_revisions(
         ));
     }
 
-    if let Some(enhanced) = &cleanup.enhanced_text {
-        rev_num += 1;
-        let is_head = cleanup.used_tier == CleanupTier::Enhanced;
-        entries.push((
-            CleanupTier::Enhanced,
-            RevisionRow {
-                rev_id: format!("{capture_id}#r:enhanced-{rev_num}"),
-                doc_id: capture_id.to_string(),
-                base_revision: Some(rev_num - 1),
-                sources_json: serde_json::to_string(&RevisionMeta {
-                    tier: CleanupTier::Enhanced,
-                    model_id: Some(model_id.to_string()),
-                    mode: Some(mode.to_string()),
-                    fallback_reason: None,
-                    created_utc: None,
-                    is_head,
-                })
-                .ok(),
-                text: enhanced.clone(),
-                status: "final".to_string(),
-                provenance: Some("cleanup:enhanced".to_string()),
-                disposition: Some(if is_head { "committed" } else { "preserved" }.to_string()),
-            },
-        ));
-    }
-
     // Explicitly pick the selected tier's row as the committed head so
     // `Raw` never gets overridden by a preserved `Polish` row.
     let head_pos = entries
@@ -798,7 +772,6 @@ mod tests {
         let cleanup = CleanupOutput {
             raw_text: "hello".into(),
             polish_text: "hello".into(),
-            enhanced_text: None,
             selected_text: "hello".into(),
             requested_tier: CleanupTier::Polish,
             used_tier: CleanupTier::Polish,

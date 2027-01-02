@@ -1,12 +1,10 @@
 # Shared contracts
 
 Language-independent schemas and test fixtures shared across Rust (`crates/`,
-`apps/desktop-gpui/`), TypeScript (`apps/desktop/`), Kotlin (`apps/mobile/`),
-and Swift (`apps/ios/`).
+`apps/desktop-gpui/`), TypeScript (`apps/desktop/`), and Kotlin (`apps/mobile/`).
 
 | Contract | Purpose |
 | --- | --- |
-| [`openapi.json`](openapi.json) | OpenAI-compatible HTTP/WebSocket API schema (see [`docs/api.md`](../../docs/api.md)) |
 | [`resident-ipc/`](resident-ipc/README.md) | Resident IPC v1 wire schema between `starlingd` and `apps/desktop` |
 | [`fidelity-corpus/`](fidelity-corpus/) | Synthetic regression fixtures for capture, ASR, and delivery |
 | [`insertion-boundary/`](insertion-boundary/) | Cross-platform spacing and casing rules at the cursor boundary |

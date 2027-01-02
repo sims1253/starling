@@ -126,7 +126,5 @@ they are unset.
 
 ## Limitations
 
-- The voice keyboard is Android-only; [`apps/ios/`](../ios/README.md) is a
-  standalone recorder.
 - Hardware push-to-talk keys are not wired yet.
 - Model weights are downloaded on demand and are not bundled inside the APK.

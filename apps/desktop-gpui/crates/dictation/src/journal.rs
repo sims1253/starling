@@ -38,13 +38,13 @@
 //! RETENTION POLICY (frozen, R21): journal files are never deleted by any
 //! crash-recovery or read path. Recovery moves journals of stored or
 //! deleted takes into `journals/superseded/` and `journals/deleted/`; the
-//! explicit retention sweep ([`crate::store_v2::StoreV2::sweep_retention`])
+//! explicit retention sweep ([`crate::store_v2::StoreV2::sweep_retention_until`])
 //! is the only thing that ever unlinks them.
 //!
 //! Deferred to I2/I3 (known gaps, by design of this increment): gap records
-//! inside the journal (ring-overflow gaps are flagged live via
-//! [`crate::recorder::RecorderHandle::gaps`] but are not serialized into the
-//! journal) and the `staging/` → `audio/` rename protocol as a store-v2
+//! inside the journal (ring-overflow gaps are flagged on the finished
+//! capture, not serialized into the journal) and the `staging/` → `audio/`
+//! rename protocol as a store-v2
 //! concern (`store_v2` owns it; this module's writer stays the raw surface).
 
 use std::io;

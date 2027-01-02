@@ -7,7 +7,7 @@ compiler is needed.
 
 The nightly workflow (`.github/workflows/nightly.yml`) runs daily at 03:23 UTC
 and builds only when `master` has moved since the last published nightly. It
-publishes all five packages together before removing older nightlies; failed
+publishes all four packages together before removing older nightlies; failed
 runs leave the previous nightly intact. Tagged stable releases keep GitHub's
 **Latest** label.
 
@@ -19,7 +19,6 @@ runs leave the previous nightly intact. Tagged stable releases keep GitHub's
 | Windows desktop (x64) | `starling-desktop-windows-x64.zip` |
 | macOS desktop (Apple Silicon) | `starling-desktop-macos-arm64.zip` |
 | Android (arm64) | `starling-mobile-arm64.apk` |
-| iOS Simulator (unsigned) | `starling-ios-simulator.zip` |
 
 Every desktop archive bundles the on-demand Electron + Effect UI, the resident
 Rust daemon (`starlingd`) with the floating recording pill, the pure-Rust
@@ -70,13 +69,6 @@ models across reinstalls** to store models in `Starling/models` on shared
 storage. To dictate into other apps, enable **Starling Experimental Voice
 Input** in Android keyboard settings. See [`apps/mobile/README.md`](../apps/mobile/README.md)
 for details.
-
-## iOS Simulator
-
-`starling-ios-simulator.zip` contains an unsigned Simulator build of the
-standalone SwiftUI recorder (`apps/ios/`). A physical-device IPA requires Apple
-signing and provisioning. The iOS recorder connects to an OpenAI-compatible
-transcription server over HTTP/WebSocket (see [`docs/api.md`](api.md)).
 
 ## Bug reports
 

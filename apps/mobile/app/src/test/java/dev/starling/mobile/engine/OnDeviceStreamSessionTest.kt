@@ -1,17 +1,19 @@
 package dev.starling.mobile.engine
 
+import dev.starling.mobile.audio.WavWriter
 import dev.starling.mobile.transcription.CommitOutcome
 import dev.starling.mobile.transcription.StreamEvent
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
-import org.junit.Test
 import java.io.ByteArrayOutputStream
+import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.roundToInt
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
 
 /**
  * The on-device live session against a fake engine: partials while audio
@@ -438,23 +440,17 @@ class OnDeviceStreamSessionTest {
         throw AssertionError("the preview was never cancelled")
     }
 
-    private fun tracedSession(engine: OnDeviceStreamSession.LiveEngine, trace: StreamTrace) =
+    private fun previewSession(engine: OnDeviceStreamSession.LiveEngine) =
         OnDeviceStreamSession(
             engine = engine,
             events = { events += it },
             streamer = ChunkStreamer(minSeconds = 1.0, partialIntervalSeconds = 0.0),
-            trace = trace,
         ).start()
-
-    private fun stopTrace(trace: StreamTrace) =
-        trace.toJson().getJSONArray("events").let { it.getJSONArray(it.length() - 1) }
-            .getJSONObject(1).getJSONObject("trace").getJSONObject("stop")
 
     @Test
     fun stopDuringAPreviewCancelsItAndTheFlushCoversTheNewerAudio() {
         val engine = PreviewEngine(preview = ::untilCancelled)
-        val trace = StreamTrace()
-        val session = tracedSession(engine, trace)
+        val session = previewSession(engine)
         val second = pcm(1.0)
         session.onAudio(second, second.size)
         assertTrue(engine.previewStarted.tryAcquire(5, TimeUnit.SECONDS))
@@ -467,11 +463,6 @@ class OnDeviceStreamSessionTest {
         assertEquals(listOf(16_000), engine.previews)
         assertEquals(listOf(24_000), engine.windows)
         assertFalse(events.any { it is StreamEvent.Partial })
-        assertEquals(
-            listOf(StreamTrace.RESULT_PREEMPTED, StreamTrace.RESULT_OK),
-            trace.calls().map { it.result },
-        )
-        assertEquals(StreamTrace.PATH_TAIL, stopTrace(trace).getString("path"))
     }
 
     @Test
@@ -483,15 +474,14 @@ class OnDeviceStreamSessionTest {
             while (!release.await(2, TimeUnit.MILLISECONDS)) cancelSeen = cancelSeen || cancel()
             OnDeviceStreamSession.WindowResult.Text("p")
         }
-        val trace = StreamTrace()
-        val session = tracedSession(engine, trace)
+        val session = previewSession(engine)
         val second = pcm(1.0)
         session.onAudio(second, second.size)
         assertTrue(engine.previewStarted.tryAcquire(5, TimeUnit.SECONDS))
 
         val outcome = java.util.concurrent.atomic.AtomicReference<CommitOutcome>()
         val stopper = Thread { outcome.set(session.finish()) }.apply { start() }
-        while (trace.toJson().getJSONArray("commits").length() == 0) Thread.sleep(2)
+        while (session.acceptsAudio()) Thread.sleep(2)
         Thread.sleep(50)
         release.countDown()
         stopper.join(5_000)
@@ -500,8 +490,6 @@ class OnDeviceStreamSessionTest {
         assertEquals(CommitOutcome.Final("p"), outcome.get())
         // The unchanged tail was never transcribed a second time.
         assertEquals(emptyList<Int>(), engine.windows)
-        assertEquals(StreamTrace.PATH_REUSED, stopTrace(trace).getString("path"))
-        assertEquals(StreamTrace.RESULT_REUSED, trace.calls().last().result)
     }
 
     @Test
@@ -517,7 +505,7 @@ class OnDeviceStreamSessionTest {
                 OnDeviceStreamSession.WindowResult.Text("tail")
             }
         }
-        val session = tracedSession(engine, StreamTrace())
+        val session = previewSession(engine)
         val second = pcm(1.0)
         session.onAudio(second, second.size)
         assertTrue(engine.previewStarted.tryAcquire(5, TimeUnit.SECONDS))
@@ -544,8 +532,7 @@ class OnDeviceStreamSessionTest {
             while (!cancel()) Thread.sleep(2)
             OnDeviceStreamSession.WindowResult.Text("stale")
         }
-        val trace = StreamTrace()
-        val session = tracedSession(engine, trace)
+        val session = previewSession(engine)
         val second = pcm(1.0)
         session.onAudio(second, second.size)
         assertTrue(engine.previewStarted.tryAcquire(5, TimeUnit.SECONDS))
@@ -554,7 +541,7 @@ class OnDeviceStreamSessionTest {
 
         assertEquals(CommitOutcome.Final("n24000"), session.finish())
         assertFalse(events.any { it == StreamEvent.Partial("stale") })
-        assertEquals(StreamTrace.RESULT_PREEMPTED, trace.calls().first().result)
+        assertEquals(listOf(24_000), engine.windows)
     }
 
     @Test
@@ -566,8 +553,7 @@ class OnDeviceStreamSessionTest {
             release.await(5, TimeUnit.SECONDS)
             OnDeviceStreamSession.WindowResult.Text("stale")
         }
-        val trace = StreamTrace()
-        val session = tracedSession(engine, trace)
+        val session = previewSession(engine)
         val second = pcm(1.0)
         session.onAudio(second, second.size)
         assertTrue(engine.previewStarted.tryAcquire(5, TimeUnit.SECONDS))
@@ -576,20 +562,20 @@ class OnDeviceStreamSessionTest {
 
         val outcome = java.util.concurrent.atomic.AtomicReference<CommitOutcome>()
         val stopper = Thread { outcome.set(session.finish()) }.apply { start() }
-        while (trace.toJson().getJSONArray("commits").length() == 0) Thread.sleep(2)
+        while (session.acceptsAudio()) Thread.sleep(2)
         release.countDown()
         stopper.join(5_000)
 
         assertEquals(CommitOutcome.Final("n24000"), outcome.get())
         assertFalse(events.any { it is StreamEvent.Partial })
-        assertEquals(StreamTrace.RESULT_PREEMPTED, trace.calls().first().result)
+        assertEquals(listOf(24_000), engine.windows)
     }
 
     @Test
     fun aPreviewFromAnEarlierModelLoadIsNotReused() {
         val engine = PreviewEngine { OnDeviceStreamSession.WindowResult.Text("p", generation = 1) }
         engine.generation = 1
-        val session = tracedSession(engine, StreamTrace())
+        val session = previewSession(engine)
         val second = pcm(1.0)
         session.onAudio(second, second.size)
         awaitEvent { it == StreamEvent.Partial("p") }
@@ -603,13 +589,33 @@ class OnDeviceStreamSessionTest {
     @Test
     fun anEngineThatDoesNotTrackItsLoadsNeverReusesAPreview() {
         val engine = PreviewEngine(tracksLoads = false) { OnDeviceStreamSession.WindowResult.Text("p") }
-        val session = tracedSession(engine, StreamTrace())
+        val session = previewSession(engine)
         val second = pcm(1.0)
         session.onAudio(second, second.size)
         awaitEvent { it == StreamEvent.Partial("p") }
 
         assertEquals(CommitOutcome.Final("n16000"), session.finish())
         assertEquals(listOf(16_000), engine.windows)
+    }
+
+    @Test
+    fun savedAudioBacklogReadsSamplesWhileWavWriterIsOpen() {
+        val file = Files.createTempFile("starling-backlog", ".wav.part").toFile()
+        try {
+            val writer = WavWriter(file)
+            val pcm = ByteArray(20) { i -> val v = (i / 2) * 1000; if (i % 2 == 0) v.toByte() else (v shr 8).toByte() }
+            writer.write(pcm, pcm.size)
+
+            SavedAudioBacklog(file).use { backlog ->
+                val into = FloatArray(6)
+                assertEquals(4, backlog.read(3, into, 1, 4))
+                assertEquals(listOf(3000, 4000, 5000, 6000), (1..4).map { Math.round(into[it] * 32768f) })
+                assertEquals(2, backlog.read(8, into, 0, 5))
+            }
+            writer.finish()
+        } finally {
+            file.delete()
+        }
     }
 
     private companion object {

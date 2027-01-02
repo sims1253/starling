@@ -58,38 +58,8 @@ jobs:
       STARLING_ANDROID_KEY_ALIAS: ${{ secrets.STARLING_ANDROID_KEY_ALIAS }}
       STARLING_ANDROID_KEY_PASSWORD: ${{ secrets.STARLING_ANDROID_KEY_PASSWORD }}
 
-  ios:
-    needs: gate
-    if: needs.gate.outputs.sha != ''
-    runs-on: macos-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ needs.gate.outputs.sha }}
-          persist-credentials: false
-      - name: Build unsigned iOS Simulator app
-        working-directory: apps/ios
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: '1'
-          HOMEBREW_NO_INSTALL_CLEANUP: '1'
-        run: |
-          brew install xcodegen
-          xcodegen generate
-          xcodebuild -project StarlingVoice.xcodeproj -scheme StarlingVoice \
-            -destination 'generic/platform=iOS Simulator' -configuration Release \
-            -derivedDataPath DerivedData CODE_SIGNING_ALLOWED=NO build
-          ditto -c -k --keepParent 'DerivedData/Build/Products/Release-iphonesimulator/Starling Voice.app' \
-            starling-ios-simulator.zip
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: nightly-ios
-          path: apps/ios/starling-ios-simulator.zip
-          if-no-files-found: error
-          retention-days: 3
-
   publish:
-    needs: [gate, desktop, android, ios]
+    needs: [gate, desktop, android]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

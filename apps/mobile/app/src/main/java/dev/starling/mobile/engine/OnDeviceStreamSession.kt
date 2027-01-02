@@ -32,9 +32,6 @@ import kotlin.concurrent.withLock
  * The saved WAV stays the source of truth: any
  * engine failure interrupts the stream, and [finish] answers
  * [CommitOutcome.Fallback] so the batch path transcribes the WAV.
- *
- * A [trace] (debug builds only, see [StreamDebug]) records every engine
- * call, capture chunk, partial and the stop path for the #226 measurements.
  */
 class OnDeviceStreamSession(
     private val engine: LiveEngine,
@@ -43,7 +40,6 @@ class OnDeviceStreamSession(
     private val clock: () -> Double = { System.nanoTime() / 1e9 },
     private val maxLiveSamples: Int = MAX_LIVE_SECONDS * ChunkStreamer.SAMPLE_RATE,
     private val backlog: (() -> Backlog)? = null,
-    private val trace: StreamTrace? = null,
 ) : StreamSession {
     /** The engine surface the session needs; [OnDeviceEngine] in production. */
     interface LiveEngine {
@@ -194,7 +190,6 @@ class OnDeviceStreamSession(
                 return
             }
             captured += samples
-            trace?.audio(captured)
             changed.signalAll()
         }
     }
@@ -234,15 +229,12 @@ class OnDeviceStreamSession(
     }
 
     override fun endInput() {
-        var signaled = false
         lock.withLock {
             if (!inputEnded && !closed) {
                 inputEnded = true
-                signaled = true
                 changed.signalAll()
             }
         }
-        if (signaled) trace?.stopRequested()
     }
 
     override fun finish(): CommitOutcome {
@@ -278,19 +270,16 @@ class OnDeviceStreamSession(
             }
             engine.liveSessionEnded(prepared)
             emitInterruption()
-            trace?.let { runCatching { it.complete() } }
         }
     }
 
     private fun runLoop() {
-        val prepareStarted = clock()
         val loadError = runCatching { engine.prepare { closed } }.getOrElse { it.message ?: it::class.java.simpleName }
         if (loadError != null) {
             lock.withLock { failLocked(loadError, bufferLimitReached = false) }
             return
         }
         prepared = true
-        trace?.prepared(prepareStarted)
         val model = runCatching { engine.loadedModelName() }.getOrNull()
         // Closed or already failed (e.g. the buffer cap) while the model loaded.
         if (lock.withLock { closed || failure != null }) return
@@ -312,7 +301,6 @@ class OnDeviceStreamSession(
             // The snapshot is exactly the live tail, so a window that spans all
             // of it (every flush, most partials) is passed without a copy.
             val window = if (start == 0 && length == samples.size) samples else samples.copyOfRange(start, start + length)
-            val t0 = clock()
             val preview = kind == ChunkStreamer.CallKind.PREVIEW
             val end = snapshotBase + start + length
             var obsolete = false
@@ -329,20 +317,6 @@ class OnDeviceStreamSession(
             // or flush that follows.
             if (preview && !obsolete) obsolete = previewObsolete(end)
             val outcome = if (obsolete && result is WindowResult.Text) WindowResult.Cancelled else result
-            trace?.call(
-                StreamTrace.Call(
-                    kind,
-                    snapshotBase + start,
-                    length,
-                    t0,
-                    clock(),
-                    when (outcome) {
-                        is WindowResult.Text -> StreamTrace.RESULT_OK
-                        is WindowResult.Failed -> StreamTrace.RESULT_FAILED
-                        WindowResult.Cancelled -> StreamTrace.RESULT_PREEMPTED
-                    },
-                ),
-            )
             when (outcome) {
                 is WindowResult.Text -> {
                     outcome.model?.let(windowModels::add)
@@ -382,8 +356,6 @@ class OnDeviceStreamSession(
             preempted = false
 
             if (ending) {
-                trace?.flushing((snapshotSize - streamer.boundary).toLong())
-                val tailStart = snapshotBase + streamer.boundary
                 // The streamer's last preview is reusable only if the model
                 // that made it is still the loaded one (a driver failure
                 // elsewhere can reload the engine mid-take); an engine that
@@ -391,19 +363,6 @@ class OnDeviceStreamSession(
                 val sameEngine = previewGeneration != LiveEngine.UNKNOWN_GENERATION &&
                     runCatching { engine.loadGeneration() }.getOrNull() == previewGeneration
                 val text = streamer.flush(snapshot, snapshotSize, tx, reuseTail = sameEngine)
-                if (streamer.flushReusedTail) {
-                    val now = clock()
-                    trace?.call(
-                        StreamTrace.Call(
-                            ChunkStreamer.CallKind.FLUSH_TAIL,
-                            tailStart,
-                            (snapshotBase + snapshotSize - tailStart).toInt(),
-                            now,
-                            now,
-                            StreamTrace.RESULT_REUSED,
-                        ),
-                    )
-                }
                 lock.withLock {
                     if (text != null) {
                         settleLocked(CommitOutcome.Final(text, windowModels.joinToString(", ").ifEmpty { model }))
@@ -427,7 +386,6 @@ class OnDeviceStreamSession(
             }
             if (partial != null && partial != lastPartial) {
                 lastPartial = partial
-                trace?.partial(partial)
                 events(StreamEvent.Partial(partial))
             }
             steppedSize -= trimFinalized()
@@ -551,7 +509,6 @@ class OnDeviceStreamSession(
     private fun settleLocked(result: CommitOutcome) {
         if (outcome != null) return
         outcome = result
-        trace?.settled((result as? CommitOutcome.Final)?.text, (result as? CommitOutcome.Fallback)?.reason)
         settled.countDown()
     }
 

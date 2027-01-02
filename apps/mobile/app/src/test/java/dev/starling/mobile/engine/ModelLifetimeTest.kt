@@ -299,4 +299,13 @@ class ModelLifetimeTest {
         assertFalse(states.any { it is ModelLifetime.State.Ready })
         assertNull(states.firstOrNull { it is ModelLifetime.State.Failed })
     }
+
+    @Test
+    fun applicationLoadingClassificationCoversLoadingAndUnloadedOnly() {
+        assertTrue(dev.starling.mobile.StarlingApplication.isLoading(ModelLifetime.State.Loading("cohere2.gguf")))
+        assertTrue(dev.starling.mobile.StarlingApplication.isLoading(ModelLifetime.State.Unloaded))
+        assertFalse(dev.starling.mobile.StarlingApplication.isLoading(ModelLifetime.State.Ready("cohere2.gguf")))
+        assertFalse(dev.starling.mobile.StarlingApplication.isLoading(ModelLifetime.State.Failed("cohere2.gguf", "out of memory")))
+        assertFalse(dev.starling.mobile.StarlingApplication.isLoading(ModelLifetime.State.DriverFailed("device lost")))
+    }
 }

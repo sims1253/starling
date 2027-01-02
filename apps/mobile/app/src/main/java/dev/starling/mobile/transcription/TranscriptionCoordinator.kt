@@ -92,7 +92,9 @@ class TranscriptionCoordinator(
     fun beginStreaming(
         savedAudio: File? = null,
         onEvent: (StreamEvent) -> Unit = {},
-    ): StreamSession? = onDevice.beginStreaming(savedAudio) { event -> mainHandler.post { onEvent(event) } }
+    ): StreamSession? =
+        if (injectedFailure() != null) null
+        else onDevice.beginStreaming(savedAudio) { event -> mainHandler.post { onEvent(event) } }
 
     /**
      * Finalizes a live-streamed recording. Call only after the WAV has been

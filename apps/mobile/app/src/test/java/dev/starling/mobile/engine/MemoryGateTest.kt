@@ -9,102 +9,45 @@ class MemoryGateTest {
     private val gib = 1024L * mib
 
     @Test
-    fun highRamPixelWithCachedBackgroundAppsAllows06BLlmModel() {
-        // 12 GB Pixel where Android keeps cached apps so availMem is ~900 MB:
-        // Qwen3-ASR 0.6B (662 MB) must be allowed instead of falsely refusing.
+    fun highRamPixelAllowsCohere2AboveWorkingFloor() {
+        // 12 GB Pixel with ~900 MiB availMem: Cohere2 Nano (371 MiB) fits above
+        // the 768 MiB GPU working floor.
         val result = MemoryGate.evaluate(
-            modelBytes = 662L * mib,
-            kind = ModelKind.QWEN3,
+            modelBytes = 371L * mib,
             availMem = 900L * mib,
             totalMem = 12L * gib,
             threshold = 216L * mib,
             lowMemory = false,
+            useGpu = true,
         )
         assertEquals(MemoryGate.Result.Allowed, result)
     }
 
     @Test
-    fun highRamPixelStillRefusesWhenAndroidReportsLowMemory() {
-        val result = MemoryGate.evaluate(
-            modelBytes = 364L * mib,
-            kind = ModelKind.PARAKEET,
-            availMem = 200L * mib,
-            totalMem = 12L * gib,
-            threshold = 216L * mib,
-            lowMemory = true,
-        )
-        assertTrue(result is MemoryGate.Result.Refused)
-    }
-
-    @Test
-    fun highRamPixelRefusesLlmModelWhenAvailMemBelowWorkingFloor() {
-        val result = MemoryGate.evaluate(
-            modelBytes = 662L * mib,
-            kind = ModelKind.QWEN3,
-            availMem = 300L * mib,
-            totalMem = 12L * gib,
-            threshold = 216L * mib,
-            lowMemory = false,
-        )
-        assertTrue(result is MemoryGate.Result.Refused)
-    }
-
-    @Test
-    fun smallRamPhoneKeepsStrictFullFootprintCheck() {
-        // 3 GB phone trying to load a 662 MB LLM model (full footprint ~1430 MB > 1.5 GB):
-        // totalMem < 2x required, so availMem must cover full footprint.
-        val result = MemoryGate.evaluate(
-            modelBytes = 662L * mib,
-            kind = ModelKind.QWEN3,
-            availMem = 900L * mib,
-            totalMem = 3L * gib,
-            threshold = 180L * mib,
-            lowMemory = false,
-        )
-        assertTrue(result is MemoryGate.Result.Refused)
-    }
-
-    @Test
-    fun modelExceedingThreeQuartersOfTotalRamIsAlwaysRefused() {
-        val result = MemoryGate.evaluate(
-            modelBytes = 2500L * mib,
-            kind = ModelKind.QWEN3,
-            availMem = 3500L * mib,
-            totalMem = 4L * gib,
-            threshold = 180L * mib,
-            lowMemory = false,
-        )
-        assertTrue(result is MemoryGate.Result.Refused)
-    }
-
-    @Test
-    fun cohere2UsesOwnedAndGpuMemoryFootprint() {
+    fun refusesUnderLowMemoryBelowFloorOrOverThreeQuartersRam() {
         val modelBytes = 600L * mib
         assertEquals(1712L * mib, MemoryGate.cohere2RequiredBytes(modelBytes, useGpu = false))
         assertEquals(2568L * mib, MemoryGate.cohere2RequiredBytes(modelBytes, useGpu = true))
-        // 12 GB phone with only 500 MiB available: GPU Cohere2 requires 768 MiB floor.
+
+        // Low-memory flag always refuses.
         assertTrue(
-            MemoryGate.evaluate(
-                modelBytes = modelBytes,
-                kind = ModelKind.COHERE2,
-                availMem = 500L * mib,
-                totalMem = 12L * gib,
-                threshold = 216L * mib,
-                lowMemory = false,
-                useGpu = true,
-            ) is MemoryGate.Result.Refused,
+            MemoryGate.evaluate(371L * mib, 900L * mib, 12L * gib, 216L * mib, lowMemory = true)
+                is MemoryGate.Result.Refused,
         )
-        // 3 GB phone refuses GPU Cohere2 (2568 MiB > 75% of 3 GiB).
+        // High-RAM phone below the 768 MiB GPU working floor refuses.
         assertTrue(
-            MemoryGate.evaluate(
-                modelBytes = modelBytes,
-                kind = ModelKind.COHERE2,
-                availMem = 2600L * mib,
-                totalMem = 3L * gib,
-                threshold = 180L * mib,
-                lowMemory = false,
-                useGpu = true,
-            ) is MemoryGate.Result.Refused,
+            MemoryGate.evaluate(modelBytes, 500L * mib, 12L * gib, 216L * mib, lowMemory = false, useGpu = true)
+                is MemoryGate.Result.Refused,
+        )
+        // Small-RAM phone keeps full-footprint check (totalMem < 3x required).
+        assertTrue(
+            MemoryGate.evaluate(371L * mib, 900L * mib, 4L * gib, 180L * mib, lowMemory = false, useGpu = true)
+                is MemoryGate.Result.Refused,
+        )
+        // Exceeding 75% of total RAM always refuses.
+        assertTrue(
+            MemoryGate.evaluate(modelBytes, 2600L * mib, 3L * gib, 180L * mib, lowMemory = false, useGpu = true)
+                is MemoryGate.Result.Refused,
         )
     }
 }

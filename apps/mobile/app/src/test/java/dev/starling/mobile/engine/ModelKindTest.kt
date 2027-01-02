@@ -2,9 +2,10 @@ package dev.starling.mobile.engine
 
 import java.io.ByteArrayOutputStream
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** Model-kind detection from GGUF metadata, and the per-kind memory allowance. */
+/** Model-kind detection from GGUF metadata, per-kind allowances, and catalog invariants. */
 class ModelKindTest {
     private fun parsed(
         architecture: String? = null,
@@ -27,77 +28,34 @@ class ModelKindTest {
     }
 
     @Test
-    fun eachArchitectureMapsToItsEngineKind() {
-        val expected = mapOf(
-            "moss_transcribe" to ModelKind.MOSS,
-            "ark" to ModelKind.ARK,
-            "granite" to ModelKind.GRANITE,
-            "qwen3" to ModelKind.QWEN3,
-            "cohere2" to ModelKind.COHERE2,
-        )
-        for ((architecture, kind) in expected) {
-            assertEquals(architecture, kind, supported(parsed(architecture)).kind)
-        }
-    }
-
-    @Test
-    fun nativeKindsAreTheCApiEnumValues() {
-        // cpp/include/starling_ggml.h enum starling_ggml_model.
+    fun cohere2DetectionDisplayNamesAndAllowances() {
+        assertEquals(mapOf(ModelKind.COHERE2 to 13), ModelKind.entries.associateWith { it.nativeKind })
+        assertEquals(ModelKind.COHERE2, supported(parsed("cohere2")).kind)
+        assertEquals("Cohere Transcribe 2", supported(parsed("cohere2")).displayName)
         assertEquals(
-            mapOf(
-                ModelKind.PARAKEET to 1,
-                ModelKind.MOSS to 2,
-                ModelKind.ARK to 3,
-                ModelKind.GRANITE to 6,
-                ModelKind.QWEN3 to 7,
-                ModelKind.COHERE2 to 13,
-            ),
-            ModelKind.entries.associateWith { it.nativeKind },
+            "Cohere Transcribe 2 Nano",
+            supported(parsed("cohere2", uints = mapOf(ModelKind.COHERE2_HIDDEN_SIZE_KEY to 768L))).displayName,
         )
+        assertEquals(
+            "Cohere Transcribe 2",
+            supported(parsed("cohere2", uints = mapOf(ModelKind.COHERE2_HIDDEN_SIZE_KEY to 1280L))).displayName,
+        )
+
+        val mib = 1024L * 1024
+        assertEquals(600L * mib + 768L * mib, ModelKind.COHERE2.requiredMemoryBytes(600L * mib))
+        assertEquals(30.0, ModelKind.COHERE2.maxWindowSeconds, 0.0)
     }
 
     @Test
-    fun parakeetIsDetectedByItsKeyFamiliesWhateverTheArchitecture() {
-        for (metadata in listOf(
-            parsed("parakeet", keys = listOf("parakeet.preprocessor.normalize")),
-            parsed("parakeet_tdt", keys = listOf("parakeet.vocab_size")),
-            parsed(keys = listOf("stt.parakeet.encoder.n_layers")),
-            // A community file whose architecture tag says something else.
-            parsed("llama", keys = listOf("parakeet.encoder.d_model")),
-        )) {
-            assertEquals(
-                ModelKind.Detection.Supported(ModelKind.PARAKEET, "Parakeet"),
-                ModelKind.detect(metadata),
-            )
-        }
-    }
-
-    @Test
-    fun aParakeetArchitectureTagWithoutItsKeysIsNotEnough() {
-        assertEquals("This GGUF (parakeet) is not a supported speech model.", reason(parsed("parakeet")))
-    }
-
-    @Test
-    fun s1IsRejectedAsATextModel() {
+    fun unsupportedArchitecturesAreRejectedCleanly() {
         assertEquals("S1-mini is a text model, not a speech model.", reason(parsed("s1")))
-    }
-
-    @Test
-    fun unknownArchitecturesAreRejectedByName() {
-        assertEquals("This GGUF (llama) is not a supported speech model.", reason(parsed("llama")))
-        assertEquals("This GGUF (whisper) is not a supported speech model.", reason(parsed("whisper")))
-        // Voxtral's engine was removed (kind 11 is reserved in the C API).
-        assertEquals("This GGUF (voxtral) is not a supported speech model.", reason(parsed("voxtral")))
+        for (arch in listOf("parakeet", "moss_transcribe", "ark", "granite", "qwen3", "llama", "whisper", "Cohere2")) {
+            assertEquals("This GGUF ($arch) is not a supported speech model.", reason(parsed(arch)))
+        }
         assertEquals(
             "This GGUF (no architecture tag) is not a supported speech model.",
             reason(parsed(keys = listOf("general.name"))),
         )
-        // Architectures are compared exactly, as the native loaders do.
-        assertEquals("This GGUF (Qwen3) is not a supported speech model.", reason(parsed("Qwen3")))
-    }
-
-    @Test
-    fun capsTheArchitectureEchoedIntoTheRejection() {
         val echoed = reason(parsed("x".repeat(200)))
             .removePrefix("This GGUF (")
             .removeSuffix(") is not a supported speech model.")
@@ -105,40 +63,18 @@ class ModelKindTest {
     }
 
     @Test
-    fun displayNamesTellTheSizesOfSharedEnginesApart() {
-        fun name(architecture: String, uints: Map<String, Long> = emptyMap()) =
-            supported(parsed(architecture, uints = uints)).displayName
-
-        assertEquals("ARK-ASR 3B", name("ark", mapOf(ModelKind.ARK_HIDDEN_SIZE_KEY to 2048L)))
-        assertEquals("ARK-ASR 0.6B", name("ark", mapOf(ModelKind.ARK_HIDDEN_SIZE_KEY to 896L)))
-        assertEquals("ARK-ASR", name("ark", mapOf(ModelKind.ARK_HIDDEN_SIZE_KEY to 1234L)))
-        assertEquals("ARK-ASR", name("ark"))
-        assertEquals("Qwen3-ASR 1.7B", name("qwen3", mapOf(ModelKind.QWEN3_HIDDEN_SIZE_KEY to 2048L)))
-        assertEquals("Qwen3-ASR 0.6B", name("qwen3", mapOf(ModelKind.QWEN3_HIDDEN_SIZE_KEY to 1024L)))
-        assertEquals("Qwen3-ASR", name("qwen3", mapOf(ModelKind.QWEN3_HIDDEN_SIZE_KEY to 1234L)))
-        assertEquals("Qwen3-ASR", name("qwen3"))
-        assertEquals("Cohere Transcribe 2", name("cohere2"))
-        // The kind, never the size, picks the engine.
-        assertEquals(ModelKind.QWEN3, supported(parsed("qwen3", uints = mapOf(ModelKind.QWEN3_HIDDEN_SIZE_KEY to 1024L))).kind)
-        assertEquals("Granite Speech", name("granite"))
-        assertEquals("MOSS-Transcribe", name("moss_transcribe"))
-    }
-
-    @Test
-    fun theMemoryAllowanceDependsOnTheKind() {
-        val mib = 1024L * 1024
-        val weights = 600L * mib
-        assertEquals(weights + 128 * mib, ModelKind.PARAKEET.requiredMemoryBytes(weights))
-        for (kind in ModelKind.entries - ModelKind.PARAKEET) {
-            assertEquals(kind.name, weights + 768 * mib, kind.requiredMemoryBytes(weights))
-        }
-    }
-
-    @Test
-    fun llmDecoderWindowsStayWithinTheirThirtySecondEncoders() {
-        assertEquals(32.0, ModelKind.PARAKEET.maxWindowSeconds, 0.0)
-        for (kind in ModelKind.entries - ModelKind.PARAKEET) {
-            assertEquals(kind.name, 30.0, kind.maxWindowSeconds, 0.0)
+    fun catalogEntriesArePinnedUniqueAndSupported() {
+        val pinned = Regex("""^https://huggingface\.co/[^/]+/[^/]+/resolve/[0-9a-f]{40}/[^/]+\.gguf$""")
+        val all = ModelCatalog.ALL
+        assertEquals(ModelCatalog.RECOMMENDED_COHERE2_NANO, all.first())
+        assertEquals(all.size, all.map { it.fileName }.toSet().size)
+        assertEquals(all.size, all.map { it.label }.toSet().size)
+        for (spec in all) {
+            assertTrue("not pinned to a revision: ${spec.url}", pinned.matches(spec.url))
+            assertTrue("bad SHA-256 for ${spec.fileName}", Regex("^[0-9a-f]{64}$").matches(spec.sha256))
+            assertTrue("no size for ${spec.fileName}", spec.sizeBytes > 0)
+            assertEquals(spec, ModelCatalog.forFileName(spec.fileName))
+            assertTrue("unsupported kind in catalog: ${spec.kind}", spec.kind in ModelKind.SUPPORTED_KINDS)
         }
     }
 

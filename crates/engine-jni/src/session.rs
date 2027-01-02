@@ -1,7 +1,7 @@
 //! Thread-safe pure-Rust session wrapper backing `libstarling_jni`.
 //!
-//! Kept free of JNI types so lifecycle, cancellation, telemetry, memory-gate
-//! sizing, and GPU->CPU fallback semantics are directly unit-testable on host.
+//! Kept free of JNI types so lifecycle, cancellation, and GPU->CPU fallback
+//! semantics are directly unit-testable on host.
 
 use starling_engine::backend::{BackendKind, BackendPreference};
 use starling_engine::cohere2::Cohere2Model;
@@ -10,17 +10,11 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
 
-/// ABI version matching `StarlingNative.EXPECTED_ABI_VERSION` and `cpp/include/starling_ggml.h`.
+/// ABI version matching `StarlingNative.EXPECTED_ABI_VERSION`.
 pub const ABI_VERSION: i32 = 12;
 
-/// Model kind IDs matching `ModelKind.kt`.
-pub const MODEL_KIND_PARAKEET: i32 = 1;
-pub const MODEL_KIND_MOSS: i32 = 2;
-pub const MODEL_KIND_ARK: i32 = 3;
-pub const MODEL_KIND_GRANITE: i32 = 6;
-pub const MODEL_KIND_QWEN3: i32 = 7;
+/// Model kind ID matching `ModelKind.COHERE2` in Kotlin.
 pub const MODEL_KIND_COHERE2: i32 = 13;
 
 /// Error string reported by `lastError(handle)` when a call is cancelled.
@@ -59,8 +53,8 @@ pub fn gpu_wedged_reason() -> Option<String> {
     gpu_wedged_reason_slot().lock().ok().and_then(|s| s.clone())
 }
 
-/// Maps `STARLING_BACKEND` (preferred) and legacy Android `STARLING_ENGINE`
-/// (`auto` / `ggml`) to `(preference, is_explicit_override)`.
+/// Maps `STARLING_BACKEND` (preferred) and Android `STARLING_ENGINE`
+/// (`auto` / `cpu`) to `(preference, is_explicit_override)`.
 pub fn parse_backend_preference(
     starling_backend: Option<&str>,
     starling_engine: Option<&str>,
@@ -102,11 +96,9 @@ pub fn resolve_env_backend_preference() -> (BackendPreference, bool) {
 pub fn validate_model_kind(kind: i32) -> Result<(), String> {
     match kind {
         MODEL_KIND_COHERE2 => Ok(()),
-        MODEL_KIND_PARAKEET | MODEL_KIND_MOSS | MODEL_KIND_ARK | MODEL_KIND_GRANITE
-        | MODEL_KIND_QWEN3 => Err(format!(
-            "model kind {kind} is not yet supported by the pure-Rust engine (currently supported: Cohere Transcribe 2, kind {MODEL_KIND_COHERE2})"
+        other => Err(format!(
+            "unsupported model kind {other} (supported: Cohere Transcribe 2, kind {MODEL_KIND_COHERE2})"
         )),
-        other => Err(format!("unsupported model kind {other}")),
     }
 }
 
@@ -184,16 +176,6 @@ fn format_description(model: &Cohere2Model, cpu_fallback_active: bool) -> String
     }
 }
 
-#[derive(Debug, Clone, Default)]
-struct Telemetry {
-    last_transcribe_ms: f64,
-    last_audio_ms: f64,
-    last_rtf: f64,
-    transcriptions_count: u64,
-    cancelled_count: u64,
-    fallback_count: u64,
-}
-
 struct EngineState {
     model: Option<Cohere2Model>,
     model_path: PathBuf,
@@ -201,8 +183,6 @@ struct EngineState {
     default_options: AsrOptions,
     allow_cpu_fallback: bool,
     cpu_fallback_active: bool,
-    gpu_fallback_reason: Option<String>,
-    telemetry: Telemetry,
 }
 
 struct ActiveCancelGuard<'a> {
@@ -253,13 +233,7 @@ impl EngineHandle {
         }
         let allow_cpu_fallback = !explicit && pref == BackendPreference::Auto;
         let gpu_compiled = cfg!(any(feature = "wgpu", feature = "vulkan"));
-        let was_wedged_fallback = allow_cpu_fallback && is_gpu_wedged();
-        let mut cpu_fallback_active = was_wedged_fallback;
-        let mut gpu_fallback_reason = if was_wedged_fallback {
-            gpu_wedged_reason()
-        } else {
-            None
-        };
+        let mut cpu_fallback_active = allow_cpu_fallback && is_gpu_wedged();
 
         // Under Auto (unwedged + GPU compiled), probe Gpu explicitly so clean
         // adapter/upload failures return LoadFailure::Gpu instead of silently
@@ -281,9 +255,8 @@ impl EngineHandle {
             }
             Err(LoadFailure::Gpu(err)) if allow_cpu_fallback => {
                 let reason = format!("GPU driver init failed: {err}");
-                mark_gpu_wedged(reason.clone());
+                mark_gpu_wedged(reason);
                 cpu_fallback_active = true;
-                gpu_fallback_reason = Some(reason);
                 load_cohere2_with_pref(&path, BackendPreference::Cpu).map_err(|cpu_err| {
                     let msg = match cpu_err {
                         LoadFailure::Gpu(m) | LoadFailure::Other(m) => m,
@@ -308,8 +281,6 @@ impl EngineHandle {
                 default_options: AsrOptions::default(),
                 allow_cpu_fallback,
                 cpu_fallback_active,
-                gpu_fallback_reason,
-                telemetry: Telemetry::default(),
             }),
             active_cancel: Mutex::new(None),
             description: Mutex::new(desc),
@@ -377,7 +348,6 @@ impl EngineHandle {
 
         if cancel.is_cancelled() {
             state.last_error = Some(CANCELLED_ERROR.to_owned());
-            state.telemetry.cancelled_count += 1;
             return Err(CANCELLED_ERROR.to_owned());
         }
 
@@ -402,9 +372,6 @@ impl EngineHandle {
             state.last_error = Some(msg.clone());
             return Err(msg);
         }
-
-        let audio_ms = (samples.len() as f64 / expected_sr as f64) * 1000.0;
-        let t0 = Instant::now();
 
         enum RunError {
             Engine(EngineError),
@@ -436,12 +403,10 @@ impl EngineHandle {
             Ok(t) => t,
             Err(RunError::Engine(EngineError::Cancelled)) => {
                 state.last_error = Some(CANCELLED_ERROR.to_owned());
-                state.telemetry.cancelled_count += 1;
                 return Err(CANCELLED_ERROR.to_owned());
             }
             Err(_) if cancel.is_cancelled() => {
                 state.last_error = Some(CANCELLED_ERROR.to_owned());
-                state.telemetry.cancelled_count += 1;
                 return Err(CANCELLED_ERROR.to_owned());
             }
             Err(RunError::Engine(err @ EngineError::Backend { .. }))
@@ -469,14 +434,11 @@ impl EngineHandle {
                         }
                     };
                 state.cpu_fallback_active = true;
-                state.gpu_fallback_reason = Some(reason);
-                state.telemetry.fallback_count += 1;
                 self.update_description(format_description(&cpu_model, true));
                 state.model = Some(cpu_model);
 
                 if cancel.is_cancelled() {
                     state.last_error = Some(CANCELLED_ERROR.to_owned());
-                    state.telemetry.cancelled_count += 1;
                     return Err(CANCELLED_ERROR.to_owned());
                 }
 
@@ -484,7 +446,6 @@ impl EngineHandle {
                     Ok(t) => t,
                     Err(RunError::Engine(EngineError::Cancelled)) => {
                         state.last_error = Some(CANCELLED_ERROR.to_owned());
-                        state.telemetry.cancelled_count += 1;
                         return Err(CANCELLED_ERROR.to_owned());
                     }
                     Err(RunError::Engine(cpu_err)) => {
@@ -518,18 +479,7 @@ impl EngineHandle {
             }
         };
 
-        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let rtf = if audio_ms > 0.0 {
-            elapsed_ms / audio_ms
-        } else {
-            0.0
-        };
         state.last_error = None;
-        state.telemetry.last_transcribe_ms = elapsed_ms;
-        state.telemetry.last_audio_ms = audio_ms;
-        state.telemetry.last_rtf = rtf;
-        state.telemetry.transcriptions_count += 1;
-
         Ok(transcript.text)
     }
 }
@@ -541,8 +491,7 @@ mod tests {
     #[test]
     fn model_kind_validation_matches_supported_rust_models() {
         assert!(validate_model_kind(MODEL_KIND_COHERE2).is_ok());
-        assert!(validate_model_kind(MODEL_KIND_PARAKEET).is_err());
-        assert!(validate_model_kind(MODEL_KIND_MOSS).is_err());
+        assert!(validate_model_kind(1).is_err());
         assert!(validate_model_kind(999).is_err());
     }
 
@@ -557,6 +506,10 @@ mod tests {
             (BackendPreference::Auto, false)
         );
         assert_eq!(
+            parse_backend_preference(None, Some("cpu")),
+            (BackendPreference::Cpu, true)
+        );
+        assert_eq!(
             parse_backend_preference(None, Some("ggml")),
             (BackendPreference::Cpu, true)
         );
@@ -569,7 +522,7 @@ mod tests {
             (BackendPreference::Cpu, true)
         );
         assert_eq!(
-            parse_backend_preference(Some("vulkan"), Some("ggml")),
+            parse_backend_preference(Some("vulkan"), Some("cpu")),
             (BackendPreference::Specific(BackendKind::CubeclVulkan), true)
         );
     }

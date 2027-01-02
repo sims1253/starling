@@ -18,9 +18,9 @@ import kotlin.concurrent.thread
  * the minimum size, so the load's kind detection passes and reaches the gate.
  */
 class OnDeviceEngineLifetimeTest {
-    private fun modelDir(kvs: Array<Pair<String, String>> = PARAKEET_KVS): File =
+    private fun modelDir(kvs: Array<Pair<String, String>> = COHERE2_KVS): File =
         Files.createTempDirectory("starling-lifetime-test").toFile().also { dir ->
-            RandomAccessFile(File(dir, "parakeet.gguf"), "rw").use {
+            RandomAccessFile(File(dir, "cohere2.gguf"), "rw").use {
                 it.write(ModelKindTest.gguf(*kvs))
                 it.setLength(ModelFiles.MIN_MODEL_BYTES)
             }
@@ -62,7 +62,7 @@ class OnDeviceEngineLifetimeTest {
             }
         }
         val reason = engine.prepare { false }
-        assertEquals(listOf("parakeet.gguf" to reason), failures)
+        assertEquals(listOf("cohere2.gguf" to reason), failures)
     }
 
     @Test
@@ -121,15 +121,13 @@ class OnDeviceEngineLifetimeTest {
     @Test
     fun theGateIsAskedWithTheKindDetectedFromTheFile() {
         val kinds = mutableListOf<ModelKind>()
-        for (kvs in listOf(PARAKEET_KVS, arrayOf("general.architecture" to "qwen3"))) {
-            val engine = OnDeviceEngine(
-                modelDir(kvs),
-                memoryGate = { _, kind -> kinds += kind; "refused" },
-                nativeSupport = { null },
-            )
-            engine.prepare { false }
-        }
-        assertEquals(listOf(ModelKind.PARAKEET, ModelKind.QWEN3), kinds)
+        val engine = OnDeviceEngine(
+            modelDir(COHERE2_KVS),
+            memoryGate = { _, kind -> kinds += kind; "refused" },
+            nativeSupport = { null },
+        )
+        engine.prepare { false }
+        assertEquals(listOf(ModelKind.COHERE2), kinds)
     }
 
     @Test
@@ -148,14 +146,11 @@ class OnDeviceEngineLifetimeTest {
         }
         val reason = engine.prepare { false }
         assertEquals("S1-mini is a text model, not a speech model.", reason)
-        assertEquals(listOf("parakeet.gguf" to reason), failures)
+        assertEquals(listOf("cohere2.gguf" to reason), failures)
         assertEquals(0, gateCalls)
     }
 
     private companion object {
-        val PARAKEET_KVS = arrayOf(
-            "general.architecture" to "parakeet",
-            "parakeet.preprocessor.normalize" to "per_feature",
-        )
+        val COHERE2_KVS = arrayOf("general.architecture" to "cohere2")
     }
 }

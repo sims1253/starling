@@ -19,19 +19,15 @@ dirs = "7"
 # thread), no `serde`/`log`.
 flacenc = { version = "0.5.1", default-features = false }
 md-5 = "0.11.0"
-reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11.0"
 thiserror = "2"
 time = { version = "0.3", features = ["formatting", "macros", "local-offset"] }
-# Drives the async reqwest client behind the blocking façade (issue #251):
-# `rt` runs it on a dedicated current-thread runtime, `net`/`time` back
-# `enable_all` (the connection and timeout drivers reqwest needs), `sync`
-# is the `watch` channel (the cancellation broadcast), `macros` is
-# `tokio::select!`.
-tokio = { version = "1", features = ["rt", "macros", "net", "time", "sync"] }
+# Drives the async reqwest client in `engine/download.rs`.
+tokio = { version = "1", features = ["rt", "net", "time"] }
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]
@@ -43,7 +39,7 @@ libc = "0.2"
 cpal = { version = "0.18", features = ["pulseaudio"] }
 
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.101.0", features = ["Win32_System_SystemInformation", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO"] }
+windows-sys = { version = "0.101.0", features = ["Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO"] }
 
 [dev-dependencies]
 tempfile = "3"

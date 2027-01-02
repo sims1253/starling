@@ -62,8 +62,6 @@ try {
   adb('shell', 'run-as', packageId, 'cp', '/data/local/tmp/starling-e2e/model.gguf', `files/models/${model.name}`);
   assert.equal(adb('shell', 'run-as', packageId, 'sha256sum', `files/models/${model.name}`).toString().split(/\s+/)[0], model.sha256);
   adb('shell', 'run-as', packageId, 'touch', 'files/debug/fail-transcription');
-  // Defer previews to the 12 s window boundary; this take stops after 8 s.
-  adb('shell', 'run-as', packageId, 'sh', '-c', "'echo 12 12 > files/debug/stream-cadence'");
   staged = true;
   adb('logcat', '-c');
   manifest.status = 'running';
@@ -84,7 +82,7 @@ try {
     }
     try {
       adb('shell', 'am', 'force-stop', packageId);
-      adb('shell', 'run-as', packageId, 'rm', '-f', 'files/debug/test-mic.wav', 'files/debug/fail-transcription', 'files/debug/stream-cadence');
+      adb('shell', 'run-as', packageId, 'rm', '-f', 'files/debug/test-mic.wav', 'files/debug/fail-transcription');
       adb('shell', 'rm', '-rf', '/data/local/tmp/starling-e2e');
     } catch (error) { manifest.cleanupError = String(error); failure ??= error; }
   }

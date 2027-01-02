@@ -1,46 +1,6 @@
 {
-  "_comment": "Components the apps ship that no package manager reports: vendored or submodule C/C++ sources compiled into the engine, and fonts. scripts/licenses/notices.py (desktop) and apps/mobile/app/build.gradle.kts (Android) add them to the generated third-party notices. texts: repository-relative files, or spdx:<ID> for the canonical text in licenses/spdx/.",
+  "_comment": "Components the apps ship that no package manager reports: bundled fonts and the Rust standard library. scripts/licenses/notices.py (desktop) and apps/mobile/app/build.gradle.kts (Android) add them to the generated third-party notices. texts: repository-relative files, or spdx:<ID> for the canonical text in licenses/spdx/.",
   "components": [
-    {
-      "name": "ggml",
-      "version": "1.0.0",
-      "license": "MIT",
-      "url": "https://github.com/ggml-org/ggml",
-      "apps": [],
-      "texts": ["third_party/ggml/LICENSE"]
-    },
-    {
-      "name": "dr_wav",
-      "version": "0.14.6",
-      "license": "Unlicense OR MIT-0",
-      "url": "https://github.com/mackron/dr_libs",
-      "apps": [],
-      "texts": ["licenses/texts/dr_wav.txt"]
-    },
-    {
-      "name": "cpp-httplib",
-      "version": "0.60.1",
-      "license": "MIT",
-      "url": "https://github.com/yhirose/cpp-httplib",
-      "apps": [],
-      "texts": ["licenses/texts/cpp-httplib.txt"]
-    },
-    {
-      "name": "Vulkan-Headers",
-      "version": "",
-      "license": "Apache-2.0 OR MIT",
-      "url": "https://github.com/KhronosGroup/Vulkan-Headers",
-      "apps": ["android", "desktop"],
-      "texts": ["licenses/texts/vulkan-headers.txt", "spdx:Apache-2.0"]
-    },
-    {
-      "name": "LiteRT (Google Tensor dispatch glue)",
-      "version": "",
-      "license": "Apache-2.0",
-      "url": "https://github.com/google-ai-edge/LiteRT",
-      "apps": [],
-      "texts": ["licenses/texts/litert.txt", "spdx:Apache-2.0"]
-    },
     {
       "name": "Atkinson Hyperlegible Next",
       "version": "",

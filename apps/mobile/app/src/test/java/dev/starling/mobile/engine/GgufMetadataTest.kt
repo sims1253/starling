@@ -243,19 +243,19 @@ class GgufMetadataTest {
             out.write(u64(key.length.toLong())); out.write(key.toByteArray()); out.write(u32(4)); out.write(u32(value))
         }
         val out = header(kvs = 4)
-        stringKv(out, "general.architecture", "qwen3")
-        u32Kv(out, ModelKind.QWEN3_HIDDEN_SIZE_KEY, 2048)
-        u32Kv(out, "qwen3.llm.num_layers", 28)
-        // A size key with another type is skipped, not misread.
-        out.write(u64(ModelKind.ARK_HIDDEN_SIZE_KEY.length.toLong())); out.write(ModelKind.ARK_HIDDEN_SIZE_KEY.toByteArray())
+        stringKv(out, "general.architecture", "cohere2")
+        u32Kv(out, ModelKind.COHERE2_HIDDEN_SIZE_KEY, 768)
+        u32Kv(out, "cohere2.enc.num_layers", 24)
+        // A retained key with another type is skipped, not misread.
+        out.write(u64("other.size".length.toLong())); out.write("other.size".toByteArray())
         out.write(u32(10)); out.write(u64(896))
 
         val parsed = GgufMetadata.parse(fileOf(out.toByteArray()))
 
         assertNotNull(parsed)
-        assertEquals(mapOf(ModelKind.QWEN3_HIDDEN_SIZE_KEY to 2048L), parsed!!.uints)
+        assertEquals(mapOf(ModelKind.COHERE2_HIDDEN_SIZE_KEY to 768L), parsed!!.uints)
         assertEquals(
-            ModelKind.Detection.Supported(ModelKind.QWEN3, "Qwen3-ASR 1.7B"),
+            ModelKind.Detection.Supported(ModelKind.COHERE2, "Cohere Transcribe 2 Nano"),
             ModelKind.detect(parsed),
         )
     }
@@ -353,10 +353,36 @@ class GgufMetadataTest {
     }
 
     @Test
+    fun acceptsOnlyTheFiveEngineDtypes() {
+        for ((type, dim0, expectedBytes) in listOf(
+            Triple(0L, 100L, 400L), // F32
+            Triple(1L, 100L, 200L), // F16
+            Triple(2L, 64L, 36L), // Q4_0
+            Triple(8L, 64L, 68L), // Q8_0
+            Triple(30L, 100L, 200L), // BF16
+        )) {
+            val out = header(tensors = 1, kvs = 1)
+            stringKv(out, "general.architecture", "cohere2")
+            tensorInfo(out, "w", type = type, offset = 0, dims = longArrayOf(dim0))
+            val meta = out.toByteArray()
+            val dataStart = ((meta.size + 31) / 32) * 32
+            val padded = ((expectedBytes + 31) / 32) * 32
+            assertNotNull("type $type must parse", GgufMetadata.parse(sparseFileOf(meta, dataStart + padded)))
+        }
+        // Unsupported ggml dtypes (e.g. Q4_K=12, Q6_K=14, removed=31, out-of-range=43) are rejected.
+        for (unsupported in listOf(3L, 12L, 14L, 31L, 43L)) {
+            val out = header(tensors = 1, kvs = 1)
+            stringKv(out, "general.architecture", "cohere2")
+            tensorInfo(out, "w", type = unsupported, offset = 0, dims = longArrayOf(256))
+            assertNull("unsupported type $unsupported", GgufMetadata.parse(sparseFileOf(out.toByteArray(), 1 shl 20)))
+        }
+    }
+
+    @Test
     fun rejectsMalformedTensorInfos() {
         fun withTensors(build: (ByteArrayOutputStream) -> Unit): ByteArray {
             val out = header(tensors = 2, kvs = 1)
-            stringKv(out, "general.architecture", "parakeet")
+            stringKv(out, "general.architecture", "cohere2")
             build(out)
             return out.toByteArray()
         }
@@ -374,7 +400,7 @@ class GgufMetadataTest {
             ),
         )
         assertNull(
-            "tensor name at ggml's GGML_MAX_NAME",
+            "tensor name at MAX_TENSOR_NAME",
             GgufMetadata.parse(
                 sparseFileOf(
                     withTensors {
@@ -386,7 +412,7 @@ class GgufMetadataTest {
             ),
         )
         assertNull(
-            "more dimensions than ggml's GGML_MAX_DIMS",
+            "more dimensions than MAX_TENSOR_DIMS",
             GgufMetadata.parse(
                 sparseFileOf(
                     withTensors {
@@ -402,28 +428,6 @@ class GgufMetadataTest {
                 sparseFileOf(
                     withTensors {
                         tensorInfo(it, "a", type = 0, offset = 0, dims = longArrayOf(-1L))
-                    },
-                    1 shl 20,
-                ),
-            ),
-        )
-        assertNull(
-            "type outside [0, GGML_TYPE_COUNT)",
-            GgufMetadata.parse(
-                sparseFileOf(
-                    withTensors {
-                        tensorInfo(it, "a", type = 43, offset = 0, dims = longArrayOf(100))
-                    },
-                    1 shl 20,
-                ),
-            ),
-        )
-        assertNull(
-            "removed ggml type (block size 0)",
-            GgufMetadata.parse(
-                sparseFileOf(
-                    withTensors {
-                        tensorInfo(it, "a", type = 31, offset = 0, dims = longArrayOf(100))
                     },
                     1 shl 20,
                 ),

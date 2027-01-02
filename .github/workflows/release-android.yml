@@ -1,8 +1,6 @@
 # Triggers:
-#   - a `v*` tag: the APK joins the starling-serve release for that tag
-#     (release-starling-serve.yml uploads the server binaries alongside it);
-#   - an `android-v*` tag: an APK-only prerelease, for trying the app without
-#     cutting a full server release;
+#   - a `v*` tag: builds and attaches the release APK;
+#   - an `android-v*` tag: an APK-only prerelease;
 #   - workflow_dispatch with an existing tag.
 #
 # Signing: configure these repository secrets once so every release is
@@ -92,8 +90,8 @@ jobs:
             "Setup: see apps/mobile/README.md. Tap Download recommended model in the app to fetch Cohere Transcribe 2.0 Nano, or import a local Cohere Transcribe 2 GGUF for offline transcription." \
             > android-notes.md
 
-          # release-starling-serve.yml may create the release for a v* tag
-          # at the same time; only that race is tolerated when create fails.
+          # Another workflow may create the release for a v* tag at the same
+          # time; only that race is tolerated when create fails.
           if ! gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
             prerelease=()
             case "$RELEASE_TAG" in

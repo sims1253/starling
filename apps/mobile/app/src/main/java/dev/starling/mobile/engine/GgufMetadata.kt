@@ -10,41 +10,17 @@ import java.io.IOException
 /**
  * Bounded reader for the metadata (key-value) and tensor-info sections of a
  * GGUF file, used to validate a staged model before it is allowed to
- * replace the active one (B08). It mirrors the acceptance rules of the
- * engine's own reader (third_party/ggml/src/gguf.cpp) closely enough to
- * reject what the engine would reject — including every tensor-info record
- * and the sized, aligned data section, so a truncated download cannot
- * replace the last usable model with a file the engine then refuses to
- * load — while never reading more than [MAX_METADATA_BYTES]:
- *
- * - magic "GGUF", little-endian, version 2 or 3 (the engine's ggml rejects
- *   v1 and anything newer than it knows);
- * - scalar lengths and counts must be positive and fit the read budget;
- * - empty and duplicate keys, unknown value types, and nested arrays are
- *   malformed (the engine rejects all three);
- * - a truncated section (claims more pairs or tensors than the file holds)
- *   is malformed;
- * - general.alignment must be a u32 power of two (engine default 32);
- * - tensor names must be unique and shorter than ggml's GGML_MAX_NAME,
- *   with at most GGML_MAX_DIMS non-negative dimensions, a known type whose
- *   block size divides the row size, and an offset equal to the running
- *   GGML_PAD(nbytes, alignment) total;
- * - the file must actually hold the whole aligned data section.
- *
- * Only the values model detection reads ([ModelKind.detect]) are decoded
- * and retained: the [ARCHITECTURE_KEY] string and the few u32 values in
- * [RETAINED_UINT32_KEYS]. Everything else — tokenizer vocabularies and
- * merges, chat templates — is skipped under the same budget without being
- * decoded: those blobs can fill most of the budget and must neither be held
- * for the lifetime of the parse result nor churn one String per token.
+ * replace the active one (B08). It mirrors the acceptance rules of
+ * `starling-engine`'s GGUF loader (`crates/engine/src/loader/gguf.rs`) closely
+ * enough to reject what the engine would reject — including every tensor-info
+ * record, the 5 tensor dtypes `starling-engine` supports (`F32`, `F16`,
+ * `BF16`, `Q8_0`, `Q4_0`), and the sized, aligned data section — while never
+ * reading more than [MAX_METADATA_BYTES].
  */
 object GgufMetadata {
     /**
-     * Metadata + tensor infos are a few hundred KB for Parakeet, but the
-     * LLM-decoder models carry a full BPE tokenizer (150k+ pieces plus
-     * merges): ~7 MB for ARK-0.6B and ARK-3B, similar or more for Qwen3,
-     * MOSS and Granite. 32 MiB leaves room for those and still
-     * bounds crafted files.
+     * Metadata + tensor infos carry a full BPE tokenizer; 32 MiB leaves plenty
+     * of room while bounding crafted files.
      */
     const val MAX_METADATA_BYTES = 32L * 1024 * 1024
 
@@ -60,71 +36,29 @@ object GgufMetadata {
 
     /** u32 values retained from the KV section (model sizes, for display). */
     private val RETAINED_UINT32_KEYS = setOf(
-        ModelKind.ARK_HIDDEN_SIZE_KEY,
-        ModelKind.QWEN3_HIDDEN_SIZE_KEY,
         ModelKind.COHERE2_HIDDEN_SIZE_KEY,
     )
 
     /** The engine sizes the data section on this KV when present; it must be u32. */
     private const val ALIGNMENT_KEY = "general.alignment"
 
-    // Engine constants at the pinned ggml (third_party/ggml @ e91ded1).
-    private const val GGML_TYPE_COUNT = 43
-    private const val GGML_MAX_NAME = 64
-    private const val GGML_MAX_DIMS = 4
+    private const val MAX_TENSOR_NAME = 64
+    private const val MAX_TENSOR_DIMS = 4
     private const val GGUF_DEFAULT_ALIGNMENT = 32L
 
     /**
-     * (block size, type size) per ggml type, mirroring ggml.c's type_traits
-     * table at the pinned revision — including the removed types, whose
-     * zero block size the engine itself refuses. Needed to compute each
-     * tensor's byte size exactly as the engine does.
+     * Returns `(blockSize, typeSize)` for the 5 GGUF tensor dtypes supported by
+     * pure-Rust `starling-engine` (`F32`, `F16`, `Q4_0`, `Q8_0`, `BF16`), or
+     * null for any unsupported/removed dtype.
      */
-    private val GGML_TYPES = longArrayOf(
-        1, 4, // 0  F32
-        1, 2, // 1  F16
-        32, 18, // 2  Q4_0
-        32, 20, // 3  Q4_1
-        0, 0, // 4  (removed)
-        0, 0, // 5  (removed)
-        32, 22, // 6  Q5_0
-        32, 24, // 7  Q5_1
-        32, 34, // 8  Q8_0
-        32, 36, // 9  Q8_1
-        256, 84, // 10 Q2_K
-        256, 110, // 11 Q3_K
-        256, 144, // 12 Q4_K
-        256, 176, // 13 Q5_K
-        256, 210, // 14 Q6_K
-        256, 292, // 15 Q8_K
-        256, 66, // 16 IQ2_XXS
-        256, 74, // 17 IQ2_XS
-        256, 98, // 18 IQ3_XXS
-        256, 50, // 19 IQ1_S
-        256, 18, // 20 IQ4_NL
-        256, 110, // 21 IQ3_S
-        256, 82, // 22 IQ2_S
-        256, 136, // 23 IQ4_XS
-        1, 1, // 24 I8
-        1, 2, // 25 I16
-        1, 4, // 26 I32
-        1, 8, // 27 I64
-        1, 8, // 28 F64
-        256, 56, // 29 IQ1_M
-        1, 2, // 30 BF16
-        0, 0, // 31 (removed)
-        0, 0, // 32 (removed)
-        0, 0, // 33 (removed)
-        256, 54, // 34 TQ1_0
-        256, 66, // 35 TQ2_0
-        0, 0, // 36 (removed)
-        0, 0, // 37 (removed)
-        0, 0, // 38 (removed)
-        32, 17, // 39 MXFP4
-        64, 36, // 40 NVFP4
-        128, 18, // 41 Q1_0
-        64, 18, // 42 Q2_0
-    )
+    private fun tensorTypeTraits(tensorType: Long): Pair<Long, Long>? = when (tensorType) {
+        0L -> 1L to 4L // F32
+        1L -> 1L to 2L // F16
+        2L -> 32L to 18L // Q4_0
+        8L -> 32L to 34L // Q8_0
+        30L -> 1L to 2L // BF16
+        else -> null
+    }
 
     private val SCALAR_SIZES = longArrayOf(1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8)
 
@@ -221,21 +155,15 @@ object GgufMetadata {
             for (index in 0 until tensorCount) {
                 if (!tensorNames.add(reader.readTensorName())) return null
                 val nDims = reader.readU32()
-                if (nDims > GGML_MAX_DIMS) return null
+                if (nDims > MAX_TENSOR_DIMS) return null
                 val dims = longArrayOf(1L, 1L, 1L, 1L)
                 for (dimension in 0 until nDims.toInt()) {
                     val extent = reader.readU64()
                     if (extent < 0) return null
                     dims[dimension] = extent
                 }
-                val tensorType = reader.readU32()
-                if (tensorType >= GGML_TYPE_COUNT) return null
-                val traits = tensorType.toInt() * 2
-                val blockSize = GGML_TYPES[traits]
-                val typeSize = GGML_TYPES[traits + 1]
-                // A block size of 0 is a removed type; the engine refuses
-                // those and any row that is not a whole number of blocks.
-                if (blockSize == 0L || dims[0] % blockSize != 0L) return null
+                val (blockSize, typeSize) = tensorTypeTraits(reader.readU32()) ?: return null
+                if (dims[0] % blockSize != 0L) return null
                 // nbytes with the engine's shape (undeclared dims are 1);
                 // exact math so an unrepresentable size is rejected.
                 val tensorBytes =
@@ -288,7 +216,7 @@ object GgufMetadata {
         private val startBudget = budget
         private val scratch4 = ByteArray(4)
         private val scratch8 = ByteArray(8)
-        private val nameScratch = ByteArray(GGML_MAX_NAME)
+        private val nameScratch = ByteArray(MAX_TENSOR_NAME)
 
         /** File bytes consumed so far (the read position; the data section starts after any padding). */
         fun consumed(): Long = startBudget - remainingBytes
@@ -355,7 +283,7 @@ object GgufMetadata {
          */
         fun readTensorName(): String {
             val length = readU64()
-            if (length < 0 || length >= GGML_MAX_NAME || length > remainingBytes) {
+            if (length < 0 || length >= MAX_TENSOR_NAME || length > remainingBytes) {
                 throw EOFException("tensor name length out of range")
             }
             if (length == 0L) return ""

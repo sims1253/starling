@@ -25,7 +25,6 @@ jobs:
     outputs:
       contracts: ${{ steps.filter.outputs.contracts }}
       android: ${{ steps.filter.outputs.android }}
-      ios: ${{ steps.filter.outputs.ios }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         if: github.event_name == 'push'
@@ -51,9 +50,6 @@ jobs:
               - 'packages/contracts/**'
               - 'tests/fixtures/**'
               - '.github/workflows/apps.yml'
-            ios:
-              - 'apps/ios/**'
-              - '.github/workflows/apps.yml'
 
   api-contracts:
     needs: changes
@@ -67,8 +63,6 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
       - name: Fail on uv lockfile drift
         run: uv lock --check
-      - name: Validate OpenAPI
-        run: uv run --no-project --with openapi-spec-validator python -c "import json; from openapi_spec_validator import validate; validate(json.load(open('packages/contracts/openapi.json')))"
 
   android:
     needs: changes
@@ -108,49 +102,3 @@ jobs:
           grep -q '<string name="screen_title">Starling Experimental</string>' "$merged"
           grep -q '<string name="keyboard_name">Starling Experimental Voice Input</string>' "$merged"
           grep -q '<string name="recognition_service_name">Starling Experimental Voice Recognition</string>' "$merged"
-
-  ios:
-    needs: changes
-    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.ios == 'true'
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - name: Start installing xcodegen
-        # Overlap Homebrew installation with SwiftPM cache restore and swift test.
-        run: |
-          (
-            set +e
-            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen
-            echo "$?" > "$RUNNER_TEMP/brew-status"
-          ) > "$RUNNER_TEMP/brew.log" 2>&1 < /dev/null &
-      - name: Restore SwiftPM build cache
-        id: swift_cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: apps/ios/.build
-          key: swift-build-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/ios/Package.swift') }}-${{ github.sha }}
-          restore-keys: swift-build-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/ios/Package.swift') }}-
-      - name: Test portable Swift core
-        working-directory: apps/ios
-        run: swift test
-      - name: Save SwiftPM build cache
-        if: github.ref == 'refs/heads/master' && steps.swift_cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: apps/ios/.build
-          key: ${{ steps.swift_cache.outputs.cache-primary-key }}
-      - name: Finish installing xcodegen and generate Xcode project
-        working-directory: apps/ios
-        timeout-minutes: 5
-        run: |
-          for _ in $(seq 280); do test -s "$RUNNER_TEMP/brew-status" && break; sleep 1; done
-          cat "$RUNNER_TEMP/brew.log"
-          test -s "$RUNNER_TEMP/brew-status" || { echo "::error::brew install xcodegen did not finish in 280s"; exit 1; }
-          status="$(cat "$RUNNER_TEMP/brew-status")"
-          if [ "$status" -ne 0 ]; then exit "$status"; fi
-          xcodegen generate
-      - name: Build for iOS Simulator
-        working-directory: apps/ios
-        run: xcodebuild -project StarlingVoice.xcodeproj -scheme StarlingVoice -sdk iphonesimulator -configuration Debug CODE_SIGNING_ALLOWED=NO build

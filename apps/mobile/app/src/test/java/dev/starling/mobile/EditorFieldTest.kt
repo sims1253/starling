@@ -3,6 +3,7 @@ package dev.starling.mobile
 import android.text.InputType
 import android.view.inputmethod.EditorInfo
 import dev.starling.mobile.ui.EditorField
+import dev.starling.mobile.ui.InputTargetGuard
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -59,5 +60,24 @@ class EditorFieldTest {
     @Test
     fun fieldWithoutPackageIsNeverRecognized() {
         assertFalse(field(packageName = null).sameFieldAs(field(packageName = null)))
+    }
+
+    @Test
+    fun inputTargetGuardInvalidatesStaleAndFinishedEditors() {
+        val guard = InputTargetGuard<Any>()
+        val first = Any()
+        val second = Any()
+
+        guard.targetStarted(first)
+        val snap = guard.capture()!!
+        assertTrue(guard.isCurrent(snap, first))
+
+        guard.targetStarted(second)
+        assertFalse(guard.isCurrent(snap, second))
+        assertFalse(guard.isCurrent(snap, first))
+
+        val snap2 = guard.capture()!!
+        guard.targetFinished()
+        assertFalse(guard.isCurrent(snap2, second))
     }
 }

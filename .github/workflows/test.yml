@@ -1,7 +1,6 @@
 name: tests
 
-# CPU-only Python checks around the native engine; model/GPU checks run
-# separately (ci-starling-serve.yml).
+# Python nightly-script tests and repo-wide ruff lint.
 
 on:
   pull_request:
@@ -28,12 +27,6 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # The whole Python suite on the locked starling-tools dev group. Without a
-  # native build, models, or goldens the engine parity gates skip and report
-  # UNAVAILABLE coverage; what runs is the parity contract (manifest schema,
-  # test selection, docs agreement, comparator negative tests), the
-  # capabilities/personalization/multilingual contract checks, the ggml patch
-  # and release-runtime guards, and the quantization tooling unit tests.
   python-tests:
     name: Python tests (CPU)
     runs-on: ubuntu-latest
