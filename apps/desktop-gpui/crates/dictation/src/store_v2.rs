@@ -79,14 +79,14 @@
 //!   R21 semantics) stay dead — recovery never resurrects a confirmed
 //!   deletion, and an interrupted delete is completed, not half-kept.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 
-use crate::audio::{decode_pcm16_wav, pcm16, pcm16_to_f32, request_pcm16, STARLING_SAMPLE_RATE};
+use crate::audio::{pcm16, pcm16_to_f32, request_pcm16, STARLING_SAMPLE_RATE};
 use crate::flac;
 use crate::journal::{
     self, JournalWriter, read_journal, samples_hash, seal_recovered_journal, sync_dir,
@@ -134,10 +134,6 @@ const FLAC_TEMP_EXT: &str = "flac-tmp";
 /// compressor's temp (create → verify → rename, seconds even for an
 /// hour-long take) is always younger.
 const FLAC_TEMP_GRACE: std::time::Duration = std::time::Duration::from_secs(600);
-/// Failed compressions of one take before this instance stops offering it
-/// (#342): a journal that cannot be compressed is not re-encoded on every
-/// upkeep pass. The next launch tries it again.
-const COMPRESSION_ATTEMPTS: u32 = 3;
 /// Tombstone ids of audio the retention policy removed are
 /// `audio:<captureId>` (kind `audio`): the take's row stays, only its
 /// audio is gone. The prefix keeps them out of the capture-id space, so
@@ -448,53 +444,18 @@ impl AttemptRecord {
     pub fn is_final_transcript(&self) -> bool {
         self.status == "completed" && self.partial_or_final == "final"
     }
-
-    /// The v1-shaped transcript this attempt carries, when it has one: the
-    /// verbatim result a writer preserved in `extra_json` (the shape both
-    /// the app writes). `None` when the row has no `extra_json` **or when
-    /// that JSON is not a transcript** — a failed attempt's
-    /// `{"error": ...}` blob, or a corrupted one, deserializes to `None`
-    /// just like an absent column (the parse failure is not
-    /// distinguishable to the caller).
-    pub fn transcript(&self) -> Option<crate::storage::TranscriptionResult> {
-        self.extra_json
-            .as_deref()
-            .and_then(|extra| serde_json::from_str(extra).ok())
-    }
-
-    /// The surfaced failure message on a failed attempt.
-    pub fn failure_message(&self) -> Option<String> {
-        self.extra_json.as_deref().and_then(|extra| {
-            serde_json::from_str::<serde_json::Value>(extra)
-                .ok()
-                .and_then(|value| {
-                    value
-                        .get("error")
-                        .and_then(|error| error.as_str())
-                        .map(str::to_string)
-                })
-        })
-    }
 }
 
-/// One `revisions` row (§4). The documents machine (I5, issue #220) is
-/// the writer; `disposition` distinguishes committed heads from preserved
-/// conflict candidates while `status` carries the revision's own
-/// lifecycle verbatim.
+/// One `revisions` row (§4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RevisionRow {
     pub rev_id: String,
     pub doc_id: String,
     pub base_revision: Option<u64>,
-    /// The revision's provenance (the I3 `Revision`'s
-    /// `sourceAttemptIds` + `instructionTemplateId`) encoded as one JSON
-    /// object — the column the §4 schema gives this side of the record.
     pub sources_json: Option<String>,
     pub text: String,
     pub status: String,
     pub provenance: Option<String>,
-    /// `"committed"` (head, or a past head) or `"preserved"` (conflict
-    /// candidate retained for explicit user choice).
     pub disposition: Option<String>,
 }
 
@@ -507,93 +468,6 @@ pub struct DocumentRow {
     pub head_revision: u64,
     pub turn_seq: u32,
     pub revisions: Vec<RevisionRow>,
-}
-
-/// What the user did with one processing proposal:
-///
-/// - `Accepted` — "Use processed"/"Use anyway" made it the take's head.
-/// - `Rejected` — "Dismiss" discarded it unused.
-/// - `Reverted` — "Back to raw", or an edit restoring the raw transcript
-///   exactly, undid an accepted proposal.
-/// - `Edited` — the head was edited after acceptance and no longer equals
-///   the proposal (nor the raw).
-///
-/// A proposal the user never decides on records nothing.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CorrectionDecision {
-    Accepted,
-    Rejected,
-    Reverted,
-    Edited,
-}
-
-impl CorrectionDecision {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            CorrectionDecision::Accepted => "accepted",
-            CorrectionDecision::Rejected => "rejected",
-            CorrectionDecision::Reverted => "reverted",
-            CorrectionDecision::Edited => "edited",
-        }
-    }
-
-    /// `None` for a value this build does not know.
-    pub fn parse(text: &str) -> Option<Self> {
-        [
-            CorrectionDecision::Accepted,
-            CorrectionDecision::Rejected,
-            CorrectionDecision::Reverted,
-            CorrectionDecision::Edited,
-        ]
-        .into_iter()
-        .find(|decision| decision.as_str() == text)
-    }
-}
-
-/// One `correction_records` row: the raw transcript, the processing
-/// proposal shown for it, and the user's decision, with provenance. One
-/// row per take per processing request; a revised decision updates it
-/// ([`StoreV2::upsert_correction_record`]). Rows cascade with their
-/// capture.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct CorrectionRecord {
-    pub capture_id: String,
-    /// The processing request whose proposal this row is about.
-    pub request_id: String,
-    /// The recognition attempt whose final text is `raw_text`.
-    pub raw_attempt_id: String,
-    pub raw_text: String,
-    /// The proposal as it was shown.
-    pub processed_text: String,
-    /// The head text when the decision landed.
-    pub final_text: Option<String>,
-    pub decision: CorrectionDecision,
-    pub decision_utc: String,
-    pub mode_id: Option<String>,
-    pub mode_version: Option<u32>,
-    pub provider_id: Option<String>,
-    pub provider_kind: Option<String>,
-    pub provider_model: Option<String>,
-    pub locality: Option<String>,
-    /// JSON array of transform kinds.
-    pub transform_kinds: Option<String>,
-    pub language: Option<String>,
-    /// Filled by the store from the `raw_attempt_id` row on write; the
-    /// caller's values are ignored.
-    pub asr_backend: Option<String>,
-    pub asr_model_hash: Option<String>,
-    /// JSON object of per-stage timings (`queued_ms`, `processing_ms`,
-    /// `stop_to_result_ms`).
-    pub timings_json: Option<String>,
-    /// Always NULL until an editing-strength setting exists.
-    pub settings_strength: Option<String>,
-    pub extra_json: Option<String>,
-}
-
-/// A correction record's id: one record per take per processing request.
-fn correction_id(capture_id: &str, request_id: &str) -> String {
-    format!("{capture_id}#c:{request_id}")
 }
 
 /// Metadata known when a take starts (the columns not derived from the
@@ -662,22 +536,8 @@ pub struct StoreV2 {
     conn: Connection,
     commits_since_checkpoint: u32,
     checkpoint_every: u32,
-    /// In-flight attempts this handle started (#213), registered
-    /// process-wide ([`AttemptClaim`]) until they settle, are deleted, or
-    /// the handle drops.
-    held_attempts: HashMap<String, AttemptClaim>,
-    /// Takes whose audio a caller of this instance is using right now
-    /// (#342): id → pin count. A retry pins before it loads the audio and
-    /// keeps the pin until its attempt is marked started, so neither
-    /// compression nor retention acts in between. In-process only —
-    /// another process's take is protected once its attempt row exists.
-    audio_pins: HashMap<String, usize>,
-    /// Takes whose compression failed in this instance: id → failures.
-    /// At [`COMPRESSION_ATTEMPTS`] the take is no longer a candidate.
-    compression_failures: HashMap<String, u32>,
-    /// Runs once, in [`Self::apply_live_retention_policy`], after the walk
-    /// has read a due take and before the removal takes the write lock:
-    /// where a peer's commit or file change lands in the race tests.
+    /// Runs once, in retention policy execution, after the walk has read a due
+    /// take and before the removal takes the write lock.
     #[cfg(test)]
     before_retention_lock: Option<TestHook>,
     /// Runs once, in [`Self::sweep_retention_until`], before a file's
@@ -710,36 +570,6 @@ struct TestHook(Box<dyn FnOnce() + Send>);
 impl std::fmt::Debug for TestHook {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("TestHook")
-    }
-}
-
-/// Attempt ids started by any store handle in this process (#213).
-static LIVE_ATTEMPTS: std::sync::Mutex<std::collections::BTreeSet<String>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
-
-fn live_attempts() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<String>> {
-    LIVE_ATTEMPTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// One in-flight attempt's registration in [`LIVE_ATTEMPTS`]; dropping it
-/// unregisters the attempt.
-#[derive(Debug)]
-struct AttemptClaim(String);
-
-impl AttemptClaim {
-    fn new(attempt_id: &str) -> Self {
-        live_attempts().insert(attempt_id.to_string());
-        AttemptClaim(attempt_id.to_string())
-    }
-
-    fn is_live(attempt_id: &str) -> bool {
-        live_attempts().contains(attempt_id)
-    }
-}
-
-impl Drop for AttemptClaim {
-    fn drop(&mut self) {
-        live_attempts().remove(&self.0);
     }
 }
 
@@ -887,9 +717,6 @@ impl StoreV2 {
             conn,
             commits_since_checkpoint: 0,
             checkpoint_every: WAL_CHECKPOINT_EVERY_COMMITS,
-            held_attempts: HashMap::new(),
-            audio_pins: HashMap::new(),
-            compression_failures: HashMap::new(),
             #[cfg(test)]
             before_retention_lock: None,
             #[cfg(test)]
@@ -897,15 +724,6 @@ impl StoreV2 {
             #[cfg(test)]
             crash_after: None,
         })
-    }
-
-    /// `<data-dir>/starling-gpui` — the single data root. The recorder's
-    /// live journals scratch under `journals/` beside it (adopted here at
-    /// save time).
-    pub fn default_root() -> Result<PathBuf, StoreV2Error> {
-        Ok(dirs::data_dir()
-            .ok_or(crate::storage::StorageError::DataDirUnavailable)?
-            .join("starling-gpui"))
     }
 
     fn read_schema_version(conn: &Connection) -> Result<Option<u32>, StoreV2Error> {
@@ -938,21 +756,9 @@ impl StoreV2 {
         }
     }
 
-    /// The database's schema version (after any upgrade `open` performed).
-    pub fn schema_version(&self) -> Result<u32, StoreV2Error> {
-        Ok(Self::read_schema_version(&self.conn)?
-            .expect("open guarantees a schema version row"))
-    }
-
     /// The v2 root directory.
     pub fn root(&self) -> &Path {
         &self.root
-    }
-
-    /// Overrides the WAL checkpoint policy (D11: tunable for slow disks).
-    /// Takes effect from the next commit.
-    pub fn set_checkpoint_every_commits(&mut self, every: u32) {
-        self.checkpoint_every = every.max(1);
     }
 
     fn audio_path(&self, id: &str) -> PathBuf {
@@ -1009,23 +815,9 @@ impl StoreV2 {
     // §4 crash protocol.
     // ------------------------------------------------------------------
 
-    /// Begins a take (§4 step 1): `staging/<captureId>.sj` created with the
-    /// journal header fsynced (a crash here leaves at most an empty valid
-    /// journal, which reconciliation reports and keeps). Takes record at
-    /// 16 kHz mono (the retained-audio format) unless a later increment
-    /// plumbs the device rate through.
-    pub fn begin_take(&self, meta: TakeMeta) -> Result<V2Take, StoreV2Error> {
-        let id = format!("c_{}", uuid::Uuid::new_v4().simple());
-        self.begin_take_with_id(id, 16_000, meta)
-    }
-
-    /// [`Self::begin_take`] recording at an explicit sample rate — the
-    /// WAV-import shape, whose decoded bytes carry whatever rate the file
-    /// had. The id is minted the same way. The returned [`V2Take`] owns its
-    /// staging journal: appending, sealing, and finalizing are pure journal
-    /// work with no store access, so a caller sharing one store behind a
-    /// lock may release the lock for the write phase and retake it for
-    /// [`FinalizedTake::commit_marked`].
+    /// Begins a take recording at `sample_rate`. The returned [`V2Take`] owns
+    /// its staging journal: appending, sealing, and finalizing are pure journal
+    /// work with no store access.
     pub fn begin_take_at_rate(
         &self,
         sample_rate: u32,
@@ -1073,7 +865,7 @@ impl StoreV2 {
     /// fsyncing both directories so the dirent moves survive a crash.
     /// Refuses to overwrite an existing audio file (a journal is evidence;
     /// there is no truncate path).
-    pub fn promote_from_staging(&self, id: &str) -> Result<(), StoreV2Error> {
+    fn promote_from_staging(&self, id: &str) -> Result<(), StoreV2Error> {
         validate_capture_id(id)?;
         let staging = self.staging_path(id);
         let audio = self.audio_path(id);
@@ -1093,13 +885,6 @@ impl StoreV2 {
         sync_dir(&self.root.join(AUDIO_DIR))?;
         sync_dir(&self.root.join(STAGING_DIR))?;
         Ok(())
-    }
-
-    /// §4 step 3: the SQLite transaction inserting the `captures` row,
-    /// committed with `synchronous=FULL`, then the WAL checkpoint per
-    /// policy. Returning `Ok` is the durable ack.
-    pub fn commit_capture(&mut self, record: &CaptureRecord) -> Result<(), StoreV2Error> {
-        self.commit_capture_superseding(record, None, false, false)
     }
 
     /// Notes, before capture `id`'s audio moves into `audio/`, that its
@@ -1265,7 +1050,7 @@ impl StoreV2 {
     /// §4 step 4: remove staging leftovers whose id already has a
     /// committed row. The step-2 rename already took the live file; this
     /// sweeps files an unusual crash (or a copied staging tree) stranded.
-    pub fn gc_staging(&mut self) -> Result<usize, StoreV2Error> {
+    fn gc_staging(&mut self) -> Result<usize, StoreV2Error> {
         let mut swept = 0usize;
         for id in journal_ids_in(&self.root.join(STAGING_DIR)) {
             if self.get_capture(&id)?.is_some() {
@@ -1326,7 +1111,7 @@ impl StoreV2 {
     }
 
     /// Runs a passive WAL checkpoint now, resetting the policy counter.
-    pub fn checkpoint(&mut self) -> Result<(), StoreV2Error> {
+    fn checkpoint(&mut self) -> Result<(), StoreV2Error> {
         self.conn
             .query_row("PRAGMA wal_checkpoint(PASSIVE);", [], |_| Ok(()))?;
         self.commits_since_checkpoint = 0;
@@ -1390,7 +1175,7 @@ impl StoreV2 {
     /// `extra_json` under `recovery` (existing keys — known or unknown —
     /// are preserved); without it the `extra_json` column is not touched,
     /// keeping unknown fields byte-verbatim.
-    pub fn update_capture_status(
+    pub(crate) fn update_capture_status(
         &mut self,
         id: &str,
         status: CaptureStatus,
@@ -1464,58 +1249,11 @@ impl StoreV2 {
         Ok(attempts)
     }
 
-    /// All attempts for every capture in `capture_ids`, oldest first,
-    /// grouped by capture id — one query per chunk instead of one per
-    /// record (the listing path runs after every save, transcript,
-    /// failure, and delete, so the per-record round-trips added up).
-    /// Captures with no attempts are simply absent from the map.
-    pub fn attempts_grouped_by_capture(
-        &self,
-        capture_ids: &[String],
-    ) -> Result<HashMap<String, Vec<AttemptRecord>>, StoreV2Error> {
-        let mut grouped: HashMap<String, Vec<AttemptRecord>> = HashMap::new();
-        // Stay well under SQLite's default 999 host-parameter limit.
-        for chunk in capture_ids.chunks(500) {
-            let placeholders = std::iter::repeat("?")
-                .take(chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let sql = format!(
-                "SELECT id, capture_id, backend, model_hash, language, options_json, text,
-                        partial_or_final, status, timing_json, extra_json, created_utc
-                 FROM recognition_attempts WHERE capture_id IN ({placeholders}) ORDER BY rowid"
-            );
-            let mut stmt = self.conn.prepare(&sql)?;
-            let params: Vec<&dyn rusqlite::ToSql> = chunk
-                .iter()
-                .map(|id| id as &dyn rusqlite::ToSql)
-                .collect();
-            let rows = stmt.query_map(params.as_slice(), Self::row_to_attempt)?;
-            for row in rows {
-                let attempt = row?;
-                grouped
-                    .entry(attempt.capture_id.clone())
-                    .or_default()
-                    .push(attempt);
-            }
-        }
-        Ok(grouped)
-    }
-
     // ------------------------------------------------------------------
-    // Documents / revisions (§4 `documents`/`revisions` tables — the I5
-    // documents-machine persistence, issue #220). Rows are plain
-    // metadata: no audio, no per-row files, so these APIs have no
-    // filesystem side and no bounded-read concerns beyond the one query
-    // each.
+    // Documents / revisions (§4 `documents`/`revisions` tables).
     // ------------------------------------------------------------------
 
-    /// Creates or updates one `documents` row. Idempotent on `doc_id`:
-    /// a re-commit of the same head (a caller retrying after a crash
-    /// window) writes the same row rather than colliding. The durable
-    /// head never moves backwards: an older `head_revision` than the
-    /// stored one is a no-op, reported as `Ok(false)`.
-    pub fn upsert_document(
+    fn upsert_document(
         &self,
         doc_id: &str,
         name: &str,
@@ -1536,15 +1274,7 @@ impl StoreV2 {
         Ok(changed > 0)
     }
 
-    /// Inserts (or idempotently re-stores) one `revisions` row. The
-    /// referenced `doc_id` must already exist — `foreign_keys` is ON, so a
-    /// revision for an unknown document fails with the SQLite foreign-key
-    /// error rather than landing orphaned. `disposition` carries the
-    /// documents machine's slot (`"committed"` head / `"preserved"`
-    /// conflict candidate); `status` keeps the revision's own lifecycle
-    /// status verbatim (e.g. `"candidate"`) — two different claims, which
-    /// is why the schema has both columns.
-    pub fn store_document_revision(&self, revision: &RevisionRow) -> Result<(), StoreV2Error> {
+    fn store_document_revision(&self, revision: &RevisionRow) -> Result<(), StoreV2Error> {
         validate_document_id(&revision.rev_id)?;
         validate_document_id(&revision.doc_id)?;
         let changed = self.conn.execute(
@@ -1579,24 +1309,8 @@ impl StoreV2 {
         Ok(())
     }
 
-    /// Advances a document's head and lands the head's revision row in
-    /// one transaction: the durable head never references a revision
-    /// whose row (and text) did not land. Both writes run on `self.conn`
-    /// inside the open transaction; the store's single connection sits
-    /// behind a Mutex in every embedder, so nothing interleaves.
-    pub fn commit_document_head(
-        &self,
-        name: &str,
-        head_revision: u64,
-        turn_seq: u32,
-        revision: &RevisionRow,
-    ) -> Result<(), StoreV2Error> {
-        self.commit_document_head_with(name, head_revision, turn_seq, revision, &[])
-    }
-
-    /// [`Self::commit_document_head`] plus further revision rows of the
-    /// same document (e.g. the proposal the new head accepted), all in one
-    /// transaction: either every row lands or none does.
+    /// Advances a document's head and lands the head plus any additional
+    /// revision rows of the same document in one transaction.
     pub fn commit_document_head_with(
         &self,
         name: &str,
@@ -1612,8 +1326,6 @@ impl StoreV2 {
             )));
         }
         let tx = self.conn.unchecked_transaction()?;
-        // A refused write returns before `commit`: dropping `tx` rolls
-        // the whole set back.
         if !self.upsert_document(&revision.doc_id, name, head_revision, turn_seq)? {
             return Err(StoreV2Error::Invalid(format!(
                 "document {} head {head_revision} is older than the durable head",
@@ -1628,13 +1340,7 @@ impl StoreV2 {
         Ok(())
     }
 
-    /// Deletes one document and, by cascade, its revisions and their
-    /// delivery rows (`revisions` and `deliveries` both declare ON DELETE
-    /// CASCADE), so the document's delivery history goes too. `Ok(false)`
-    /// when there was nothing to delete. Documents carry no foreign key
-    /// to a capture, and deleting a capture does not delete them: an
-    /// embedder that keys a document by capture id must call this
-    /// alongside `delete_capture` itself.
+    /// Deletes one document and, by cascade, its revisions and deliveries.
     pub fn delete_document(&self, doc_id: &str) -> Result<bool, StoreV2Error> {
         validate_document_id(doc_id)?;
         let changed = self
@@ -1643,250 +1349,8 @@ impl StoreV2 {
         Ok(changed > 0)
     }
 
-    /// Records one insight event (`packages/contracts/insight-events`)
-    /// for a capture. Idempotent on `event_id` like the contract says: a
-    /// replay identical in every column is a no-op, anything else under a
-    /// known id is an error, never an overwrite. The row cascades away
-    /// with its capture, so deleting a take removes its events; an event
-    /// for a capture that does not exist (deleted meanwhile) is
-    /// `NotFound`. The check, the insert and the comparison run in one
-    /// transaction, so the contract holds without a lock around the store.
-    pub fn record_insight_event(
-        &self,
-        event_id: &str,
-        capture_id: &str,
-        kind: &str,
-        occurred_at: &str,
-        payload_json: &str,
-    ) -> Result<(), StoreV2Error> {
-        let tx = self.conn.unchecked_transaction()?;
-        if self.get_capture(capture_id)?.is_none() {
-            return Err(StoreV2Error::NotFound(capture_id.to_string()));
-        }
-        let inserted = self.conn.execute(
-            "INSERT INTO insight_events(event_id, capture_id, type, occurred_at, payload_json)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(event_id) DO NOTHING",
-            params![event_id, capture_id, kind, occurred_at, payload_json],
-        )?;
-        if inserted == 0 {
-            let known: (String, String, String, String) = self.conn.query_row(
-                "SELECT capture_id, type, occurred_at, payload_json
-                 FROM insight_events WHERE event_id = ?1",
-                params![event_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )?;
-            let replay = (
-                capture_id.to_string(),
-                kind.to_string(),
-                occurred_at.to_string(),
-                payload_json.to_string(),
-            );
-            if known != replay {
-                return Err(StoreV2Error::Invalid(format!(
-                    "insight event {event_id} already recorded differently"
-                )));
-            }
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// One capture's insight events as `(type, payload_json)`, in
-    /// insertion order.
-    pub fn insight_events_for(&self, capture_id: &str) -> Result<Vec<(String, String)>, StoreV2Error> {
-        let mut stmt = self.conn.prepare(
-            "SELECT type, payload_json FROM insight_events WHERE capture_id = ?1 ORDER BY rowid",
-        )?;
-        let rows = stmt.query_map(params![capture_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        let mut events = Vec::new();
-        for row in rows {
-            events.push(row?);
-        }
-        Ok(events)
-    }
-
-    // ------------------------------------------------------------------
-    // Correction records.
-    // ------------------------------------------------------------------
-
-    /// Writes or revises the correction record for one take and request
-    /// (row id `<captureId>#c:<requestId>`). A revision moves only the
-    /// decision columns (`final_text`, `decision`, `decision_utc`,
-    /// `timings_json`, `extra_json`); the rest stay as first written.
-    /// `Ok(false)` without writing for a `secure_field` capture;
-    /// `NotFound` when the capture is gone.
-    pub fn upsert_correction_record(
-        &self,
-        record: &CorrectionRecord,
-    ) -> Result<bool, StoreV2Error> {
-        let Some(capture) = self.get_capture(&record.capture_id)? else {
-            return Err(StoreV2Error::NotFound(record.capture_id.clone()));
-        };
-        if capture.secure_field {
-            return Ok(false);
-        }
-        let (asr_backend, asr_model_hash): (Option<String>, Option<String>) = self
-            .conn
-            .query_row(
-                "SELECT backend, model_hash FROM recognition_attempts WHERE id = ?1",
-                params![record.raw_attempt_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?
-            .unwrap_or((None, None));
-        self.conn.execute(
-            "INSERT INTO correction_records(
-                id, capture_id, request_id, raw_attempt_id, raw_text, processed_text,
-                final_text, decision, decision_utc, mode_id, mode_version, provider_id,
-                provider_kind, provider_model, locality, transform_kinds, language,
-                asr_backend, asr_model_hash, timings_json, settings_strength, extra_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                     ?16, ?17, ?18, ?19, ?20, ?21, ?22)
-             ON CONFLICT(id) DO UPDATE SET
-                final_text = excluded.final_text,
-                decision = excluded.decision,
-                decision_utc = excluded.decision_utc,
-                timings_json = excluded.timings_json,
-                extra_json = excluded.extra_json",
-            params![
-                correction_id(&record.capture_id, &record.request_id),
-                record.capture_id,
-                record.request_id,
-                record.raw_attempt_id,
-                record.raw_text,
-                record.processed_text,
-                record.final_text,
-                record.decision.as_str(),
-                record.decision_utc,
-                record.mode_id,
-                record.mode_version,
-                record.provider_id,
-                record.provider_kind,
-                record.provider_model,
-                record.locality,
-                record.transform_kinds,
-                record.language,
-                asr_backend,
-                asr_model_hash,
-                record.timings_json,
-                record.settings_strength,
-                record.extra_json,
-            ],
-        )?;
-        Ok(true)
-    }
-
-    /// Revises the decision columns of an existing correction record;
-    /// `Ok(false)` when the take has no record for `request_id`.
-    pub fn revise_correction_record(
-        &self,
-        capture_id: &str,
-        request_id: &str,
-        decision: CorrectionDecision,
-        decision_utc: &str,
-        final_text: &str,
-    ) -> Result<bool, StoreV2Error> {
-        let changed = self.conn.execute(
-            "UPDATE correction_records SET decision = ?2, decision_utc = ?3, final_text = ?4
-             WHERE id = ?1",
-            params![
-                correction_id(capture_id, request_id),
-                decision.as_str(),
-                decision_utc,
-                final_text,
-            ],
-        )?;
-        Ok(changed > 0)
-    }
-
-    /// One capture's correction records, in insertion order. A damaged
-    /// row fails the whole read rather than being skipped, so a dataset
-    /// read never silently loses pairs.
-    pub fn correction_records_for(
-        &self,
-        capture_id: &str,
-    ) -> Result<Vec<CorrectionRecord>, StoreV2Error> {
-        validate_capture_id(capture_id)?;
-        let mut stmt = self.conn.prepare(
-            "SELECT capture_id, request_id, raw_attempt_id, raw_text, processed_text,
-                    final_text, decision, decision_utc, mode_id, mode_version, provider_id,
-                    provider_kind, provider_model, locality, transform_kinds, language,
-                    asr_backend, asr_model_hash, timings_json, settings_strength, extra_json
-             FROM correction_records WHERE capture_id = ?1 ORDER BY rowid",
-        )?;
-        let records = stmt
-            .query_map(params![capture_id], |row| {
-                let decision: String = row.get(6)?;
-                let decision = CorrectionDecision::parse(&decision).ok_or_else(|| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        6,
-                        rusqlite::types::Type::Text,
-                        format!("unknown correction decision {decision:?}").into(),
-                    )
-                })?;
-                Ok(CorrectionRecord {
-                    capture_id: row.get(0)?,
-                    request_id: row.get(1)?,
-                    raw_attempt_id: row.get(2)?,
-                    raw_text: row.get(3)?,
-                    processed_text: row.get(4)?,
-                    final_text: row.get(5)?,
-                    decision,
-                    decision_utc: row.get(7)?,
-                    mode_id: row.get(8)?,
-                    mode_version: row.get(9)?,
-                    provider_id: row.get(10)?,
-                    provider_kind: row.get(11)?,
-                    provider_model: row.get(12)?,
-                    locality: row.get(13)?,
-                    transform_kinds: row.get(14)?,
-                    language: row.get(15)?,
-                    asr_backend: row.get(16)?,
-                    asr_model_hash: row.get(17)?,
-                    timings_json: row.get(18)?,
-                    settings_strength: row.get(19)?,
-                    extra_json: row.get(20)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(records)
-    }
-
-    /// Advances one document's `turn_seq`, creating the row (head 0,
-    /// name = id) when a turn is appended to a document no updateHead has
-    /// written yet — the documents machine's implicit-document shape. An
-    /// existing row's `head_revision` is never touched here.
-    pub fn bump_document_turn(&self, doc_id: &str, turn_seq: u32) -> Result<(), StoreV2Error> {
-        validate_document_id(doc_id)?;
-        self.conn.execute(
-            "INSERT INTO documents(doc_id, name, head_revision, turn_seq)
-             VALUES (?1, ?1, 0, ?2)
-             ON CONFLICT(doc_id) DO UPDATE SET turn_seq = excluded.turn_seq",
-            params![doc_id, int64(u64::from(turn_seq))?],
-        )?;
-        Ok(())
-    }
-
-    /// The document that holds revision `rev_id`; `Ok(None)` when no
-    /// document does. Revision ids are unique across documents (the
-    /// primary key), so a writer checks ownership before claiming one.
-    pub fn revision_document(&self, rev_id: &str) -> Result<Option<String>, StoreV2Error> {
-        validate_document_id(rev_id)?;
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT doc_id FROM revisions WHERE rev_id = ?1",
-                params![rev_id],
-                |row| row.get(0),
-            )
-            .optional()?)
-    }
-
     /// Loads one document and its revisions (insertion order). `Ok(None)`
-    /// for a document this root has never stored. Revisions of a missing
-    /// document cannot exist (the foreign key), so there is no
-    /// half-present shape to interpret.
+    /// for a document this root has never stored.
     pub fn get_document(&self, doc_id: &str) -> Result<Option<DocumentRow>, StoreV2Error> {
         validate_document_id(doc_id)?;
         // Both reads run on the one connection, which sits behind a Mutex
@@ -2015,7 +1479,7 @@ impl StoreV2 {
     }
 
     /// When the retention policy removed `id`'s audio, if it did.
-    pub fn audio_retired_utc(&self, id: &str) -> Result<Option<String>, StoreV2Error> {
+    fn audio_retired_utc(&self, id: &str) -> Result<Option<String>, StoreV2Error> {
         Ok(self
             .conn
             .query_row(
@@ -2086,7 +1550,7 @@ impl StoreV2 {
     /// The path is the journal while one exists, else the take's FLAC
     /// (#342); [`read_audio_journal`] reads either, and falls over to the
     /// FLAC when compression replaced the journal between the two calls.
-    pub fn audio_journal_path(&self, id: &str) -> Result<PathBuf, StoreV2Error> {
+    fn audio_journal_path(&self, id: &str) -> Result<PathBuf, StoreV2Error> {
         validate_capture_id(id)?;
         if self.get_capture(id)?.is_none() {
             return Err(StoreV2Error::NotFound(id.to_string()));
@@ -2118,18 +1582,6 @@ impl StoreV2 {
         read_audio_journal(&path)
     }
 
-    /// Whether `audio/` holds the journal for `id` — one metadata probe,
-    /// no row read, no journal parse. The rollback seam for a caller that
-    /// failed between promotion and commit and must learn which side of
-    /// the rename the bytes sit on ([`audio_journal_path`] cannot answer
-    /// that: it resolves through the row, which in exactly that shape
-    /// does not exist yet). A probe that itself errors (`try_exists`, not
-    /// `exists`) propagates instead of reading as "not promoted".
-    pub fn audio_journal_exists(&self, id: &str) -> Result<bool, StoreV2Error> {
-        validate_capture_id(id)?;
-        Ok(self.audio_path(id).try_exists()? || self.flac_path(id).try_exists()?)
-    }
-
     // ------------------------------------------------------------------
     // Deletion (R21 semantics on the v2 layout).
     // ------------------------------------------------------------------
@@ -2138,11 +1590,7 @@ impl StoreV2 {
     /// `quarantine/` + fsyncs — the tombstone commit point), then one
     /// transaction inserting the `tombstones` row and removing the
     /// `captures` row (attempts, insight events and correction records
-    /// cascade). A crash between the two is
-    /// completed by [`Self::reconcile`]; a crash before the rename leaves
-    /// everything live. Idempotent: deleting an unknown id is `Ok`.
-    /// Deleting a take is the **only** thing that removes its correction
-    /// records — success, failure and retention elsewhere never do.
+    /// cascade).
     pub fn delete_capture(&mut self, id: &str) -> Result<(), StoreV2Error> {
         validate_capture_id(id)?;
         let row = self.get_capture(id)?;
@@ -2150,27 +1598,8 @@ impl StoreV2 {
             return Ok(());
         }
 
-        // The database's write lock is taken before any file moves: a
-        // compression on another connection publishes its FLAC under that
-        // lock, so it either finishes first (and the FLAC is quarantined
-        // here) or sees the take gone and publishes nothing.
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-
-        // 1. Tombstone: the quarantine rename is the commit point.
         self.quarantine_audio(id)?;
-
-        // 2. Row removal in the same transaction as the tombstone insert.
-        // The capture's attempt ids are collected first: the DELETE
-        // cascades the rows away, and their in-flight markers (#213) must
-        // go with them (released only after the commit took, so a failed
-        // delete leaves a live attempt fully owned).
-        let attempt_ids: Vec<String> = {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT id FROM recognition_attempts WHERE capture_id = ?1")?;
-            let rows = stmt.query_map(params![id], |row| row.get::<_, String>(0))?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        };
         tx.execute(
             "INSERT OR REPLACE INTO tombstones(id, kind, deleted_utc, retention)
              VALUES (?1, 'capture', ?2, 'quarantined')",
@@ -2178,9 +1607,6 @@ impl StoreV2 {
         )?;
         tx.execute("DELETE FROM captures WHERE id = ?1", params![id])?;
         tx.commit()?;
-        for attempt_id in &attempt_ids {
-            self.release_attempt(attempt_id);
-        }
         Ok(())
     }
 
@@ -2188,45 +1614,7 @@ impl StoreV2 {
     // Retention sweep (R21: never-delete-until-swept).
     // ------------------------------------------------------------------
 
-    /// The explicit retention sweep — the **only** code path in the store
-    /// that unlinks deliberately-deleted content. Policy (frozen, §4):
-    /// a confirmed delete quarantines the journal and tombstones the row;
-    /// the bytes stay on disk, recoverable, until this sweep is called.
-    /// The store itself never calls it: no read path, no reconcile, no
-    /// open ever sweeps (that is the never-delete-until-swept contract).
-    /// The desktop app calls it on every audio upkeep pass
-    /// (`crates/app/src/store.rs`, `audio_upkeep`), so deleted audio is
-    /// removed within about one upkeep interval of the delete (#342).
-    ///
-    /// What it sweeps, per tree:
-    ///
-    /// - `quarantine/` — v2 tombstoned capture journals
-    ///   ([`Self::delete_capture`], interrupted deletes completed by
-    ///   [`Self::reconcile`]);
-    /// - `journals/deleted/` — recorder journals of takes the user
-    ///   deleted, whose ids are tombstoned already (#356);
-    /// - `journals/superseded/` — recorder journals a stored (or
-    ///   delete-quarantined) take was proven, by reading its audio back,
-    ///   to hold every sample of (#356, [`supersede_journal_held_by`]) —
-    ///   nothing unproven is ever moved there. Their stamps carry
-    ///   [`SUPERSEDED_TOMBSTONE_PREFIX`]: a copy's removal deadens no id.
-    ///
-    /// Bookkeeping: per file, the `tombstones` row is stamped
-    /// `retention = 'swept'` **before** the bytes are unlinked (a
-    /// tombstone is created if none exists — the never-resurrect
-    /// guarantee must outlive the bytes, including across a crash inside
-    /// the sweep; both steps are idempotent, so the next sweep re-attempts
-    /// whatever a crash left); the report names every swept file with its
-    /// size, and every entry that was left in place with the reason. Live
-    /// content — `audio/`, `staging/`, anything not under the two
-    /// tombstone trees — is untouched by construction. A deleted take's
-    /// audio still pinned ([`Self::pin_audio`]: a read that began before
-    /// the delete) stays until a sweep after the pin is released.
-    pub fn sweep_retention(&mut self) -> Result<SweepReport, StoreV2Error> {
-        self.sweep_retention_until(|| false)
-    }
-
-    /// [`Self::sweep_retention`] that ends early, with
+    /// Explicit retention sweep that ends early, with
     /// [`SweepReport::stopped`], once `stop` says so — asked under the
     /// database's write lock before each removal (a take started
     /// recording).
@@ -2235,13 +1623,6 @@ impl StoreV2 {
         stop: impl Fn() -> bool,
     ) -> Result<SweepReport, StoreV2Error> {
         let mut report = SweepReport::default();
-        // Recorder journals a stored take provably holds (#356): a copy
-        // of audio history already kept whole. Proven again, per journal,
-        // under the write lock its removal holds — the take may have
-        // changed since (another connection's compression resamples a take
-        // not recorded at 16 kHz), and a copy no longer proven is kept.
-        // Swept before quarantine, whose deleted takes' audio may be the
-        // proof.
         let superseded = self.root.join("journals").join(SUPERSEDED_SUBDIR);
         let unproven = |store: &Self, path: &Path| {
             (!store.superseded_journal_proven(path))
@@ -2255,18 +1636,11 @@ impl StoreV2 {
             &stop,
             &mut report,
         )?;
-        let in_use = |store: &Self, path: &Path| {
-            let id = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or_default();
-            store
-                .audio_pins
-                .contains_key(id)
-                .then_some("the deleted recording's audio is still being read")
-        };
         self.sweep_tree(
             &self.root.join(QUARANTINE_DIR),
             "capture",
             "",
-            &in_use,
+            &|_, _| None,
             &stop,
             &mut report,
         )?;
@@ -2446,39 +1820,9 @@ impl StoreV2 {
     // Lossless at-rest audio (#342).
     // ------------------------------------------------------------------
 
-    /// Pin `id`'s audio for this instance (#342): until the matching
-    /// [`Self::unpin_audio`], it is neither compressed nor retired. Pins
-    /// nest.
-    pub fn pin_audio(&mut self, id: &str) {
-        *self.audio_pins.entry(id.to_string()).or_default() += 1;
-    }
-
-    /// Count a failed compression of `id` (its prepare or its commit); at
-    /// [`COMPRESSION_ATTEMPTS`] failures [`Self::compression_candidates`]
-    /// stops offering it until the store is opened again.
-    pub fn note_compression_failure(&mut self, id: &str) {
-        *self.compression_failures.entry(id.to_string()).or_default() += 1;
-    }
-
-    /// Release one [`Self::pin_audio`] (a release without a pin does
-    /// nothing).
-    pub fn unpin_audio(&mut self, id: &str) {
-        if let Some(count) = self.audio_pins.get_mut(id) {
-            *count -= 1;
-            if *count == 0 {
-                self.audio_pins.remove(id);
-            }
-        }
-    }
-
-    /// Whether `id`'s audio is in use: pinned by a caller of this
-    /// instance, a recognition attempt on it is in flight (#356), or it
-    /// still waits to be transcribed or a live process holds it (#220).
-    /// Its audio is never compressed or retired under it.
+    /// Whether `id`'s audio is in use by a started attempt or pending
+    /// transcription intent.
     fn audio_in_use(&self, id: &str) -> Result<bool, StoreV2Error> {
-        if self.audio_pins.contains_key(id) || self.audio_held(id)? {
-            return Ok(true);
-        }
         Ok(self
             .conn
             .query_row(
@@ -2493,10 +1837,7 @@ impl StoreV2 {
     }
 
     /// Up to `limit` committed takes still kept as journals that may be
-    /// compressed now, oldest first: not pinned by an in-flight attempt,
-    /// not removed by retention, and long enough to encode. Takes still
-    /// recording live in `staging/` (or the recorder's own journal tree)
-    /// and never appear here.
+    /// compressed now, oldest first.
     pub fn compression_candidates(
         &self,
         limit: usize,
@@ -2526,14 +1867,7 @@ impl StoreV2 {
             if jobs.len() >= limit {
                 break;
             }
-            if !is_safe_path_component(&id)
-                || rate == 0
-                || self.audio_pins.contains_key(&id)
-                || self.audio_held(&id)?
-            {
-                continue;
-            }
-            if self.compression_failures.get(&id).copied().unwrap_or(0) >= COMPRESSION_ATTEMPTS {
+            if !is_safe_path_component(&id) || rate == 0 {
                 continue;
             }
             // Shorter than FLAC's minimum block at 16 kHz: stays a journal.
@@ -2553,9 +1887,7 @@ impl StoreV2 {
     /// Publish a [`prepare_compression`] result (#342): under the store,
     /// re-check that the take is still live, unpinned and still a
     /// journal; rename the verified FLAC onto `audio/<id>.flac` and fsync
-    /// the directory; only then remove the journal. A crash at any point
-    /// leaves the journal, or the complete FLAC, or both (reconcile
-    /// finishes that last shape) — never neither.
+    /// the directory; only then remove the journal.
     pub fn commit_compression(
         &mut self,
         prepared: PreparedCompression,
@@ -2563,10 +1895,7 @@ impl StoreV2 {
         self.commit_compression_unless(prepared, || false)
     }
 
-    /// [`Self::commit_compression`] that publishes nothing when `stop`
-    /// says so once the write lock is held (a take started recording
-    /// while the publish waited for it): skipped, its temporary removed.
-    pub fn commit_compression_unless(
+    fn commit_compression_unless(
         &mut self,
         prepared: PreparedCompression,
         stop: impl Fn() -> bool,
@@ -2576,9 +1905,6 @@ impl StoreV2 {
             Ok(CompressionOutcome::Skipped(reason.to_string()))
         };
         let id = prepared.id.as_str();
-        // The checks and the publish hold the database's write lock, so
-        // no other connection can retire, delete or start a transcription
-        // of the take in between.
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         if stop() {
             return skip("a take started recording");
@@ -2605,10 +1931,6 @@ impl StoreV2 {
             ))
         })?;
         sync_dir(&self.root.join(AUDIO_DIR))?;
-        // The FLAC is durable and verified: the journal may go, still
-        // under the lock. Nothing in the database records the change, so
-        // a retention run never learns of it from a commit: it measures
-        // the files under the lock instead.
         match std::fs::remove_file(&journal) {
             Ok(()) => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -2620,25 +1942,6 @@ impl StoreV2 {
             journal_bytes: prepared.journal_bytes,
             flac_bytes: prepared.flac_bytes,
         })
-    }
-
-    /// [`Self::compression_candidates`] + [`prepare_compression`] +
-    /// [`Self::commit_compression`] for one take, holding the store
-    /// throughout. Callers sharing the store behind a lock run the
-    /// encode without it instead.
-    pub fn compress_audio(&mut self, id: &str) -> Result<CompressionOutcome, StoreV2Error> {
-        validate_capture_id(id)?;
-        let Some(job) = self
-            .compression_candidates(usize::MAX)?
-            .into_iter()
-            .find(|job| job.id == id)
-        else {
-            return Ok(CompressionOutcome::Skipped(
-                "not a journal that can be compressed now".to_string(),
-            ));
-        };
-        let prepared = prepare_compression(&job)?;
-        self.commit_compression(prepared)
     }
 
     /// Reconcile's half of the compression protocol: both `<id>.sj` and
@@ -2720,27 +2023,8 @@ impl StoreV2 {
     // Retention policy (#342): opt-in age and size limits per class.
     // ------------------------------------------------------------------
 
-    /// Move a take into another retention class (e.g. [`ARCHIVAL_CLASS`]),
-    /// so that class's limits govern its audio from the next policy run.
-    pub fn set_retention_class(&mut self, id: &str, class: &str) -> Result<(), StoreV2Error> {
-        validate_capture_id(id)?;
-        if class.trim().is_empty() {
-            return Err(StoreV2Error::Invalid("retention class must not be empty".to_string()));
-        }
-        let changed = self.conn.execute(
-            "UPDATE captures SET retention_class = ?2 WHERE id = ?1",
-            params![id, class],
-        )?;
-        if changed == 0 {
-            return Err(StoreV2Error::NotFound(id.to_string()));
-        }
-        Ok(())
-    }
-
     /// Bytes `id`'s audio occupies under `audio/`. While a compression
-    /// has both its journal and its FLAC on disk, the smaller counts:
-    /// one of the two is about to go, and over-counting would remove
-    /// audio a limit does not require removing.
+    /// has both its journal and its FLAC on disk, the smaller counts.
     fn audio_bytes(&self, id: &str) -> u64 {
         let size = |path: PathBuf| std::fs::metadata(path).ok().map(|meta| meta.len());
         match (size(self.audio_path(id)), size(self.flac_path(id))) {
@@ -2749,56 +2033,7 @@ impl StoreV2 {
         }
     }
 
-    /// Apply the user's retention limits as of `now` — the one code path
-    /// that removes a committed take's audio without a delete. Off unless
-    /// [`RetentionPolicy::is_active`]; nothing calls it implicitly.
-    ///
-    /// Per class, takes are walked newest first. A take is due when it is
-    /// older than the class's age limit, or when it and every newer take
-    /// of the class together exceed the class's size limit. A due take is
-    /// held — and reported with the reason — when it is younger than the
-    /// policy's grace, pinned by an in-flight attempt, has never been
-    /// transcribed, or is referenced by a document revision or a
-    /// correction record (unless the policy includes referenced audio).
-    /// A held take still counts toward its class's size; whatever the
-    /// limit could not reach is reported in `over_limit`.
-    ///
-    /// Only the audio goes: the row, attempts, revisions and correction
-    /// records stay, and the take lists as [`AudioAtRest::Retired`].
-    /// Ordering is stamp, then unlink (the sweep's discipline): the
-    /// `audio:<id>` tombstone is committed first, so a crash before the
-    /// unlink leaves a take that already reads as retired and whose files
-    /// reconcile removes. Takes still recording are not rows yet and are
-    /// never considered.
-    pub fn apply_retention_policy(
-        &mut self,
-        policy: &RetentionPolicy,
-        now: time::OffsetDateTime,
-    ) -> Result<RetentionReport, StoreV2Error> {
-        self.apply_live_retention_policy(|| policy.clone(), now)
-    }
-
-    /// [`Self::apply_retention_policy`] for a policy the user may change
-    /// while the run goes: `current` is read at the start and again
-    /// under the write lock before each removal; when it no longer
-    /// matches, the run stops ([`RetentionReport::policy_changed`]).
-    /// What `current` returns before a removal is kept until that
-    /// removal's stamp commits, so a caller whose value holds a lock on
-    /// its settings makes a change to them wait for the removal, and the
-    /// next check sees the change.
-    pub fn apply_live_retention_policy<P: std::borrow::Borrow<RetentionPolicy>>(
-        &mut self,
-        current: impl Fn() -> P,
-        now: time::OffsetDateTime,
-    ) -> Result<RetentionReport, StoreV2Error> {
-        self.apply_retention_policy_until(current, || false, now)
-    }
-
-    /// [`Self::apply_live_retention_policy`] that also asks `stop` under
-    /// the write lock before each removal: when it says yes (the app
-    /// started recording a take), the run ends there
-    /// ([`RetentionReport::stopped`]).
-    pub fn apply_retention_policy_until<P: std::borrow::Borrow<RetentionPolicy>>(
+    fn apply_retention_policy_until<P: std::borrow::Borrow<RetentionPolicy>>(
         &mut self,
         current: impl Fn() -> P,
         stop: impl Fn() -> bool,
@@ -3065,6 +2300,19 @@ impl StoreV2 {
         }
         sync_dir(&self.root.join(AUDIO_DIR))?;
         Ok(())
+    }
+
+    /// Refuses `what` on a connection a caller holds a transaction on:
+    /// recovery and upkeep run their own top-level transactions, whose
+    /// commit (or failure-path ROLLBACK) would otherwise end the caller's.
+    fn refuse_open_transaction(&self, what: &str) -> Result<(), StoreV2Error> {
+        if self.conn.is_autocommit() {
+            Ok(())
+        } else {
+            Err(StoreV2Error::Invalid(format!(
+                "cannot {what} inside an open transaction"
+            )))
+        }
     }
 
     // ------------------------------------------------------------------
@@ -3455,16 +2703,6 @@ impl StoreV2 {
             sync_dir(&self.root.join(QUARANTINE_DIR))?;
         }
         if self.get_capture(id)?.is_some() {
-            // The capture's attempt ids go first: the DELETE cascades the
-            // attempt rows away, and their markers must not outlive them
-            // (#213 review — every row-removal path releases markers).
-            let attempt_ids: Vec<String> = {
-                let mut stmt = self
-                    .conn
-                    .prepare("SELECT id FROM recognition_attempts WHERE capture_id = ?1")?;
-                let rows = stmt.query_map(params![id], |row| row.get::<_, String>(0))?;
-                rows.collect::<Result<Vec<_>, _>>()?
-            };
             let tx = self.conn.transaction()?;
             tx.execute(
                 "INSERT OR REPLACE INTO tombstones(id, kind, deleted_utc, retention)
@@ -3473,9 +2711,6 @@ impl StoreV2 {
             )?;
             tx.execute("DELETE FROM captures WHERE id = ?1", params![id])?;
             tx.commit()?;
-            for attempt_id in &attempt_ids {
-                self.release_attempt(attempt_id);
-            }
         }
         report.completed_deletes.push(id.to_string());
         Ok(())
@@ -3517,7 +2752,7 @@ impl StoreV2 {
     /// [`Self::adopt_journal`], recording the intent to transcribe the
     /// take in the same commit when `transcribe` is set and the journal
     /// lands complete ([`TakeMeta::transcribe`]).
-    pub fn adopt_journal_transcribed(
+    fn adopt_journal_transcribed(
         &mut self,
         source: impl AsRef<Path>,
         note: Option<&str>,
@@ -3676,25 +2911,6 @@ impl StoreV2 {
         };
         self.commit_capture_superseding(&record, None, transcribe, true)?;
         Ok(record)
-    }
-
-    /// The take stored in place of recorder journal `journal_id`
-    /// ([`TakeMeta::supersedes_journal`]), if one was (#356): its row is
-    /// committed, or it was stored and then deliberately deleted. A
-    /// replacement whose save never committed replaces nothing — the
-    /// journal is then still the take's only stored copy.
-    pub fn journal_superseded_by(&self, journal_id: &str) -> Result<Option<String>, StoreV2Error> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT s.capture_id FROM journal_supersessions s
-                 WHERE s.journal_id = ?1
-                   AND (EXISTS (SELECT 1 FROM captures c WHERE c.id = s.capture_id)
-                        OR EXISTS (SELECT 1 FROM tombstones t WHERE t.id = s.capture_id))",
-                params![journal_id],
-                |row| row.get(0),
-            )
-            .optional()?)
     }
 
     /// Where else recorder journal `journal_id`'s confirmed `samples` (at
@@ -3893,7 +3109,7 @@ impl StoreV2 {
     /// commit, as its own store would have done. A journal cut short by
     /// the crash never is: what to do with a partial take is the user's
     /// call.
-    pub fn recover_capture_journals_where(
+    fn recover_capture_journals_where(
         &mut self,
         journals_dir: &Path,
         wanted: impl Fn(&str) -> bool,
@@ -4095,262 +3311,6 @@ impl StoreV2 {
             drop(lock);
         }
         Ok(report)
-    }
-
-    /// Saves an encoded WAV as a new capture through the full §4 crash
-    /// protocol (staging journal → finalize → promote → commit). The
-    /// import-audio and quiesce-salvage paths arrive as canonical 16 kHz
-    /// WAVs rather than live journals; this writes them through the same
-    /// durable steps a take gets. The audio is verified by re-reading the
-    /// journal before the row commits. Note this decodes the entire WAV
-    /// into an in-memory [`crate::audio::PcmAudio`] while the caller still
-    /// holds the encoded bytes — roughly doubling peak memory for long
-    /// imports; acceptable at desktop scale, worth knowing for future
-    /// bulk-import callers.
-    ///
-    /// Everything runs under the caller's `&mut self`; a caller that shares
-    /// the store behind a lock and wants the journal writes off it drives
-    /// the same steps itself ([`Self::begin_take_at_rate`] +
-    /// [`V2Take::append_and_seal`] + [`V2Take::finalize`] +
-    /// [`FinalizedTake::commit_marked`]).
-    pub fn save_wav_capture(
-        &mut self,
-        wav: &[u8],
-        meta: TakeMeta,
-    ) -> Result<CommittedTake, StoreV2Error> {
-        let pcm = decode_pcm16_wav(wav)?;
-        if pcm.samples.is_empty() {
-            return Err(StoreV2Error::Invalid(
-                "wav has no samples; nothing to store".to_string(),
-            ));
-        }
-        let mut take = self.begin_take_at_rate(pcm.sample_rate, meta)?;
-        take.append_and_seal(&pcm.samples)?;
-        take.finalize()?.commit_marked(self, CommitMark::Complete)
-    }
-
-    /// Marks the start of one recognition attempt on a capture: a
-    /// `recognition_attempts` row with status `started`, registered as
-    /// this process's in-flight attempt (#213) *before* the row becomes
-    /// visible, so the sweep never observes an unowned in-between.
-    /// Returns the attempt id. Recognizing an unknown
-    /// capture is [`StoreV2Error::NotFound`].
-    pub fn begin_recognition(
-        &mut self,
-        capture_id: &str,
-        backend: &str,
-        options_json: Option<&str>,
-    ) -> Result<String, StoreV2Error> {
-        // Its own transaction, never a caller's: the failure path's
-        // ROLLBACK below would end that one too.
-        self.refuse_open_transaction("begin a recognition attempt")?;
-        // The checks and the insert hold the database's write lock: the
-        // retention policy (#342), on this connection or another, either
-        // sees this attempt and keeps the audio, or retired it first and
-        // the attempt is refused — never an attempt on removed audio.
-        let begun = self.begin_recognition_in_transaction(capture_id, backend, options_json);
-        if !self.conn.is_autocommit() {
-            // The guard's own rollback failed too (rusqlite drops that
-            // error): try once more, so a failed begin does not leave every
-            // later write on this connection inside a dead transaction.
-            if let Err(err) = self.conn.execute_batch("ROLLBACK") {
-                eprintln!("Rolling back a failed recognition start also failed: {err}");
-            }
-        }
-        begun
-    }
-
-    fn begin_recognition_in_transaction(
-        &mut self,
-        capture_id: &str,
-        backend: &str,
-        options_json: Option<&str>,
-    ) -> Result<String, StoreV2Error> {
-        // The transaction guard rolls back on every exit that is not a
-        // successful commit — an early error, a failed COMMIT, or an
-        // unwind.
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        if self.get_capture(capture_id)?.is_none() {
-            return Err(StoreV2Error::NotFound(capture_id.to_string()));
-        }
-        if let Some(utc) = self.audio_retired_utc(capture_id)? {
-            return Err(StoreV2Error::Invalid(format!(
-                "the audio of capture {capture_id} was removed by the retention policy on \
-                 {utc}; it cannot be transcribed again"
-            )));
-        }
-        let id = format!("a_{}", uuid::Uuid::new_v4().simple());
-        // Registered from here; it joins `held_attempts` only once the row
-        // is committed, and a failed begin drops it.
-        let claim = AttemptClaim::new(&id);
-        let inserted = insert_attempt_row(
-            &tx,
-            &AttemptRecord {
-                id: id.clone(),
-                capture_id: capture_id.to_string(),
-                backend: backend.to_string(),
-                model_hash: None,
-                language: None,
-                options_json: options_json.map(str::to_string),
-                text: String::new(),
-                partial_or_final: "partial".to_string(),
-                status: "started".to_string(),
-                timing_json: None,
-                extra_json: None,
-                created_utc: None,
-            },
-        )
-        .and_then(|()| tx.commit().map_err(StoreV2Error::from));
-        match inserted {
-            Ok(()) => {
-                self.held_attempts.insert(id.clone(), claim);
-                Ok(id)
-            }
-            Err(err) => Err(err),
-        }
-    }
-
-    /// How one recognition attempt ended. Applies to the capture's most
-    /// recent `started` attempt — the app guards one in-flight job per
-    /// capture, so "latest started" is that job. [`StoreV2Error::NotFound`]
-    /// when the capture is gone or no attempt is in flight: the v1 delete
-    /// race maps onto exactly that (a delete cascades the attempts away).
-    pub fn finish_recognition(
-        &mut self,
-        capture_id: &str,
-        outcome: RecognitionOutcome<'_>,
-    ) -> Result<(), StoreV2Error> {
-        if self.get_capture(capture_id)?.is_none() {
-            return Err(StoreV2Error::NotFound(capture_id.to_string()));
-        }
-        let attempt_id: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT id FROM recognition_attempts
-                 WHERE capture_id = ?1 AND status = 'started'
-                 ORDER BY rowid DESC LIMIT 1",
-                params![capture_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(attempt_id) = attempt_id else {
-            return Err(StoreV2Error::NotFound(capture_id.to_string()));
-        };
-
-        let written = match outcome {
-            RecognitionOutcome::Completed { text, extra_json } => self.conn.execute(
-                "UPDATE recognition_attempts
-                 SET text = ?1, partial_or_final = 'final', status = 'completed',
-                     extra_json = COALESCE(?2, extra_json)
-                 WHERE id = ?3 AND status = 'started'",
-                params![text, extra_json, attempt_id],
-            ),
-            RecognitionOutcome::Failed { message } => {
-                let extra = serde_json::json!({ "error": message });
-                self.conn.execute(
-                    "UPDATE recognition_attempts
-                     SET status = 'failed', extra_json = ?1
-                     WHERE id = ?2 AND status = 'started'",
-                    params![extra.to_string(), attempt_id],
-                )
-            }
-        };
-        let changed = match written {
-            Ok(changed) => changed,
-            Err(err) => {
-                // The settle could not be written (a full disk): nothing
-                // works on the attempt any more, so it must not read as
-                // in flight (#220) — the stale sweep takes it from here.
-                self.release_attempt(&attempt_id);
-                return Err(err.into());
-            }
-        };
-        if changed == 0 {
-            // A second finisher lost the race to the first: never re-write
-            // a terminal row. The attempt is settled either way.
-            self.release_attempt(&attempt_id);
-            return Err(StoreV2Error::NotFound(capture_id.to_string()));
-        }
-        self.release_attempt(&attempt_id);
-        Ok(())
-    }
-
-    /// [`Self::finish_recognition`] with the v1-shaped transcript result:
-    /// the full result (text, segments, duration, request id) is preserved
-    /// verbatim in the attempt row.
-    pub fn finish_recognition_transcript(
-        &mut self,
-        capture_id: &str,
-        transcript: &crate::storage::TranscriptionResult,
-    ) -> Result<(), StoreV2Error> {
-        let text = transcript.text.clone();
-        let extra = serde_json::to_string(transcript)
-            .map_err(|err| StoreV2Error::Invalid(err.to_string()))?;
-        self.finish_recognition(
-            capture_id,
-            RecognitionOutcome::Completed {
-                text: &text,
-                extra_json: Some(&extra),
-            },
-        )
-    }
-
-    /// Fails the `started` attempts no handle in this process holds — left
-    /// by a run that is gone, or by a settle that could not be written —
-    /// with `note`. The write is conditional on the row still reading
-    /// `started`, so a settle that commits meanwhile keeps its outcome.
-    /// Returns the affected capture ids, each once.
-    pub fn interrupt_stale_attempts(&mut self, note: &str) -> Result<Vec<String>, StoreV2Error> {
-        let mut started: Vec<(String, String)> = Vec::new();
-        {
-            let mut stmt = self.conn.prepare(
-                "SELECT capture_id, id FROM recognition_attempts
-                 WHERE status = 'started' ORDER BY capture_id, rowid",
-            )?;
-            let rows = stmt.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?;
-            for row in rows {
-                started.push(row?);
-            }
-        }
-        let extra = serde_json::json!({ "error": note }).to_string();
-        let mut swept: Vec<String> = Vec::new();
-        let mut swept_captures: HashSet<&str> = HashSet::new();
-        for (capture_id, attempt_id) in &started {
-            if self.attempt_is_owned(attempt_id) {
-                continue;
-            }
-            let changed = self.conn.execute(
-                "UPDATE recognition_attempts
-                 SET status = 'failed', extra_json = ?1
-                 WHERE id = ?2 AND status = 'started'",
-                params![extra, attempt_id],
-            )?;
-            if changed > 0 && swept_captures.insert(capture_id) {
-                // The distinct-capture contract of the old `SELECT
-                // DISTINCT` sweep: one entry per capture, however many of
-                // its attempts this pass failed.
-                swept.push(capture_id.clone());
-            }
-        }
-        Ok(swept)
-    }
-
-    /// Ends this handle's hold on `attempt_id` (a no-op for attempts it
-    /// does not hold).
-    fn release_attempt(&mut self, attempt_id: &str) {
-        self.held_attempts.remove(attempt_id);
-    }
-
-    /// Whether a handle in this process holds `started` attempt
-    /// `attempt_id`.
-    pub fn attempt_owned(&self, attempt_id: &str) -> bool {
-        self.attempt_is_owned(attempt_id)
-    }
-
-    fn attempt_is_owned(&self, attempt_id: &str) -> bool {
-        self.held_attempts.contains_key(attempt_id) || AttemptClaim::is_live(attempt_id)
     }
 }
 
@@ -4639,25 +3599,8 @@ impl JournalRecovery {
     }
 }
 
-/// How one recognition attempt ended ([`StoreV2::finish_recognition`]).
-#[derive(Debug, Clone, Copy)]
-pub enum RecognitionOutcome<'a> {
-    /// The backend returned text; `extra_json` carries the full v1-shaped
-    /// transcript (segments, duration, request id) verbatim when the caller
-    /// has one.
-    Completed {
-        text: &'a str,
-        extra_json: Option<&'a str>,
-    },
-    /// The attempt failed; `message` is surfaced with the row.
-    Failed { message: &'a str },
-}
-
 /// How a finalized take's `captures` row is written at commit time
-/// ([`FinalizedTake::commit_marked`]). `Interrupted` writes the status and
-/// its recovery note inside the commit transaction itself — there is no
-/// second update that a crash could skip (R34: a salvaged take must never
-/// rest as a complete take without its note).
+/// ([`FinalizedTake::commit_marked`]).
 #[derive(Debug, Clone)]
 pub enum CommitMark {
     Complete,
@@ -4702,9 +3645,7 @@ impl V2Take {
     }
 
     /// §4 step 2 (first half): trailer with length + content hash, fsync
-    /// the file, fsync the staging directory. Consumes the writer; the
-    /// take is finalized-but-unpromoted until
-    /// [`StoreV2::promote_from_staging`].
+    /// the file, fsync the staging directory.
     pub fn finalize(mut self) -> Result<FinalizedTake, StoreV2Error> {
         self.writer.finalize()?;
         Ok(FinalizedTake {
@@ -4715,13 +3656,6 @@ impl V2Take {
             created_utc: self.created_utc,
             meta: self.meta,
         })
-    }
-
-    /// §4 steps 2–4 in order: finalize → promote → commit. The returned
-    /// [`CommittedTake`] is the durable ack — it exists only after the
-    /// SQLite commit.
-    pub fn finish(self, store: &mut StoreV2) -> Result<CommittedTake, StoreV2Error> {
-        self.finalize()?.commit_marked(store, CommitMark::Complete)
     }
 }
 
@@ -5479,134 +4413,5 @@ fn journal_ids_in(dir: &Path) -> Vec<String> {
 // Tests.
 // ---------------------------------------------------------------------------
 
-mod transcription;
-pub use transcription::TranscriptionClaim;
-
 #[cfg(test)]
-mod at_rest_tests;
-
-#[cfg(test)]
-mod transcription_tests;
-
-#[cfg(test)]
-mod journal_recovery_tests;
-
-/// Staging salvages that die at a chosen step (the store's own fault
-/// injection). The crash protocol itself is proven through the public
-/// entry points in `tests/store_recovery.rs`.
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::TempDir;
-
-    /// Deterministic sample block `len` long.
-    fn ramp(len: usize, offset: u32) -> Vec<f32> {
-        (0..len)
-            .map(|i| ((offset as usize + i) % 997) as f32 * 0.0001)
-            .collect()
-    }
-
-    fn store_in(dir: &TempDir) -> StoreV2 {
-        StoreV2::open(dir.path().join("v2")).expect("open v2 store")
-    }
-
-    /// The control: a complete take still in staging whose commit was to
-    /// carry its transcription intent, and whose salvage dies at any step,
-    /// is stored whole with that intent — its journal is never sealed a
-    /// second time.
-    #[test]
-    fn a_complete_staging_salvage_that_dies_at_any_step_keeps_its_intent() {
-        for step in [RecoveryStep::SealNoted, RecoveryStep::Sealed, RecoveryStep::Moved] {
-            let dir = TempDir::new().expect("tempdir");
-            let samples = ramp(800, 0);
-            let id = {
-                let mut store = store_in(&dir);
-                let mut take = store
-                    .begin_take(TakeMeta::for_device("mic"))
-                    .expect("begin");
-                take.append_and_seal(&samples).expect("append");
-                let finalized = take.finalize().expect("finalize");
-                // The commit's first step, then the recorder's crash.
-                store.note_pending_intent(&finalized.id).expect("intent");
-                store.crash_after = Some(step);
-                // Nothing is noted or sealed for a complete journal; the
-                // step boundaries still stop the salvage there.
-                assert!(store.reconcile().is_err(), "{step:?}");
-                finalized.id
-            };
-
-            let mut store = store_in(&dir);
-            store.reconcile().expect("reconcile");
-            let record = store.get_capture(&id).expect("get").expect("row");
-            assert_eq!(record.frame_count, 800, "{step:?}");
-            let audio = store.load_audio(&id).expect("audio");
-            assert!(audio.finalized && audio.torn_tail_bytes == 0, "{step:?}: one valid trailer");
-            assert_eq!(audio.samples, samples, "{step:?}");
-            let note = record.recovery_note().expect("note");
-            assert!(note.contains("finished cleanly"), "{step:?}: {note}");
-            assert!(store.transcription_wanted(&id).unwrap(), "{step:?}: the intent survives");
-        }
-    }
-
-    /// #220/#356: a reconcile that dies at any step of salvaging a cut
-    /// staging journal — after noting the seal, after sealing it, after
-    /// promoting it — leaves a take the next one still stores as
-    /// interrupted with its confirmed extent, never as one that finished.
-    #[test]
-    fn a_staging_salvage_that_dies_at_any_step_still_reads_as_cut() {
-        for step in [RecoveryStep::SealNoted, RecoveryStep::Sealed, RecoveryStep::Moved] {
-            let dir = TempDir::new().expect("tempdir");
-            let confirmed = ramp(800, 0);
-            let id = {
-                let mut store = store_in(&dir);
-                let mut take = store
-                    .begin_take(TakeMeta::for_device("mic"))
-                    .expect("begin");
-                take.append_frames(&confirmed).expect("append");
-                take.write_boundary().expect("boundary");
-                take.append_frames(&ramp(120, 800)).expect("unconfirmed tail");
-                let id = take.id().to_string();
-                drop(take); // the recorder's crash
-                store.crash_after = Some(step);
-                assert!(store.reconcile().is_err(), "{step:?}");
-                id
-                // ... and the salvage's
-            };
-
-            let mut store = store_in(&dir);
-            let report = store.reconcile().expect("reconcile");
-            assert!(report.promoted_finalized.is_empty(), "{step:?}: {report:?}");
-            let record = store.get_capture(&id).expect("get").expect("row");
-            assert_eq!(record.status, CaptureStatus::Interrupted, "{step:?}");
-            assert_eq!(record.frame_count, 800, "{step:?}: only the verified prefix");
-            assert_eq!(store.load_audio(&id).expect("audio").samples, confirmed, "{step:?}");
-            let audio = store.load_audio(&id).expect("audio");
-            assert!(audio.finalized && audio.torn_tail_bytes == 0, "{step:?}: one valid trailer");
-            let note = record.recovery_note().expect("note");
-            assert!(!note.contains("finished cleanly"), "{step:?}: {note}");
-            assert!(note.contains("gap flagged"), "{step:?}: the torn tail is named: {note}");
-            assert!(!store.transcription_wanted(&id).unwrap(), "{step:?}");
-            let seals: i64 = store
-                .conn
-                .query_row("SELECT COUNT(*) FROM recovery_seals", [], |row| row.get(0))
-                .expect("count");
-            assert_eq!(seals, 0, "{step:?}: the seal is done with");
-        }
-    }
-
-    // ---- hand-built WAV fixture ---------------------------------------
-
-    // ---- daily-use operations -----------------------------------------
-
-    // ---- review round 1: lease races and degradation ----------------------
-
-    // ---- review round 1: staging rollback ----------------------------------
-
-    // -----------------------------------------------------------------
-    // Documents / revisions (§4 tables; the I5 documents-machine
-    // persistence, issue #220).
-    // -----------------------------------------------------------------
-
-    // ---- correction records ------------------------------------------
-
-}
+mod race_tests;

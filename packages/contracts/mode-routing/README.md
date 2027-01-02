@@ -21,9 +21,7 @@ fixtures in this directory in place. The original Python oracles
 
 Fixtures: `fixtures/staging.json` (the #293 scenarios: revised partials,
 typing during a partial replacement, stale proposal, concurrent retry, delete
-during processing, crash/reconnect, duplicate final delivery, and more),
-`fixtures/processing-routes.json`, `fixtures/providers.json`,
-`fixtures/transform-requests.json`, `fixtures/transform-results.json`, plus
+during processing, crash/reconnect, duplicate final delivery, and more), plus
 the routing fixtures. The spoken-command and spoken-instruction tables
 (`spoken-commands.json`, `spoken-instructions.json`) and their fixture
 corpora (`fixtures/spoken-commands.json`, `fixtures/spoken-instructions.json`)

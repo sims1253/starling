@@ -128,13 +128,13 @@ object NativeSupport {
 
     /**
      * Applies the user's GPU-acceleration preference (`auto` when enabled on
-     * hardware GPUs, `ggml` CPU-only when disabled or on software-Vulkan
-     * emulators). An explicit `STARLING_ENGINE` set in the process environment
-     * before the app started still wins.
+     * hardware GPUs, `cpu` when disabled or on software-Vulkan emulators). An
+     * explicit `STARLING_ENGINE` set in the process environment before the app
+     * started still wins.
      */
     fun applyEnginePreference(useGpu: Boolean) {
         if (externalEngineOverride) return
-        val value = if (effectiveUseGpu(useGpu)) "auto" else "ggml"
+        val value = if (effectiveUseGpu(useGpu)) "auto" else "cpu"
         runCatching { Os.setenv(ENGINE_ENV, value, true) }
     }
 

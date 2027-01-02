@@ -1,6 +1,6 @@
 # Dependency policy
 
-Starling builds across five ecosystems plus GitHub Actions. Any PR that edits a
+Starling builds across four ecosystems plus GitHub Actions. Any PR that edits a
 manifest, lockfile, or CI tool install must note what changed and why in the PR
 description.
 
@@ -12,7 +12,6 @@ description.
 | Desktop Rust workspace | `apps/desktop-gpui/Cargo.toml` | `apps/desktop-gpui/Cargo.lock` | `desktop-gpui-rust.yml` |
 | Desktop Electron UI | `apps/desktop/package.json` | `apps/desktop/package-lock.json` | `desktop-electron.yml` |
 | Android app | `apps/mobile/app/build.gradle.kts` | Direct versions + Gradle wrapper (`apps/mobile/gradle/wrapper/`) | `apps.yml`, `android-emulator.yml` |
-| iOS app | `apps/ios/Package.swift` | Zero external packages | `apps.yml` (`ios`) |
 | Python tools | `pyproject.toml` | `uv.lock` | `apps.yml` (`uv lock --check`), `test.yml` |
 | GitHub Actions | `.github/workflows/*.yml` | 40-char commit SHA pins | Weekly Dependabot |
 

@@ -5,18 +5,6 @@ package dev.starling.mobile.engine
  * triggering an OOM kill, while avoiding false refusals on high-RAM Android
  * phones (8–16 GB Pixels) where Android intentionally keeps background apps
  * cached in RAM.
- *
- * Background:
- * - `ActivityManager.MemoryInfo.availMem` reports Linux `MemAvailable`, which
- *   excludes cached background app processes that Android's `lmkd` evicts on
- *   demand when a foreground app allocates memory. On a healthy 8–16 GB Pixel,
- *   `availMem` frequently sits around 800–1400 MB.
- * - `cpp/runtime/model_loader.cpp` loads GGUF weights via `MAP_PRIVATE` `mmap`
- *   (file-backed, demand-paged, reclaimable by the kernel), so the weights do
- *   not require contiguous upfront anonymous RAM equal to the entire file size
- *   plus worst-case KV cache.
- * - Requiring `availMem >= modelBytes + 768 MiB` therefore falsely refuses
- *   0.6B–1.7B models on healthy 8–16 GB phones.
  */
 object MemoryGate {
     sealed interface Result {
@@ -25,11 +13,9 @@ object MemoryGate {
     }
 
     /**
-     * Pure-Rust Cohere2 memory footprint estimate matching
-     * `crates/engine-jni/src/session.rs` (`recommended_memory_bytes_for_mode`):
-     * unlike legacy GGML mmap, `starling-engine` holds owned repacked weights
-     * in host RAM and (on GPU) uploads an additional device-resident copy plus
-     * staging buffers on unified mobile memory.
+     * Pure-Rust Cohere2 memory footprint estimate: `starling-engine` holds
+     * owned repacked weights in host RAM and (on GPU) uploads an additional
+     * device-resident copy plus staging buffers on unified mobile memory.
      */
     fun cohere2RequiredBytes(modelBytes: Long, useGpu: Boolean = true): Long {
         val base = modelBytes.coerceAtLeast(0L)
@@ -53,11 +39,7 @@ object MemoryGate {
         lowMemory: Boolean,
         useGpu: Boolean = true,
     ): Result {
-        val fullRequired = if (kind == ModelKind.COHERE2) {
-            cohere2RequiredBytes(modelBytes, useGpu)
-        } else {
-            kind.requiredMemoryBytes(modelBytes)
-        }
+        val fullRequired = cohere2RequiredBytes(modelBytes, useGpu)
         // Hard physical cap: never try to load a model whose estimated
         // footprint exceeds 75% of the device's total RAM.
         if (totalMem > 0L && fullRequired > (totalMem * 3L) / 4L) {
@@ -68,16 +50,12 @@ object MemoryGate {
         if (lowMemory) {
             return Result.Refused(fullRequired, availMem)
         }
-        // For pure-Rust Cohere2 (owned repacked weights, NOT reclaimable mmap),
-        // require a higher working floor even on high-RAM phones.
-        val floor = if (kind == ModelKind.COHERE2) {
-            maxOf(threshold, if (useGpu) COHERE2_GPU_WORKING_SET_BYTES else COHERE2_CPU_WORKING_SET_BYTES)
-        } else {
-            maxOf(threshold, minOf(kind.workingSetBytes, HIGH_RAM_WORKING_FLOOR_BYTES))
-        }
-        // On devices with ample total RAM (>= 3x the model's full footprint),
-        // lmkd can reclaim cached background apps; enforce enough immediately
-        // available memory for the active working set above Android's threshold.
+        // Pure-Rust Cohere2 holds owned repacked weights (not reclaimable mmap),
+        // so require a working floor even on high-RAM phones.
+        val floor = maxOf(
+            threshold,
+            if (useGpu) COHERE2_GPU_WORKING_SET_BYTES else COHERE2_CPU_WORKING_SET_BYTES,
+        )
         val effectiveFloor = if (totalMem > 0L && totalMem >= fullRequired * 3L) {
             minOf(fullRequired, floor)
         } else {
@@ -92,12 +70,4 @@ object MemoryGate {
 
     const val COHERE2_CPU_WORKING_SET_BYTES = 512L * 1024 * 1024
     const val COHERE2_GPU_WORKING_SET_BYTES = 768L * 1024 * 1024
-
-    /**
-     * Immediate `availMem` floor on high-RAM devices (where total RAM is at
-     * least 3× the model's full footprint): 384 MiB covers Parakeet's 128 MiB
-     * working set and leaves comfortable headroom for 0.6B–1.7B LLM decoders
-     * while letting Android reclaim cached background apps for mmap'd weights.
-     */
-    const val HIGH_RAM_WORKING_FLOOR_BYTES = 384L * 1024 * 1024
 }

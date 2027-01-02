@@ -77,27 +77,20 @@ class ModelFilesTest {
     }
 
     @Test
-    fun `detects every speech model kind and accepts only rust-supported kinds in validateStaged`() {
-        val parakeet = stagedOf(ModelKindTest.gguf("parakeet.preprocessor.normalize" to "per_feature"))
-        assertEquals(ModelKind.Detection.Supported(ModelKind.PARAKEET, ModelKind.PARAKEET.label), ModelFiles.inspect(parakeet))
-        assertTrue(ModelFiles.validateStaged(parakeet)!!.contains("pure-Rust"))
-        for ((architecture, kind) in listOf(
-            "moss_transcribe" to ModelKind.MOSS,
-            "ark" to ModelKind.ARK,
-            "granite" to ModelKind.GRANITE,
-            "qwen3" to ModelKind.QWEN3,
-            "cohere2" to ModelKind.COHERE2,
-        )) {
+    fun `accepts cohere2 and rejects removed or unrelated architectures in validateStaged`() {
+        val cohere = stagedOf(ModelKindTest.gguf("general.architecture" to "cohere2"))
+        assertEquals(
+            ModelKind.Detection.Supported(ModelKind.COHERE2, ModelKind.COHERE2.label),
+            ModelFiles.inspect(cohere),
+        )
+        assertNull(ModelFiles.validateStaged(cohere))
+
+        for (architecture in listOf("parakeet", "moss_transcribe", "ark", "granite", "qwen3")) {
             val staged = stagedOf(ModelKindTest.gguf("general.architecture" to architecture))
             assertEquals(
-                ModelKind.Detection.Supported(kind, kind.label),
-                ModelFiles.inspect(staged),
+                "This GGUF ($architecture) is not a supported speech model.",
+                ModelFiles.validateStaged(staged),
             )
-            if (kind in ModelKind.SUPPORTED_KINDS) {
-                assertNull(architecture, ModelFiles.validateStaged(staged))
-            } else {
-                assertTrue(architecture, ModelFiles.validateStaged(staged)!!.contains("pure-Rust"))
-            }
         }
     }
 
@@ -105,7 +98,7 @@ class ModelFilesTest {
     fun `rejection messages name the problem`() {
         assertEquals(
             "This file is too small to be a speech model.",
-            ModelFiles.validateStaged(stagedOf(ModelKindTest.gguf("general.architecture" to "qwen3"), 1024)),
+            ModelFiles.validateStaged(stagedOf(ModelKindTest.gguf("general.architecture" to "cohere2"), 1024)),
         )
         assertEquals(
             "This model file is corrupt or truncated.",

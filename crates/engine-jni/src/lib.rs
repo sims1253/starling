@@ -2,7 +2,7 @@
 //!
 //! Zero GGML, zero `cpp/fast`, zero C++.
 //! - Every JNI entrypoint catches Rust panics so nothing unwinds across the C boundary.
-//! - Handles are monotonic integer IDs mapped to `Arc<EngineHandle>` / `Arc<VadHandle>`,
+//! - Handles are monotonic integer IDs mapped to `Arc<EngineHandle>`,
 //!   preventing use-after-free when `cancel(handle)` races with `free(handle)` and
 //!   making double-free / invalid-handle calls harmless no-ops.
 //! - Cancellation uses cooperative `CancelToken` with both direct `cancel(handle)`
@@ -165,7 +165,7 @@ where
 }
 
 /// Checks `cancel.requested()` on the current thread; returns `None` if the
-/// method is missing (clearing the exception to match `starling_jni.cpp`).
+/// method is missing (clearing any pending JNI exception).
 fn poll_cancel_on_env(env: &mut JNIEnv<'_>, cancel: &JObject<'_>) -> Option<bool> {
     if cancel.is_null() {
         return None;

@@ -1,6 +1,8 @@
 package dev.starling.mobile.engine
 
+import java.io.File
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -111,5 +113,29 @@ class NativeSupportTest {
         assertTrue(!NativeSupport.isSoftwareVulkanEmulator("tensor", "google/mustang/mustang:16/BP2A"))
         assertTrue(!NativeSupport.isSoftwareVulkanEmulator("qcom", "samsung/pa3qxxx/pa3q:15/AP3A"))
         assertTrue(!NativeSupport.isSoftwareVulkanEmulator(null, null))
+    }
+
+    @Test
+    fun expectedAbiMatchesRustJniBridge() {
+        val session = generateSequence(File("").absoluteFile) { it.parentFile }
+            .map { File(it, "crates/engine-jni/src/session.rs") }
+            .firstOrNull { it.isFile }
+            ?: error("crates/engine-jni/src/session.rs not found above ${File("").absolutePath}")
+        val abi = Regex("""^pub const ABI_VERSION:\s*i32\s*=\s*(\d+);""", RegexOption.MULTILINE)
+            .find(session.readText())?.groupValues?.get(1)?.toInt()
+            ?: error("ABI_VERSION missing from $session")
+        assertEquals(abi, StarlingNative.EXPECTED_ABI_VERSION)
+    }
+
+    @Test
+    fun gpuFailureClassifierMatchesDriverErrorsOnly() {
+        listOf(
+            "GPU driver init failed: vulkan device lost",
+            "GPU driver failure: shader dispatch panicked",
+            "device lost: the GPU driver has failed",
+        ).forEach { assertTrue(it, GpuFailure.matches(it)) }
+        listOf(null, "audio is empty", "the model could not be loaded").forEach {
+            assertFalse(it.toString(), GpuFailure.matches(it))
+        }
     }
 }

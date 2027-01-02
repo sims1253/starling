@@ -66,17 +66,10 @@ fn target(file: &RemoteFile, models_dir: &Path) -> (std::path::PathBuf, CatalogE
     let path = models_dir.join(file.path);
     let name = path.file_name().expect("catalog paths name a file");
     let entry = CatalogEntry {
+        url: file.url.to_string(),
         file_name: name.to_string_lossy().into_owned(),
-        ..CatalogEntry::new(
-            file.path,
-            "",
-            "",
-            file.url,
-            file.size_bytes,
-            file.sha256,
-            false,
-            "",
-        )
+        size_bytes: file.size_bytes,
+        sha256: file.sha256.to_string(),
     };
     (path.parent().unwrap_or(models_dir).to_path_buf(), entry)
 }

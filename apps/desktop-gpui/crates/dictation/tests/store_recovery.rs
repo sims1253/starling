@@ -17,10 +17,9 @@ use starling_dictation::audio::{decode_pcm16_wav, encode_wav_16k_parts};
 use starling_dictation::journal::{FileSink, JournalWriter};
 use starling_dictation::storage::iso_utc;
 use starling_dictation::store_v2::{
-    AudioAtRest, CaptureStatus, ClassLimits, CommitMark, CompressionOutcome,
-    HoldReason, ListedCapture, RecognitionOutcome, RetentionPolicy, RetireReason, StoreV2,
-    StoreV2Error, TakeMeta, ARCHIVAL_CLASS, FINALIZED_ADOPTION_GRACE, STANDARD_CLASS,
-    SUPERSEDED_SUBDIR,
+    prepare_compression, AttemptRecord, AudioAtRest, CaptureStatus, ClassLimits, CommitMark,
+    CompressionOutcome, HoldReason, ListedCapture, RetentionPolicy, RetireReason, StoreV2,
+    StoreV2Error, TakeMeta, FINALIZED_ADOPTION_GRACE, STANDARD_CLASS, SUPERSEDED_SUBDIR,
 };
 use tempfile::TempDir;
 
@@ -118,14 +117,63 @@ fn stored_in_place_of(store: &mut StoreV2, journal_id: &str, rate: u32, samples:
 fn take_at(store: &mut StoreV2, rate: u32, samples: &[f32]) -> String {
     let mut take = store.begin_take_at_rate(rate, TakeMeta::for_device("test")).expect("begin");
     take.append_and_seal(samples).expect("append");
-    take.finish(store).expect("finish").record.id
+    take.finalize()
+        .expect("finalize")
+        .commit_marked(store, CommitMark::Complete)
+        .expect("commit")
+        .record
+        .id
 }
 
 fn transcribe(store: &mut StoreV2, id: &str) {
-    store.begin_recognition(id, "engine:test", None).expect("begin");
     store
-        .finish_recognition(id, RecognitionOutcome::Completed { text: "hello there", extra_json: None })
-        .expect("finish");
+        .insert_attempt(&AttemptRecord {
+            id: format!("{id}#a:done"),
+            capture_id: id.to_string(),
+            backend: "engine:test".to_string(),
+            model_hash: None,
+            language: None,
+            options_json: None,
+            text: "hello there".to_string(),
+            partial_or_final: "final".to_string(),
+            status: "completed".to_string(),
+            timing_json: None,
+            extra_json: None,
+            created_utc: None,
+        })
+        .expect("insert attempt");
+}
+
+fn start_attempt(store: &mut StoreV2, id: &str) {
+    store
+        .insert_attempt(&AttemptRecord {
+            id: format!("{id}#a:started"),
+            capture_id: id.to_string(),
+            backend: "engine:test".to_string(),
+            model_hash: None,
+            language: None,
+            options_json: None,
+            text: String::new(),
+            partial_or_final: "partial".to_string(),
+            status: "started".to_string(),
+            timing_json: None,
+            extra_json: None,
+            created_utc: None,
+        })
+        .expect("insert started attempt");
+}
+
+fn compress_one(store: &mut StoreV2, id: &str) -> CompressionOutcome {
+    let Some(job) = store
+        .compression_candidates(usize::MAX)
+        .expect("candidates")
+        .into_iter()
+        .find(|j| j.id == id)
+    else {
+        return CompressionOutcome::Skipped("not a candidate".to_string());
+    };
+    let prepared = prepare_compression(&job).expect("prepare");
+    store.commit_compression(prepared).expect("commit")
 }
 
 /// The request WAV a transcription of this take receives right now.
@@ -135,12 +183,11 @@ fn request_wav(store: &StoreV2, id: &str) -> Vec<u8> {
 }
 
 /// Every take the store would recover at startup: its own reconcile,
-/// then the recorder's tree (complete takes come back due for
-/// transcription, as the host asks).
+/// then the recorder's tree.
 fn recover(store: &mut StoreV2) {
     store.reconcile().expect("reconcile");
     let tree = recorder_tree(store);
-    store.recover_capture_journals_where(&tree, |_| true, true).expect("journal scan");
+    store.recover_capture_journals(&tree).expect("journal scan");
 }
 
 fn row_count(store: &StoreV2) -> usize {
@@ -178,34 +225,31 @@ fn a_take_killed_between_any_two_steps_comes_back_with_its_confirmed_audio() {
     struct Expect {
         status: CaptureStatus,
         note: Option<&'static [&'static str]>,
-        transcribe: bool,
     }
-    let interrupted = |note: &'static [&'static str], transcribe| Expect {
+    let interrupted = |note: &'static [&'static str]| Expect {
         status: CaptureStatus::Interrupted,
         note: Some(note),
-        transcribe,
     };
     let cases = [
-        (Kill::StagingTornTail, interrupted(&["gap flagged"], false)),
-        (Kill::StagingFinalized, interrupted(&["finished cleanly"], false)),
-        (Kill::PromotedNoRow, interrupted(&["never committed"], false)),
+        (Kill::StagingTornTail, interrupted(&["gap flagged"])),
+        (Kill::StagingFinalized, interrupted(&["finished cleanly"])),
+        (Kill::PromotedNoRow, interrupted(&["never committed"])),
         (
             Kill::Committed,
             Expect {
                 status: CaptureStatus::Complete,
                 note: None,
-                transcribe: false,
             },
         ),
         (
             Kill::RecorderMidTake { torn: true },
-            interrupted(&["while this take was recording", "confirmed on disk", "discarded"], false),
+            interrupted(&["while this take was recording", "confirmed on disk", "discarded"]),
         ),
         (
             Kill::RecorderMidTake { torn: false },
-            interrupted(&["while this take was recording", "confirmed on disk"], false),
+            interrupted(&["while this take was recording", "confirmed on disk"]),
         ),
-        (Kill::RecorderStopped, interrupted(&["complete recording (2.0 s)"], true)),
+        (Kill::RecorderStopped, interrupted(&["complete recording (2.0 s)"])),
     ];
     for (index, (kill, expect)) in cases.into_iter().enumerate() {
         let dir = TempDir::new().expect("tempdir");
@@ -215,32 +259,32 @@ fn a_take_killed_between_any_two_steps_comes_back_with_its_confirmed_audio() {
             let tree = recorder_tree(&store);
             match kill {
                 Kill::StagingTornTail => {
-                    let mut take = store.begin_take(TakeMeta::for_device("mic")).expect("begin");
+                    let mut take = store.begin_take_at_rate(16_000, TakeMeta::for_device("mic")).expect("begin");
                     take.append_frames(&confirmed).expect("append");
                     assert_eq!(take.write_boundary().expect("boundary"), 32_000);
                     take.append_frames(&ramp(120, 1)).expect("unconfirmed tail");
                     take.id().to_string()
                 }
                 Kill::StagingFinalized => {
-                    let mut take = store.begin_take(TakeMeta::for_device("mic")).expect("begin");
+                    let mut take = store.begin_take_at_rate(16_000, TakeMeta::for_device("mic")).expect("begin");
                     take.append_frames(&confirmed).expect("append");
                     take.finalize().expect("finalize").id
                 }
                 Kill::PromotedNoRow => {
-                    let mut take = store.begin_take(TakeMeta::for_device("mic")).expect("begin");
+                    let mut take = store.begin_take_at_rate(16_000, TakeMeta::for_device("mic")).expect("begin");
                     take.append_frames(&confirmed).expect("append");
                     let id = take.finalize().expect("finalize").id;
-                    store.promote_from_staging(&id).expect("promote");
+                    std::fs::rename(
+                        file_in(&store, "staging", &id, "sj"),
+                        file_in(&store, "audio", &id, "sj"),
+                    )
+                    .expect("promote");
                     id
                 }
-                Kill::Committed => {
-                    let mut take = store.begin_take(TakeMeta::for_device("mic")).expect("begin");
-                    take.append_frames(&confirmed).expect("append");
-                    take.finish(&mut store).expect("finish").record.id
-                }
+                Kill::Committed => take_at(&mut store, 16_000, &confirmed),
                 Kill::RecorderMidTake { torn } => {
                     let (id, path, writer) = recorder_journal(&tree, &confirmed, if torn { 800 } else { 0 }, false);
-                    drop(writer); // the process died: no trailer
+                    drop(writer);
                     backdate_file(&path, old());
                     id
                 }
@@ -251,7 +295,6 @@ fn a_take_killed_between_any_two_steps_comes_back_with_its_confirmed_audio() {
                     id
                 }
             }
-            // The store handle goes with the process.
         };
 
         let mut store = open(&dir);
@@ -272,12 +315,10 @@ fn a_take_killed_between_any_two_steps_comes_back_with_its_confirmed_audio() {
             }
             (want, got) => panic!("{case}: note {got:?}, wanted {want:?}"),
         }
-        assert_eq!(store.transcription_wanted(&id).unwrap(), expect.transcribe, "{case}");
         let staging = std::fs::read_dir(store.root().join("staging")).expect("staging").count();
         assert_eq!(staging, 0, "{case}: staging drained");
         assert_eq!(std::fs::read_dir(recorder_tree(&store)).expect("tree").flatten().filter(|e| e.path().is_file()).count(), 0, "{case}: the tree drained");
 
-        // A second start finds nothing more to do.
         let report = store.reconcile().expect("reconcile again");
         assert!(!report.has_findings(), "{case}: {}", report.summary());
         recover(&mut store);
@@ -370,7 +411,7 @@ fn a_journal_is_set_aside_only_when_its_stored_replacement_holds_every_sample() 
         };
         match replacement {
             Replacement::HoldsAsFlac => {
-                assert!(matches!(store.compress_audio(&stored).unwrap(), CompressionOutcome::Compressed { .. }))
+                assert!(matches!(compress_one(&mut store, &stored), CompressionOutcome::Compressed { .. }))
             }
             Replacement::Damaged => std::fs::write(file_in(&store, "audio", &stored, "sj"), b"no longer audio").unwrap(),
             _ => {}
@@ -386,7 +427,7 @@ fn a_journal_is_set_aside_only_when_its_stored_replacement_holds_every_sample() 
             assert!(tree.join(SUPERSEDED_SUBDIR).join(format!("{journal}.sj")).exists(), "{case}");
             assert_eq!(row_count(&store), 1, "{case}: one take, not two");
             // The retention sweep may remove the proven copy.
-            let sweep = store.sweep_retention().expect("sweep");
+            let sweep = store.sweep_retention_until(|| false).expect("sweep");
             assert_eq!(sweep.swept.len(), 1, "{case}: {sweep:?}");
         } else {
             assert_eq!(report.recovered.len(), 1, "{case}: {report:?}");
@@ -406,7 +447,7 @@ fn damaged_or_foreign_files_are_kept_and_reported_never_made_into_takes() {
     // Staging: garbage, and a journal that died before its first frame.
     let garbage = file_in(&store, "staging", "c_garbage", "sj");
     std::fs::write(&garbage, b"not a journal").unwrap();
-    drop(store.begin_take(TakeMeta::for_device("mic")).expect("an empty take"));
+    drop(store.begin_take_at_rate(16_000, TakeMeta::for_device("mic")).expect("an empty take"));
     // Committed takes whose audio went missing or bad.
     let missing = take_at(&mut store, 16_000, &ramp(400, 1));
     std::fs::remove_file(file_in(&store, "audio", &missing, "sj")).unwrap();
@@ -487,7 +528,7 @@ fn deleted_takes_never_come_back() {
     .unwrap();
     // A compressed take deleted: its FLAC is the quarantined copy.
     let compressed = take_at(&mut store, 16_000, &speechy(16_000, 3));
-    assert!(matches!(store.compress_audio(&compressed).unwrap(), CompressionOutcome::Compressed { .. }));
+    assert!(matches!(compress_one(&mut store, &compressed), CompressionOutcome::Compressed { .. }));
     store.delete_capture(&compressed).expect("delete");
 
     let report = store.reconcile().expect("reconcile");
@@ -498,7 +539,7 @@ fn deleted_takes_never_come_back() {
     }
     assert!(!file_in(&store, "audio", &deleted, "sj").exists(), "the file went back to quarantine");
 
-    let sweep = store.sweep_retention().expect("sweep");
+    let sweep = store.sweep_retention_until(|| false).expect("sweep");
     assert_eq!(sweep.swept.len(), 3, "{sweep:?}");
     // The tombstone outlives the bytes.
     std::fs::write(file_in(&store, "audio", &deleted, "sj"), &bytes).unwrap();
@@ -589,7 +630,7 @@ fn flac_at_rest_is_bit_exact() {
         let from_journal = request_wav(&store, &id);
         assert_eq!(from_journal, encode_wav_16k_parts(&samples, rate, 1).unwrap(), "{name}: stored as captured");
         assert!(
-            matches!(store.compress_audio(&id).expect(&name), CompressionOutcome::Compressed { .. }),
+            matches!(compress_one(&mut store, &id), CompressionOutcome::Compressed { .. }),
             "{name}"
         );
         assert_eq!(store.audio_at_rest(&id).unwrap(), AudioAtRest::Flac, "{name}");
@@ -615,7 +656,7 @@ fn no_step_of_compressing_a_take_costs_its_audio() {
     std::mem::forget(starling_dictation::store_v2::prepare_compression(&job).expect("prepare"));
     assert!(!file_in(&store, "audio", &unpublished, "flac").exists());
     assert_eq!(request_wav(&open(&dir), &unpublished), before);
-    assert!(matches!(store.compress_audio(&unpublished).unwrap(), CompressionOutcome::Compressed { .. }));
+    assert!(matches!(compress_one(&mut store, &unpublished), CompressionOutcome::Compressed { .. }));
     assert_eq!(request_wav(&store, &unpublished), before);
 
     // Killed after publishing, before the journal's unlink: both files.
@@ -623,7 +664,7 @@ fn no_step_of_compressing_a_take_costs_its_audio() {
     let before = request_wav(&store, &published);
     let journal = file_in(&store, "audio", &published, "sj");
     let journal_bytes = std::fs::read(&journal).unwrap();
-    assert!(matches!(store.compress_audio(&published).unwrap(), CompressionOutcome::Compressed { .. }));
+    assert!(matches!(compress_one(&mut store, &published), CompressionOutcome::Compressed { .. }));
     std::fs::write(&journal, &journal_bytes).unwrap();
     assert_eq!(store.audio_at_rest(&published).unwrap(), AudioAtRest::Journal, "reads resolve to the journal");
     assert_eq!(request_wav(&open(&dir), &published), before);
@@ -637,7 +678,7 @@ fn no_step_of_compressing_a_take_costs_its_audio() {
     let before = request_wav(&store, &damaged);
     let journal = file_in(&store, "audio", &damaged, "sj");
     let journal_bytes = std::fs::read(&journal).unwrap();
-    assert!(matches!(store.compress_audio(&damaged).unwrap(), CompressionOutcome::Compressed { .. }));
+    assert!(matches!(compress_one(&mut store, &damaged), CompressionOutcome::Compressed { .. }));
     std::fs::write(&journal, &journal_bytes).unwrap();
     let flac = file_in(&store, "audio", &damaged, "flac");
     let mut bytes = std::fs::read(&flac).unwrap();
@@ -649,13 +690,13 @@ fn no_step_of_compressing_a_take_costs_its_audio() {
     assert!(report.unreadable.iter().any(|(id, _)| id == &damaged), "{:?}", report.unreadable);
     assert!(journal.exists() && flac.exists(), "nothing removed");
     assert_eq!(request_wav(&store, &damaged), before);
-    assert!(matches!(store.compress_audio(&damaged).unwrap(), CompressionOutcome::Compressed { .. }));
+    assert!(matches!(compress_one(&mut store, &damaged), CompressionOutcome::Compressed { .. }));
     assert_eq!(request_wav(&store, &damaged), before);
 
     // An attempt in flight pins the journal.
     let pinned = take_at(&mut store, 16_000, &speechy(16_000, 7));
-    store.begin_recognition(&pinned, "engine:test", None).unwrap();
-    assert!(matches!(store.compress_audio(&pinned).unwrap(), CompressionOutcome::Skipped(_)));
+    start_attempt(&mut store, &pinned);
+    assert!(matches!(compress_one(&mut store, &pinned), CompressionOutcome::Skipped(_)));
     assert!(store.compression_candidates(10).unwrap().iter().all(|job| job.id != pinned));
 }
 
@@ -702,20 +743,21 @@ fn policy(class: &str, limits: ClassLimits) -> RetentionPolicy {
 fn retention_removes_only_the_audio_its_limits_reach() {
     let dir = TempDir::new().expect("tempdir");
     let mut store = open(&dir);
-    let now = time::OffsetDateTime::now_utc();
     let old = aged(&mut store, &dir, 90);
     let fresh = aged(&mut store, &dir, 2);
     let untranscribed = take_at(&mut store, 16_000, &speechy(16_000, 12));
     backdate(&dir, &untranscribed, 90);
     let busy = aged(&mut store, &dir, 90);
-    store.begin_recognition(&busy, "engine:test", None).unwrap();
+    start_attempt(&mut store, &busy);
     let deleted = aged(&mut store, &dir, 90);
     store.delete_capture(&deleted).unwrap();
 
-    let off = store.apply_retention_policy(&RetentionPolicy::default(), now).unwrap();
+    let default_policy = RetentionPolicy::default();
+    let off = store.apply_retention_policy_now(|| &default_policy, || false).unwrap();
     assert!(off.retired.is_empty() && off.held.is_empty(), "off by default");
 
-    let report = store.apply_retention_policy(&policy(STANDARD_CLASS, limits(Some(30), None)), now).unwrap();
+    let age_policy = policy(STANDARD_CLASS, limits(Some(30), None));
+    let report = store.apply_retention_policy_now(|| &age_policy, || false).unwrap();
     let retired: Vec<_> = report.retired.iter().map(|item| item.id.clone()).collect();
     assert_eq!(retired, vec![old.clone()]);
     assert_eq!(report.retired[0].reason, RetireReason::Age);
@@ -724,7 +766,6 @@ fn retention_removes_only_the_audio_its_limits_reach() {
     assert_eq!(held(&busy), Some(HoldReason::InUse));
     assert!(file_in(&store, "audio", &fresh, "sj").exists());
     assert!(file_in(&store, "quarantine", &deleted, "sj").exists(), "the sweep's, not the policy's");
-    // Only the audio went.
     assert!(matches!(store.audio_at_rest(&old).unwrap(), AudioAtRest::Retired { .. }));
     assert_eq!(store.get_capture(&old).unwrap().unwrap().status, CaptureStatus::Complete);
     assert!(store.attempts_for(&old).unwrap().iter().any(|attempt| attempt.is_final_transcript()));
@@ -733,11 +774,10 @@ fn retention_removes_only_the_audio_its_limits_reach() {
     assert!(!store.reconcile().unwrap().has_findings(), "a retired take is not a crash finding");
 
     // The grace protects fresh takes from any limit.
-    let fresh = aged(&mut store, &dir, 0);
-    let report = store
-        .apply_retention_policy(&policy(STANDARD_CLASS, limits(Some(0), None)), now + time::Duration::seconds(5))
-        .unwrap();
-    assert!(report.held.iter().any(|item| item.id == fresh && item.reason == HoldReason::Recent), "{report:?}");
+    let fresh_now = aged(&mut store, &dir, 0);
+    let zero_age = policy(STANDARD_CLASS, limits(Some(0), None));
+    let report = store.apply_retention_policy_now(|| &zero_age, || false).unwrap();
+    assert!(report.held.iter().any(|item| item.id == fresh_now && item.reason == HoldReason::Recent), "{report:?}");
 
     // A size limit keeps the newest audio that fits.
     let dir = TempDir::new().expect("tempdir");
@@ -746,19 +786,9 @@ fn retention_removes_only_the_audio_its_limits_reach() {
     let middle = aged(&mut store, &dir, 20);
     let newest = aged(&mut store, &dir, 10);
     let each = std::fs::metadata(file_in(&store, "audio", &newest, "sj")).unwrap().len();
-    let report = store
-        .apply_retention_policy(&policy(STANDARD_CLASS, limits(None, Some(each * 2 + each / 2))), now)
-        .unwrap();
+    let size_policy = policy(STANDARD_CLASS, limits(None, Some(each * 2 + each / 2)));
+    let report = store.apply_retention_policy_now(|| &size_policy, || false).unwrap();
     assert_eq!(report.retired.iter().map(|item| item.id.clone()).collect::<Vec<_>>(), vec![oldest]);
     assert_eq!(report.retired[0].reason, RetireReason::Size);
     assert!(file_in(&store, "audio", &middle, "sj").exists() && file_in(&store, "audio", &newest, "sj").exists());
-
-    // An archived take follows the archival limits.
-    store.set_retention_class(&middle, ARCHIVAL_CLASS).unwrap();
-    let mut both = policy(STANDARD_CLASS, limits(Some(365), None));
-    both.limits.insert(ARCHIVAL_CLASS.to_string(), limits(Some(15), None));
-    let report = store.apply_retention_policy(&both, now).unwrap();
-    assert_eq!(report.retired.iter().map(|item| item.id.clone()).collect::<Vec<_>>(), vec![middle]);
-    assert_eq!(report.retired[0].class, ARCHIVAL_CLASS);
-    assert!(matches!(store.set_retention_class("c_missing", ARCHIVAL_CLASS), Err(StoreV2Error::NotFound(_))));
 }

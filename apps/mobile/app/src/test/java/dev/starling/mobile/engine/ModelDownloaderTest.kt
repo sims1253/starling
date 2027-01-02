@@ -40,7 +40,7 @@ class ModelDownloaderTest {
         sizeBytes = payload.size.toLong(),
         sha256 = sha,
         label = "test model",
-        kind = ModelKind.PARAKEET,
+        kind = ModelKind.COHERE2,
     )
 
     private fun sha256(bytes: ByteArray): String =

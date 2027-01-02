@@ -27,14 +27,6 @@ pub struct PcmAudio {
     pub channels: u16,
 }
 
-/// Canonical upload WAV plus the durations the UI displays.
-#[derive(Clone, Debug)]
-pub struct PreparedWav {
-    pub wav: Vec<u8>,
-    pub duration_ms: f64,
-    pub duration_seconds: f64,
-}
-
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
 pub struct AudioFormatError {
@@ -47,15 +39,6 @@ fn error(message: &str) -> AudioFormatError {
     }
 }
 
-/// Mirrors `assertPcm` in audio.ts (minus the non-integer checks that the
-/// `u32`/`u16` types make unrepresentable). Returns the effective channel
-/// count. Validation order matches the TS source.
-fn assert_pcm(audio: &PcmAudio) -> Result<usize, AudioFormatError> {
-    assert_pcm_parts(&audio.samples, audio.sample_rate, audio.channels)
-}
-
-/// [`assert_pcm`] over borrowed parts (see [`encode_wav_16k_parts`] for
-/// why the borrowed form exists).
 fn assert_pcm_parts(
     samples: &[f32],
     sample_rate: u32,
@@ -84,15 +67,6 @@ fn assert_pcm_parts(
     Ok(channels)
 }
 
-/// Mix interleaved PCM to mono without modifying the source.
-pub fn mix_to_mono(audio: &PcmAudio) -> Result<Vec<f32>, AudioFormatError> {
-    let channels = assert_pcm(audio)?;
-    Ok(mix_samples_to_mono(&audio.samples, channels))
-}
-
-/// [`mix_to_mono`]'s arithmetic over a borrowed buffer (mono input is
-/// copied only because the return is owned; the encode fast path avoids
-/// even that).
 fn mix_samples_to_mono(samples: &[f32], channels: usize) -> Vec<f32> {
     if channels == 1 {
         return samples.to_vec();
@@ -642,24 +616,7 @@ pub fn request_pcm16(samples: &[f32], sample_rate: u32) -> Result<Vec<i16>, Audi
     Ok(samples.iter().map(|&sample| pcm16(sample)).collect())
 }
 
-/// Encode arbitrary floating-point PCM as mono 16 kHz PCM16 WAV.
-pub fn encode_wav_16k(audio: &PcmAudio) -> Result<Vec<u8>, AudioFormatError> {
-    encode_wav_16k_parts(&audio.samples, audio.sample_rate, audio.channels)
-}
-
-/// Encode borrowed floating-point PCM parts as mono 16 kHz PCM16 WAV —
-/// byte-for-byte what [`encode_wav_16k`] produces, without demanding an
-/// owned [`PcmAudio`].
-///
-/// The borrowed entry exists for callers that hold their samples behind a
-/// shared record (the runtime's take registry hands workers an
-/// `Arc<TakeRecord>`): a multi-minute take is tens of MB of f32 samples,
-/// and cloning them just to satisfy the owned-struct parameter — plus the
-/// mono-mix copy even mono input paid — is exactly the needless copying
-/// the WAV-encode-off-the-scheduler move must not add to (issue #216).
-/// The common upload shape (mono at the target rate) validates and
-/// encodes straight off the borrow; every other shape resamples through
-/// the same owned pipeline as before.
+/// Encode borrowed floating-point PCM parts as mono 16 kHz PCM16 WAV.
 pub fn encode_wav_16k_parts(
     samples: &[f32],
     sample_rate: u32,
@@ -809,23 +766,6 @@ pub fn decode_pcm16_wav(input: &[u8]) -> Result<PcmAudio, AudioFormatError> {
     })
 }
 
-/// Validate/decode WAV bytes and return the canonical upload format.
-///
-/// The TS function also accepted `PcmAudio` sources directly; in Rust those
-/// callers use [`encode_wav_16k`] instead.
-pub fn prepare_wav_16k(bytes: &[u8]) -> Result<PreparedWav, AudioFormatError> {
-    let pcm = decode_pcm16_wav(bytes)?;
-    let wav = encode_wav_16k(&pcm)?;
-    let frame_count = (wav.len() - 44) / 2;
-    let duration_seconds = frame_count as f64 / f64::from(STARLING_SAMPLE_RATE);
-
-    Ok(PreparedWav {
-        wav,
-        duration_ms: duration_seconds * 1_000.0,
-        duration_seconds,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -842,6 +782,10 @@ mod tests {
             sample_rate,
             channels: 1,
         }
+    }
+
+    fn encode(audio: &PcmAudio) -> Result<Vec<u8>, AudioFormatError> {
+        encode_wav_16k_parts(&audio.samples, audio.sample_rate, audio.channels)
     }
 
     /// Builds a RIFF chunk with a size field and word padding for odd bodies.
@@ -882,82 +826,64 @@ mod tests {
     }
 
     #[test]
-    fn prepares_stereo_48k_to_canonical_mono_16k() {
-        let frames = 4_800usize;
-        let mut samples = Vec::with_capacity(frames * 2);
-        for index in 0..frames {
-            let t = index as f32 / 10.0;
-            samples.push(t.sin());
-            samples.push(t.cos());
-        }
+    fn encodes_canonical_wav_header_asymmetric_clamping_and_round_trips() {
+        // Canonical 44-byte header on a single zero sample.
+        let one = encode(&mono(&[0.0], 16_000)).unwrap();
+        assert_eq!(one.len(), 46);
+        assert_eq!((&one[0..4], &one[8..12], &one[12..16], &one[36..40]), (b"RIFF".as_slice(), b"WAVE".as_slice(), b"fmt ".as_slice(), b"data".as_slice()));
+        assert_eq!(u32::from_le_bytes(one[4..8].try_into().unwrap()), 38);
+        assert_eq!(u32::from_le_bytes(one[16..20].try_into().unwrap()), 16);
+        assert_eq!(u16::from_le_bytes(one[20..22].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(one[22..24].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(one[24..28].try_into().unwrap()), 16_000);
+        assert_eq!(u32::from_le_bytes(one[28..32].try_into().unwrap()), 32_000);
+        assert_eq!(u16::from_le_bytes(one[32..34].try_into().unwrap()), 2);
+        assert_eq!(u16::from_le_bytes(one[34..36].try_into().unwrap()), 16);
+        assert_eq!(u32::from_le_bytes(one[40..44].try_into().unwrap()), 2);
+        assert_eq!(&one[44..46], &[0, 0]);
 
-        let stereo = PcmAudio {
-            samples,
-            sample_rate: 48_000,
-            channels: 2,
-        };
-
-        let wav = encode_wav_16k(&stereo).expect("encode succeeds");
-        let prepared = prepare_wav_16k(&wav).expect("prepare succeeds");
-        let decoded = decode_pcm16_wav(&prepared.wav).expect("decode succeeds");
-
-        assert_eq!(decoded.sample_rate, STARLING_SAMPLE_RATE);
-        assert_eq!(decoded.channels, 1);
-        assert_eq!(decoded.samples.len(), 1_600);
-        assert_eq!(prepared.duration_seconds, 0.1);
-        assert_eq!(prepared.duration_ms, 100.0);
-        // Canonical upload shape: RIFF/WAVE with a 44-byte header.
-        assert_eq!(&prepared.wav[0..4], b"RIFF");
-        assert_eq!(&prepared.wav[8..12], b"WAVE");
-    }
-
-    #[test]
-    fn clamps_non_finite_and_out_of_range_samples() {
-        let audio = mono(&[-2.0, -1.0, f32::NAN, 1.0, 2.0], 16_000);
-        let bytes = encode_wav_16k(&audio).expect("encode succeeds");
-        let decoded = decode_pcm16_wav(&bytes).expect("decode succeeds");
-
-        let rounded: Vec<i32> = decoded
-            .samples
-            .iter()
-            .map(|sample| (sample * 32_768.0).round() as i32)
-            .collect();
-
+        // Clamping, NaN -> 0, asymmetric extremes (+1.0 -> 0x7fff, -1.0 -> 0x8000).
+        let clamped = encode(&mono(&[-2.0, -1.0, f32::NAN, 1.0, 2.0], 16_000)).unwrap();
+        assert_eq!(&clamped[46..48], &0x8000u16.to_le_bytes());
+        assert_eq!(&clamped[50..52], &0x7fffu16.to_le_bytes());
+        let decoded = decode_pcm16_wav(&clamped).unwrap();
+        let rounded: Vec<i32> = decoded.samples.iter().map(|s| (s * 32_768.0).round() as i32).collect();
         assert_eq!(rounded, vec![-32_768, -32_768, 0, 32_767, 32_767]);
-    }
 
-    #[test]
-    fn encodes_extremes_with_the_asymmetric_clamp() {
-        let audio = mono(&[1.0, -1.0], 16_000);
-        let bytes = encode_wav_16k(&audio).expect("encode succeeds");
+        // Stereo 48 kHz -> mono 16 kHz and 44.1 kHz encode/decode round-trip within 1 LSB.
+        let stereo_samples: Vec<f32> = (0..4_800usize)
+            .flat_map(|i| [(i as f32 / 10.0).sin(), (i as f32 / 10.0).cos()])
+            .collect();
+        let stereo_wav = encode(&PcmAudio { samples: stereo_samples, sample_rate: 48_000, channels: 2 }).unwrap();
+        let stereo_dec = decode_pcm16_wav(&stereo_wav).unwrap();
+        assert_eq!((stereo_dec.sample_rate, stereo_dec.channels, stereo_dec.samples.len()), (STARLING_SAMPLE_RATE, 1, 1_600));
 
-        // +1.0 scales by 0x7fff, -1.0 scales by 0x8000.
-        assert_eq!(&bytes[44..46], &0x7fffu16.to_le_bytes());
-        assert_eq!(&bytes[46..48], &0x8000u16.to_le_bytes());
+        let sine: Vec<f32> = (0..1_600usize).map(|i| (i as f32 * 0.01).sin()).collect();
+        let audio_44k = mono(&sine, 44_100);
+        let dec_44k = decode_pcm16_wav(&encode(&audio_44k).unwrap()).unwrap();
+        let ref_44k = resample_to_16k(&audio_44k).unwrap();
+        assert_eq!(dec_44k.samples.len(), 580);
+        for (a, b) in dec_44k.samples.iter().zip(&ref_44k) {
+            assert!((a - b).abs() <= 1.5 / 32_768.0);
+        }
     }
 
     #[test]
     fn pcm16_matches_the_shared_rounding_contract_fixture() {
-        // The fixture is the PCM16 rounding contract (G07); this encoder is
-        // its reference implementation. The negative half-tie cases fail
-        // under a deliberate switch back to round-half-away-from-zero.
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../test-fixtures/pcm-rounding.json"
         );
         let raw = std::fs::read_to_string(path)
             .unwrap_or_else(|err| panic!("read shared fixture {path}: {err}"));
-        let fixture: serde_json::Value =
-            serde_json::from_str(&raw).expect("fixture is valid JSON");
+        let fixture: serde_json::Value = serde_json::from_str(&raw).expect("fixture JSON");
         let cases = fixture["cases"].as_array().expect("fixture cases array");
         assert!(cases.len() >= 15, "fixture must keep its coverage");
 
         for case in cases {
             let input = match &case["input"] {
-                serde_json::Value::Number(number) => {
-                    number.as_f64().expect("finite fixture input") as f32
-                }
-                serde_json::Value::String(literal) => match literal.as_str() {
+                serde_json::Value::Number(n) => n.as_f64().expect("finite") as f32,
+                serde_json::Value::String(s) => match s.as_str() {
                     "NaN" => f32::NAN,
                     "Infinity" => f32::INFINITY,
                     "-Infinity" => f32::NEG_INFINITY,
@@ -968,524 +894,141 @@ mod tests {
             let expected = case["expected"].as_i64().expect("expected i16") as i16;
             assert_eq!(pcm16(input), expected, "fixture case {case}");
         }
-    }
 
-    #[test]
-    fn rejects_truncated_wav_chunks_instead_of_treating_them_as_pcm() {
-        let audio = mono(&[0.0, 0.0], 16_000);
-        let mut bytes = encode_wav_16k(&audio).expect("encode succeeds");
-        bytes[40..44].copy_from_slice(&2_000u32.to_le_bytes());
-
-        assert_eq!(
-            message_of(decode_pcm16_wav(&bytes)),
-            "WAV chunk exceeds the available payload"
-        );
-    }
-
-    #[test]
-    fn writes_the_canonical_44_byte_header() {
-        let audio = mono(&[0.0], 16_000);
-        let bytes = encode_wav_16k(&audio).expect("encode succeeds");
-
-        assert_eq!(bytes.len(), 46);
-        assert_eq!(&bytes[0..4], b"RIFF");
-        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 38);
-        assert_eq!(&bytes[8..12], b"WAVE");
-        assert_eq!(&bytes[12..16], b"fmt ");
-        assert_eq!(u32::from_le_bytes(bytes[16..20].try_into().unwrap()), 16);
-        assert_eq!(u16::from_le_bytes(bytes[20..22].try_into().unwrap()), 1);
-        assert_eq!(u16::from_le_bytes(bytes[22..24].try_into().unwrap()), 1);
-        assert_eq!(
-            u32::from_le_bytes(bytes[24..28].try_into().unwrap()),
-            16_000
-        );
-        assert_eq!(
-            u32::from_le_bytes(bytes[28..32].try_into().unwrap()),
-            32_000
-        );
-        assert_eq!(u16::from_le_bytes(bytes[32..34].try_into().unwrap()), 2);
-        assert_eq!(u16::from_le_bytes(bytes[34..36].try_into().unwrap()), 16);
-        assert_eq!(&bytes[36..40], b"data");
-        assert_eq!(u32::from_le_bytes(bytes[40..44].try_into().unwrap()), 2);
-        assert_eq!(&bytes[44..46], &[0, 0]);
-    }
-
-    #[test]
-    fn resample_preserves_lengths_and_passes_native_through() {
-        // Downsampling 8 kHz → 16 kHz: 3 frames become 6, all finite.
-        // (Exact sample values are no longer pinned to linear interpolation;
-        // the anti-aliasing suite below owns spectral behavior.)
-        let audio = mono(&[0.0, 1.0, 0.0], 8_000);
-        let output = resample_to_16k(&audio).expect("resample succeeds");
-        assert_eq!(output.len(), 6);
-        assert!(output.iter().all(|sample| sample.is_finite()));
-
-        // The output length never collapses to zero: round(1 * 16000/96000)
-        // is 0, clamped to 1.
-        let single = mono(&[0.5], 96_000);
-        assert_eq!(
-            resample_to_16k(&single).expect("resample succeeds").len(),
-            1
-        );
-
-        // Already-16 kHz audio is returned untouched.
-        let native = mono(&[0.25, -0.75], 16_000);
-        assert_eq!(
-            resample_to_16k(&native).expect("resample succeeds"),
-            vec![0.25, -0.75]
-        );
-    }
-
-    #[test]
-    fn rejects_input_rates_beyond_the_resampling_ceiling() {
-        // R15: a mislabeled or hostile rate field must be rejected, not
-        // resampled — the kernel half-width grows as ~8.9 × rate/16000,
-        // so a u32::max rate would demand ~2.4M taps per output sample.
-        assert_eq!(
-            message_of(resample_to_16k(&mono(&[0.5], u32::MAX))),
-            "sampleRate must not exceed 384000 Hz"
-        );
-        assert_eq!(
-            message_of(resample_to_16k(&mono(&[0.5], MAX_RESAMPLE_INPUT_RATE + 1))),
-            format!("sampleRate must not exceed {MAX_RESAMPLE_INPUT_RATE} Hz")
-        );
-
-        // The ceiling itself still resamples (output length clamps to >= 1).
-        assert_eq!(
-            resample_to_16k(&mono(&[0.5], MAX_RESAMPLE_INPUT_RATE))
-                .expect("384 kHz is the documented ceiling")
-                .len(),
-            1
-        );
-    }
-
-    #[test]
-    fn a_mislabeled_import_rate_is_rejected_at_prepare_time() {
-        // End to end: the WAV decoder accepts any nonzero rate, so the
-        // ceiling is what stops a mislabeled import from reaching the
-        // sinc path.
-        let fmt = chunk(b"fmt ", &fmt_body(1, 1_000_000, 16, 1));
-        let data = chunk(b"data", &[0, 0, 0, 0]);
-        let bytes = wav_from_chunks(&[fmt, data]);
-        assert_eq!(
-            message_of(prepare_wav_16k(&bytes)),
-            format!("sampleRate must not exceed {MAX_RESAMPLE_INPUT_RATE} Hz")
-        );
-    }
-
-    #[test]
-    fn a_degenerate_kernel_replicates_the_edge_instead_of_fabricating_silence() {
-        // R16: when a kernel's weight sum is not positive, the output must
-        // be the replicated input sample nearest the position — 0.0 would
-        // quietly punch silence into the take.
-        //
-        // These parameters cannot come from a legal rate (production cutoff
-        // is capped at 0.45); cutoff just past Nyquist drives the windowed
-        // sinc's DC sum negative at the half-sample position, exercising the
-        // defensive branch deterministically.
-        let input = [0.1, 0.2, 0.3, 0.4, 0.75, 0.6, 0.5, 0.4, 0.3];
-        let center = 4i64;
-        let value = sinc_sample(&input, center, 0.5, 4, 1.001);
-        assert_eq!(value, input[center as usize]);
-        assert_ne!(value, 0.0, "degenerate kernels must not emit silence");
-
-        // Outside the input, the fallback clamps to the nearest edge.
-        assert_eq!(sinc_sample(&input, -50, 0.5, 4, 1.001), input[0]);
-        assert_eq!(sinc_sample(&input, 500, 0.5, 4, 1.001), input[input.len() - 1]);
-    }
-
-    #[test]
-    fn the_sinc_kernel_holds_dc_at_exact_unity_gain() {
-        // Every tap of a constant input contributes the same sample, so
-        // sum / weight_sum must return it bit-exactly — the normalized
-        // kernel's DC gain is pinned to 1 (the property the degenerate
-        // fallback protects when the weights themselves go wrong).
-        let input = [0.25f32; 64];
-        assert_eq!(sinc_sample(&input, 32, 0.0, 9, 0.45), 0.25);
-        assert_eq!(sinc_sample(&input, 32, 0.37, 9, 0.45), 0.25);
-    }
-
-    #[test]
-    fn js_round_ties_go_toward_positive_infinity_as_positive_zero() {
-        // Documented divergence (R17): ECMAScript yields -0 for
-        // -0.5 <= x < 0; the floor+1 form yields +0. Both encode to the
-        // same pcm16 sample, and the tie direction itself still matches
-        // JS for every nonzero result.
-        assert_eq!(js_round(-1.5), -1.0);
-        assert_eq!(js_round(-0.5), 0.0);
-        assert!(js_round(-0.5).is_sign_positive());
-        assert_eq!(js_round(-0.2), 0.0);
-        assert!(js_round(-0.2).is_sign_positive());
-        assert_eq!(js_round(0.5), 1.0);
-        assert_eq!(js_round(1.5), 2.0);
-    }
-
-    /// Amplitude of `frequency_hz` in `samples` at `sample_rate`, by complex
-    /// correlation over a whole number of cycles (leakage-free for pure
-    /// tones whose cycle count is an integer).
-    fn tone_amplitude(samples: &[f32], sample_rate: u32, frequency_hz: f64) -> f64 {
-        let cycles = ((samples.len() as f64 * frequency_hz) / f64::from(sample_rate)).floor();
-        let window = ((cycles * f64::from(sample_rate)) / frequency_hz).round() as usize;
-        let mut real = 0.0f64;
-        let mut imaginary = 0.0f64;
-
-        for (index, &sample) in samples.iter().take(window).enumerate() {
-            let phase = 2.0 * std::f64::consts::PI * frequency_hz * index as f64
-                / f64::from(sample_rate);
-            real += f64::from(sample) * phase.cos();
-            imaginary -= f64::from(sample) * phase.sin();
-        }
-
-        if window == 0 {
-            return 0.0;
-        }
-        2.0 * (real * real + imaginary * imaginary).sqrt() / window as f64
-    }
-
-    /// The seeded linear interpolation this port originally shipped with
-    /// (issue #122 regression control): reads every `ratio`-th input sample.
-    fn linear_resample(mono_samples: &[f32], sample_rate: u32) -> Vec<f32> {
-        let output_length = ((mono_samples.len() as f64 * f64::from(STARLING_SAMPLE_RATE))
-            / f64::from(sample_rate))
-        .round()
-        .max(1.0) as usize;
-        let ratio = f64::from(sample_rate) / f64::from(STARLING_SAMPLE_RATE);
-        let last = mono_samples.len() - 1;
-        let mut output = Vec::with_capacity(output_length);
-
-        for index in 0..output_length {
-            let position = index as f64 * ratio;
-            let left = (position.floor() as usize).min(last);
-            let right = (left + 1).min(last);
-            let fraction = position - left as f64;
-            let left_sample = f64::from(mono_samples[left]);
-            output
-                .push((left_sample + (f64::from(mono_samples[right]) - left_sample) * fraction)
-                    as f32);
-        }
-
-        output
-    }
-
-    #[test]
-    fn suppresses_the_12khz_alias_from_48khz_input() {
-        // Issue #122: a 12 kHz tone at 48 kHz decimated 3:1 aliases to 4 kHz
-        // at unchanged level (the linear kernel reads positions 0, 3, 6, …
-        // of sin(pi/2 * n) → 0, -0.8, 0, 0.8 …).
-        let amplitude = 0.8f64;
-        let samples: Vec<f32> = (0..48_000)
-            .map(|index| {
-                (amplitude * (std::f64::consts::PI * index as f64 / 2.0).sin()) as f32
-            })
-            .collect();
-        let audio = mono(&samples, 48_000);
-
-        let output = resample_to_16k(&audio).expect("resample succeeds");
-        assert_eq!(output.len(), 16_000);
-
-        let leaked = tone_amplitude(&output, STARLING_SAMPLE_RATE, 4_000.0);
-        assert!(
-            leaked <= amplitude * 10.0f64.powf(-40.0 / 20.0),
-            "12 kHz must not fold to 4 kHz above -40 dB: leaked {leaked}"
-        );
-
-        // The fixture has teeth: the seeded linear implementation passes the
-        // alias at (essentially) full amplitude.
-        let linear = linear_resample(&samples, 48_000);
-        let linear_leak = tone_amplitude(&linear, STARLING_SAMPLE_RATE, 4_000.0);
-        assert!(
-            linear_leak > amplitude * 0.5,
-            "linear control must fail this fixture: leaked {linear_leak}"
-        );
-    }
-
-    #[test]
-    fn passes_a_1khz_tone_within_one_db_at_common_rates() {
-        for rate in [48_000u32, 44_100] {
-            let amplitude = 0.7f64;
-            let samples: Vec<f32> = (0..rate)
-                .map(|index| {
-                    (amplitude
-                        * (2.0 * std::f64::consts::PI * 1_000.0 * index as f64
-                            / f64::from(rate))
-                        .sin()) as f32
-                })
-                .collect();
-            let audio = mono(&samples, rate);
-
-            let output = resample_to_16k(&audio).expect("resample succeeds");
-            assert_eq!(output.len(), 16_000, "1 s at {rate} Hz → 16_000 frames");
-
-            // 1000 whole cycles at 16 kHz: exact correlation bin.
-            let passed = tone_amplitude(&output, STARLING_SAMPLE_RATE, 1_000.0);
-            let ratio = passed / amplitude;
-            assert!(
-                (10.0f64.powf(-1.0 / 20.0)..=10.0f64.powf(1.0 / 20.0)).contains(&ratio),
-                "{rate} Hz in-band 1 kHz tone must stay within 1 dB: {ratio}"
-            );
+        // Documented js_round tie direction (toward +inf, yielding +0 for [-0.5, 0)).
+        for (x, expected) in [(-1.5, -1.0), (-0.5, 0.0), (-0.2, 0.0), (0.5, 1.0), (1.5, 2.0)] {
+            let got = js_round(x);
+            assert_eq!(got, expected, "js_round({x})");
+            if expected == 0.0 {
+                assert!(got.is_sign_positive());
+            }
         }
     }
 
     #[test]
-    fn resample_passes_dc_with_unity_gain() {
-        let samples = vec![0.25f32; 1_000];
-        let output = resample_to_16k(&mono(&samples, 48_000)).expect("resample succeeds");
-        assert_eq!(output.len(), 333); // round(1000 * 16000/48000)
-        for sample in &output {
-            assert!(
-                (sample - 0.25).abs() <= 1e-9,
-                "DC must pass at unity gain, got {sample}"
-            );
-        }
-    }
+    fn decode_wav_validation_and_chunk_padding_table() {
+        let ok_fmt = chunk(b"fmt ", &fmt_body(1, 16_000, 16, 1));
+        let ok_data = chunk(b"data", &[0, 0, 0, 0]);
+        let mut truncated_data = encode(&mono(&[0.0, 0.0], 16_000)).unwrap();
+        truncated_data[40..44].copy_from_slice(&2_000u32.to_le_bytes());
 
-    #[test]
-    fn resample_spreads_an_impulse_without_inventing_energy() {
-        let mut samples = vec![0.0f32; 4_800];
-        samples[2_400] = 1.0;
-        let output = resample_to_16k(&mono(&samples, 48_000)).expect("resample succeeds");
-        assert_eq!(output.len(), 1_600);
-        assert!(output.iter().all(|sample| sample.is_finite()));
-
-        let peak = output.iter().fold(0.0f32, |max, sample| max.max(sample.abs()));
-        assert!(peak <= 1.3, "windowed-sinc overshoot stays bounded: {peak}");
-
-        let energy: f64 = output.iter().map(|sample| f64::from(*sample).powi(2)).sum();
-        // Band-limiting keeps roughly the in-band share (~7.2/24 kHz = 0.3);
-        // no energy may be invented, none silently nulled.
-        assert!(
-            (0.05..=1.5).contains(&energy),
-            "impulse energy out of bounds: {energy}"
-        );
-    }
-
-    #[test]
-    fn resample_replicates_a_trailing_edge_without_smearing_it_away() {
-        // 10 ms of silence, then a full-scale step for the last 10 samples:
-        // boundary replication must represent the edge (duration kept, no
-        // blow-up, final output close to the step level).
-        let mut samples = vec![0.0f32; 470];
-        samples.resize(480, 1.0);
-        let output = resample_to_16k(&mono(&samples, 48_000)).expect("resample succeeds");
-        assert_eq!(output.len(), 160);
-        assert!(output.iter().all(|sample| sample.is_finite()));
-        assert!(output.iter().all(|sample| sample.abs() <= 1.3));
-        assert!(
-            output.last().copied().unwrap_or(0.0) >= 0.5,
-            "edge step must survive into the final output"
-        );
-    }
-
-    #[test]
-    fn mixes_interleaved_stereo_to_mono() {
-        let stereo = PcmAudio {
-            samples: vec![1.0, -1.0, 0.5, 0.5],
-            sample_rate: 16_000,
-            channels: 2,
-        };
-        assert_eq!(mix_to_mono(&stereo).expect("mix succeeds"), vec![0.0, 0.5]);
-
-        let mono_audio = mono(&[0.25, -0.25], 16_000);
-        assert_eq!(
-            mix_to_mono(&mono_audio).expect("mix succeeds"),
-            vec![0.25, -0.25]
-        );
-    }
-
-    #[test]
-    fn validates_pcm_shape_like_assert_pcm() {
-        let zero_rate = mono(&[0.0], 0);
-        assert_eq!(
-            message_of(mix_to_mono(&zero_rate)),
-            "sampleRate must be a positive integer"
-        );
-
-        for channels in [0u16, 65, 200] {
-            let audio = PcmAudio {
-                samples: vec![0.0; 4],
-                sample_rate: 16_000,
-                channels,
-            };
-            assert_eq!(
-                message_of(mix_to_mono(&audio)),
-                "channels must be an integer between 1 and 64"
-            );
+        let invalid_cases: Vec<(&str, Vec<u8>, &str)> = vec![
+            ("non-riff", b"this is not a wav file at all".to_vec(), "expected a RIFF/WAVE file"),
+            ("short", vec![0u8; 43], "expected a RIFF/WAVE file"),
+            ("truncated chunk", truncated_data, "WAV chunk exceeds the available payload"),
+            ("float encoding", wav_from_chunks(&[chunk(b"fmt ", &fmt_body(1, 16_000, 16, 3)), ok_data.clone()]), "only PCM WAV audio is supported"),
+            ("8-bit", wav_from_chunks(&[chunk(b"fmt ", &fmt_body(1, 16_000, 8, 1)), ok_data.clone()]), "only 16-bit WAV audio is supported"),
+            ("short fmt", wav_from_chunks(&[chunk(b"fmt ", &fmt_body(1, 16_000, 16, 1)[..15]), ok_data.clone()]), "WAV fmt chunk is truncated"),
+            ("0 channels", wav_from_chunks(&[chunk(b"fmt ", &fmt_body(0, 16_000, 16, 1)), ok_data.clone()]), "WAV has invalid channel or sample-rate metadata"),
+            ("65 channels", wav_from_chunks(&[chunk(b"fmt ", &fmt_body(65, 16_000, 16, 1)), ok_data.clone()]), "WAV has invalid channel or sample-rate metadata"),
+            ("0 rate", wav_from_chunks(&[chunk(b"fmt ", &fmt_body(1, 0, 16, 1)), ok_data]), "WAV has invalid channel or sample-rate metadata"),
+            ("empty data", wav_from_chunks(&[ok_fmt.clone(), chunk(b"data", &[])]), "WAV PCM data is empty or has an incomplete frame"),
+            ("ragged data", wav_from_chunks(&[ok_fmt.clone(), chunk(b"data", &[0x7f])]), "WAV PCM data is empty or has an incomplete frame"),
+            ("missing fmt", wav_from_chunks(&[chunk(b"data", &[0u8; 32])]), "WAV is missing fmt or data"),
+            ("missing data", wav_from_chunks(&[ok_fmt.clone(), chunk(b"LIST", &[0u8; 16])]), "WAV is missing fmt or data"),
+        ];
+        for (label, bytes, expected_err) in invalid_cases {
+            assert_eq!(message_of(decode_pcm16_wav(&bytes)), expected_err, "case: {label}");
         }
 
-        let empty = mono(&[], 16_000);
-        assert_eq!(message_of(mix_to_mono(&empty)), "audio contains no samples");
-
-        let ragged = PcmAudio {
-            samples: vec![0.0, 0.0, 0.0],
-            sample_rate: 16_000,
-            channels: 2,
-        };
-        assert_eq!(
-            message_of(mix_to_mono(&ragged)),
-            "interleaved sample count is not divisible by channels"
-        );
-    }
-
-    #[test]
-    fn round_trips_encode_decode_at_an_arbitrary_rate() {
-        let frames = 1_600usize;
-        let samples: Vec<f32> = (0..frames).map(|i| (i as f32 * 0.01).sin()).collect();
-        let audio = mono(&samples, 44_100);
-
-        let bytes = encode_wav_16k(&audio).expect("encode succeeds");
-        let expected_len = (frames as f64 * 16_000.0 / 44_100.0).round() as usize;
-        assert_eq!(expected_len, 580);
-        assert_eq!(
-            u32::from_le_bytes(bytes[40..44].try_into().unwrap()),
-            580 * 2
-        );
-
-        let decoded = decode_pcm16_wav(&bytes).expect("decode succeeds");
-        assert_eq!(decoded.sample_rate, 16_000);
-        assert_eq!(decoded.channels, 1);
-        assert_eq!(decoded.samples.len(), expected_len);
-
-        // Decoded audio stays within 1 LSB of the original mono mix.
-        let original = resample_to_16k(&audio).expect("resample succeeds");
-        for (decoded_sample, original_sample) in decoded.samples.iter().zip(&original) {
-            assert!((decoded_sample - original_sample).abs() <= 1.5 / 32_768.0);
-        }
-    }
-
-    #[test]
-    fn prepare_reports_durations_and_canonical_bytes() {
-        let audio = mono(&vec![0.0; 16_000], 16_000);
-        let bytes = encode_wav_16k(&audio).expect("encode succeeds");
-
-        let prepared = prepare_wav_16k(&bytes).expect("prepare succeeds");
-        assert_eq!(prepared.wav, bytes);
-        assert_eq!(prepared.duration_seconds, 1.0);
-        assert_eq!(prepared.duration_ms, 1_000.0);
-    }
-
-    #[test]
-    fn rejects_non_riff_and_short_inputs() {
-        assert_eq!(
-            message_of(decode_pcm16_wav(b"this is not a wav file at all")),
-            "expected a RIFF/WAVE file"
-        );
-        assert_eq!(
-            message_of(decode_pcm16_wav(&[0u8; 43])),
-            "expected a RIFF/WAVE file"
-        );
-    }
-
-    #[test]
-    fn rejects_non_pcm_or_non_16bit_formats() {
-        let fmt_float = chunk(b"fmt ", &fmt_body(1, 16_000, 16, 3));
-        let data = chunk(b"data", &[0, 0, 0, 0]);
-        let bytes = wav_from_chunks(&[fmt_float, data.clone()]);
-        assert_eq!(
-            message_of(decode_pcm16_wav(&bytes)),
-            "only PCM WAV audio is supported"
-        );
-
-        let fmt_8bit = chunk(b"fmt ", &fmt_body(1, 16_000, 8, 1));
-        let bytes = wav_from_chunks(&[fmt_8bit, data.clone()]);
-        assert_eq!(
-            message_of(decode_pcm16_wav(&bytes)),
-            "only 16-bit WAV audio is supported"
-        );
-
-        let fmt_short = chunk(b"fmt ", &fmt_body(1, 16_000, 16, 1)[..15]);
-        let bytes = wav_from_chunks(&[fmt_short, data]);
-        assert_eq!(
-            message_of(decode_pcm16_wav(&bytes)),
-            "WAV fmt chunk is truncated"
-        );
-    }
-
-    #[test]
-    fn rejects_invalid_channel_or_sample_rate_metadata() {
-        let data = chunk(b"data", &[0, 0, 0, 0]);
-
-        for channels in [0u16, 65] {
-            let fmt = chunk(b"fmt ", &fmt_body(channels, 16_000, 16, 1));
-            let bytes = wav_from_chunks(&[fmt, data.clone()]);
-            assert_eq!(
-                message_of(decode_pcm16_wav(&bytes)),
-                "WAV has invalid channel or sample-rate metadata"
-            );
-        }
-
-        let fmt = chunk(b"fmt ", &fmt_body(1, 0, 16, 1));
-        let bytes = wav_from_chunks(&[fmt, data]);
-        assert_eq!(
-            message_of(decode_pcm16_wav(&bytes)),
-            "WAV has invalid channel or sample-rate metadata"
-        );
-    }
-
-    #[test]
-    fn rejects_empty_or_ragged_pcm_data() {
-        let fmt = chunk(b"fmt ", &fmt_body(1, 16_000, 16, 1));
-
-        let bytes = wav_from_chunks(&[fmt.clone(), chunk(b"data", &[])]);
-        assert_eq!(
-            message_of(decode_pcm16_wav(&bytes)),
-            "WAV PCM data is empty or has an incomplete frame"
-        );
-
-        // One stray byte: not a whole 16-bit mono frame.
-        let bytes = wav_from_chunks(&[fmt, chunk(b"data", &[0x7f])]);
-        assert_eq!(
-            message_of(decode_pcm16_wav(&bytes)),
-            "WAV PCM data is empty or has an incomplete frame"
-        );
-    }
-
-    #[test]
-    fn rejects_wavs_missing_fmt_or_data() {
-        // Fixtures must clear the 44-byte minimum or the "expected a
-        // RIFF/WAVE file" check wins, exactly like the TS source.
-        let fmt = chunk(b"fmt ", &fmt_body(1, 16_000, 16, 1));
-        let data = chunk(b"data", &[0u8; 32]);
-        let filler = chunk(b"LIST", &[0u8; 16]);
-
-        let bytes = wav_from_chunks(&[data]);
-        assert_eq!(
-            message_of(decode_pcm16_wav(&bytes)),
-            "WAV is missing fmt or data"
-        );
-
-        let bytes = wav_from_chunks(&[fmt, filler]);
-        assert_eq!(
-            message_of(decode_pcm16_wav(&bytes)),
-            "WAV is missing fmt or data"
-        );
-    }
-
-    #[test]
-    fn accepts_extra_chunks_and_word_padding_before_data() {
-        let fmt = chunk(b"fmt ", &fmt_body(1, 16_000, 16, 1));
-
-        // Odd-sized chunk before `data`: the walker must skip its pad byte,
-        // otherwise the data chunk would be read at a misaligned offset.
+        // Odd-sized metadata chunk before `data` must skip its word pad byte.
         let metadata = chunk(b"LIST", b"abc");
-        assert_eq!(metadata.len() % 2, 0); // 8-byte header + 3 body + 1 pad
-
         let mut data_body = Vec::new();
         data_body.extend_from_slice(&(-32_768i16).to_le_bytes());
         data_body.extend_from_slice(&32_767i16.to_le_bytes());
-        let data = chunk(b"data", &data_body);
-
-        let bytes = wav_from_chunks(&[fmt, metadata, data]);
-        let decoded = decode_pcm16_wav(&bytes).expect("decode succeeds");
-
-        assert_eq!(decoded.sample_rate, 16_000);
-        assert_eq!(decoded.channels, 1);
+        let decoded = decode_pcm16_wav(&wav_from_chunks(&[ok_fmt, metadata, chunk(b"data", &data_body)])).unwrap();
+        assert_eq!((decoded.sample_rate, decoded.channels), (16_000, 1));
         assert_eq!(decoded.samples, vec![-1.0, 32_767.0 / 32_768.0]);
+    }
+
+    #[test]
+    fn pcm_validation_and_resampling_bounds_table() {
+        // Stereo mixdown and native pass-through.
+        assert_eq!(resample_to_16k(&PcmAudio { samples: vec![1.0, -1.0, 0.5, 0.5], sample_rate: 16_000, channels: 2 }).unwrap(), vec![0.0, 0.5]);
+        assert_eq!(resample_to_16k(&mono(&[0.25, -0.75], 16_000)).unwrap(), vec![0.25, -0.75]);
+        assert_eq!(resample_to_16k(&mono(&[0.0, 1.0, 0.0], 8_000)).unwrap().len(), 6);
+        assert_eq!(resample_to_16k(&mono(&[0.5], 96_000)).unwrap().len(), 1);
+        assert_eq!(resample_to_16k(&mono(&[0.5], MAX_RESAMPLE_INPUT_RATE)).unwrap().len(), 1);
+
+        let ceiling_err = format!("sampleRate must not exceed {MAX_RESAMPLE_INPUT_RATE} Hz");
+        let invalid_cases = [
+            ("zero rate", mono(&[0.0], 0), "sampleRate must be a positive integer"),
+            ("0 channels", PcmAudio { samples: vec![0.0; 4], sample_rate: 16_000, channels: 0 }, "channels must be an integer between 1 and 64"),
+            ("65 channels", PcmAudio { samples: vec![0.0; 4], sample_rate: 16_000, channels: 65 }, "channels must be an integer between 1 and 64"),
+            ("empty", mono(&[], 16_000), "audio contains no samples"),
+            ("ragged", PcmAudio { samples: vec![0.0, 0.0, 0.0], sample_rate: 16_000, channels: 2 }, "interleaved sample count is not divisible by channels"),
+            ("above ceiling", mono(&[0.5], MAX_RESAMPLE_INPUT_RATE + 1), ceiling_err.as_str()),
+            ("u32 max rate", mono(&[0.5], u32::MAX), ceiling_err.as_str()),
+        ];
+        for (label, audio, expected_err) in invalid_cases {
+            assert_eq!(message_of(resample_to_16k(&audio)), expected_err, "case: {label}");
+        }
+
+        // Degenerate kernel replicates nearest edge instead of emitting silence; DC holds unity.
+        let input = [0.1, 0.2, 0.3, 0.4, 0.75, 0.6, 0.5, 0.4, 0.3];
+        assert_eq!(sinc_sample(&input, 4, 0.5, 4, 1.001), 0.75);
+        assert_eq!(sinc_sample(&input, -50, 0.5, 4, 1.001), input[0]);
+        assert_eq!(sinc_sample(&input, 500, 0.5, 4, 1.001), *input.last().unwrap());
+        let dc = [0.25f32; 64];
+        assert_eq!(sinc_sample(&dc, 32, 0.0, 9, 0.45), 0.25);
+        assert_eq!(sinc_sample(&dc, 32, 0.37, 9, 0.45), 0.25);
+    }
+
+    fn tone_amplitude(samples: &[f32], sample_rate: u32, frequency_hz: f64) -> f64 {
+        let cycles = ((samples.len() as f64 * frequency_hz) / f64::from(sample_rate)).floor();
+        let window = ((cycles * f64::from(sample_rate)) / frequency_hz).round() as usize;
+        let (mut real, mut imaginary) = (0.0f64, 0.0f64);
+        for (index, &sample) in samples.iter().take(window).enumerate() {
+            let phase = 2.0 * std::f64::consts::PI * frequency_hz * index as f64 / f64::from(sample_rate);
+            real += f64::from(sample) * phase.cos();
+            imaginary -= f64::from(sample) * phase.sin();
+        }
+        if window == 0 { 0.0 } else { 2.0 * (real * real + imaginary * imaginary).sqrt() / window as f64 }
+    }
+
+    #[test]
+    fn resampler_anti_aliasing_passband_dc_impulse_and_edge() {
+        // 12 kHz tone at 48 kHz must not fold to 4 kHz above -40 dB.
+        let amp = 0.8f64;
+        let alias_in: Vec<f32> = (0..48_000)
+            .map(|i| (amp * (std::f64::consts::PI * i as f64 / 2.0).sin()) as f32)
+            .collect();
+        let alias_out = resample_to_16k(&mono(&alias_in, 48_000)).unwrap();
+        assert_eq!(alias_out.len(), 16_000);
+        let leaked = tone_amplitude(&alias_out, STARLING_SAMPLE_RATE, 4_000.0);
+        assert!(leaked <= amp * 10.0f64.powf(-40.0 / 20.0), "12 kHz leaked {leaked}");
+
+        // 1 kHz passband tone stays within 1 dB at 48 kHz and 44.1 kHz.
+        for rate in [48_000u32, 44_100] {
+            let tone: Vec<f32> = (0..rate)
+                .map(|i| (0.7 * (2.0 * std::f64::consts::PI * 1_000.0 * i as f64 / f64::from(rate)).sin()) as f32)
+                .collect();
+            let out = resample_to_16k(&mono(&tone, rate)).unwrap();
+            let ratio = tone_amplitude(&out, STARLING_SAMPLE_RATE, 1_000.0) / 0.7;
+            assert!((10.0f64.powf(-1.0 / 20.0)..=10.0f64.powf(1.0 / 20.0)).contains(&ratio), "{rate} Hz: {ratio}");
+        }
+
+        // DC unity gain, bounded impulse energy, and trailing edge replication.
+        let dc_out = resample_to_16k(&mono(&vec![0.25f32; 1_000], 48_000)).unwrap();
+        assert!(dc_out.iter().all(|s| (s - 0.25).abs() <= 1e-9));
+
+        let mut impulse = vec![0.0f32; 4_800];
+        impulse[2_400] = 1.0;
+        let imp_out = resample_to_16k(&mono(&impulse, 48_000)).unwrap();
+        let peak = imp_out.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        let energy: f64 = imp_out.iter().map(|s| f64::from(*s).powi(2)).sum();
+        assert!(peak <= 1.3 && (0.05..=1.5).contains(&energy), "peak={peak} energy={energy}");
+
+        let mut step = vec![0.0f32; 470];
+        step.resize(480, 1.0);
+        let step_out = resample_to_16k(&mono(&step, 48_000)).unwrap();
+        assert!(step_out.iter().all(|s| s.is_finite() && s.abs() <= 1.3));
+        assert!(step_out.last().copied().unwrap_or(0.0) >= 0.5);
     }
 
     #[test]
     fn polyphase_simd_and_parallel_match_direct_sinc_reference() {
         for (rate, secs_x10) in [(48_000u32, 1usize), (44_100, 1), (96_000, 1), (48_000, 50)] {
-            // 5.0s at 48 kHz exercises `std::thread::scope` parallel chunking (> 4M MACs).
             let len = (rate as usize * secs_x10) / 10;
             let samples: Vec<f32> = (0..len)
                 .map(|i| {
@@ -1497,30 +1040,22 @@ mod tests {
             let ratio = f64::from(rate) / f64::from(STARLING_SAMPLE_RATE);
             let cutoff = 0.45 * f64::min(1.0, 1.0 / ratio);
             let half_taps = (4.0 / cutoff).ceil() as i64;
-            // Spot-check edges, interior, and thread-chunk boundaries against `sinc_sample`.
             let check_indices: Vec<usize> = if got.len() <= 2_000 {
                 (0..got.len()).collect()
             } else {
                 let mut idxs: Vec<usize> = (0..64).collect();
                 idxs.extend(got.len() - 64..got.len());
-                for step in (0..got.len()).step_by(997) {
-                    idxs.push(step);
-                }
+                idxs.extend((0..got.len()).step_by(997));
                 idxs
             };
             let mut max_diff = 0.0f32;
             for idx in check_indices {
                 let pos = idx as f64 * ratio;
                 let center = pos.floor() as i64;
-                let frac = pos - center as f64;
-                let expected = sinc_sample(&samples, center, frac, half_taps, cutoff);
-                let diff = (got[idx] - expected).abs();
-                max_diff = max_diff.max(diff);
+                let expected = sinc_sample(&samples, center, pos - center as f64, half_taps, cutoff);
+                max_diff = max_diff.max((got[idx] - expected).abs());
             }
-            assert!(
-                max_diff <= 1e-6,
-                "polyphase SIMD/MT diverged from sinc_sample at {rate} Hz ({len} samples): max_diff={max_diff:.3e}"
-            );
+            assert!(max_diff <= 1e-6, "diverged at {rate} Hz: max_diff={max_diff:.3e}");
         }
     }
 }

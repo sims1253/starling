@@ -51,7 +51,7 @@ use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, StreamTrait};
 
-use crate::disk::{DiskLevel, DiskReading, DiskWatch};
+use crate::disk::{DiskLevel, DiskWatch};
 use crate::journal::{FileSink, JournalLiveness, JournalSink, JournalWriter};
 use crate::microphone::{self, InputProblem, InputRoute};
 
@@ -140,25 +140,6 @@ impl ClipCounters {
             self.clipped.load(Ordering::Relaxed) as f64 / total as f64
         }
     }
-}
-
-/// The capture warning for a source clip `ratio` in 0..=1: `Some(message)`
-/// only above [`CLIP_WARNING_RATIO`], with the percentage honestly scaled
-/// to 0-100 (G03: the old `{ratio:.0}%` rendered a 3% ratio as 0%). The
-/// message describes the unprocessed source and states that attenuation
-/// cannot repair it — post-ADC gain is never presented as a fix.
-pub fn clipping_warning(ratio: f64) -> Option<String> {
-    if !(ratio > CLIP_WARNING_RATIO) {
-        return None;
-    }
-
-    let percent = (ratio * 100.0).round();
-    Some(format!(
-        "The microphone input itself was heavily clipped ({percent:.0}% of source samples at \
-         full scale, measured before any processing). Lower the input level in your sound \
-         settings and record again for a cleaner take — the app's auto-attenuation cannot \
-         repair samples that were already clipped at the source."
-    ))
 }
 
 /// A span of capture sequence indices the producer overwrote before the
@@ -1012,137 +993,7 @@ struct JournalIdentity {
     liveness: JournalLiveness,
 }
 
-/// Drains a live take from any thread; see [`RecorderHandle::tap`].
-#[derive(Clone)]
-pub struct CaptureTap {
-    shared: Arc<Shared>,
-}
-
-impl CaptureTap {
-    /// [`RecorderHandle::drain_chunks`].
-    pub fn drain_chunks(&self) -> Vec<Vec<f32>> {
-        let mut guard = self.shared.lock_consumer();
-        self.shared.drain_ring(&mut guard);
-        let chunk = guard.take_pending();
-        if chunk.is_empty() {
-            Vec::new()
-        } else {
-            vec![chunk]
-        }
-    }
-
-    /// [`RecorderHandle::acknowledged_samples`].
-    pub fn acknowledged_samples(&self) -> u64 {
-        self.shared.durable_ack.load(Ordering::Acquire)
-    }
-}
-
-/// A read-only view of a live take from another thread (#220: the runtime
-/// host serves a take's audio and health to its app over IPC while the
-/// capture actor owns the handle). Unlike [`CaptureTap`] it never moves
-/// the handout watermark: [`Self::samples_from`] copies, so the handle's
-/// `stop` still returns the whole take.
-#[derive(Clone)]
-pub struct CaptureMonitor {
-    shared: Arc<Shared>,
-    sample_rate: u32,
-    started_at: Instant,
-    route: Option<InputRoute>,
-}
-
-impl CaptureMonitor {
-    /// The take's samples from index `from` on (capture order, the same
-    /// indices `stop` would return them at), at most `max` of them.
-    /// Samples a [`CaptureTap`] or [`RecorderHandle::drain_chunks`] already
-    /// handed out are still readable: the consumer keeps the whole take.
-    pub fn samples_from(&self, from: usize, max: usize) -> Vec<f32> {
-        let mut guard = self.shared.lock_consumer();
-        self.shared.drain_ring(&mut guard);
-        let start = from.min(guard.samples.len());
-        let end = start.saturating_add(max).min(guard.samples.len());
-        guard.samples[start..end].to_vec()
-    }
-
-    /// How many samples the take holds so far (the bound for
-    /// [`Self::samples_from`]).
-    pub fn sample_count(&self) -> usize {
-        let mut guard = self.shared.lock_consumer();
-        self.shared.drain_ring(&mut guard);
-        guard.samples.len()
-    }
-
-    /// [`RecorderHandle::sample_rate`].
-    pub fn sample_rate(&self) -> u32 {
-        self.sample_rate
-    }
-
-    /// [`RecorderHandle::input_route`].
-    pub fn input_route(&self) -> Option<&InputRoute> {
-        self.route.as_ref()
-    }
-
-    /// [`RecorderHandle::elapsed`].
-    pub fn elapsed(&self) -> Duration {
-        self.started_at.elapsed()
-    }
-
-    /// [`RecorderHandle::captured_sample_count`].
-    pub fn captured_sample_count(&self) -> u64 {
-        self.shared.written_seq.load(Ordering::Acquire)
-    }
-
-    /// [`RecorderHandle::acknowledged_samples`].
-    pub fn acknowledged_samples(&self) -> u64 {
-        self.shared.durable_ack.load(Ordering::Acquire)
-    }
-
-    /// [`RecorderHandle::source_clip_ratio`].
-    pub fn source_clip_ratio(&self) -> f64 {
-        self.shared.clip.ratio()
-    }
-
-    /// [`RecorderHandle::input_stalled_for`].
-    pub fn input_stalled_for(&self) -> Option<Duration> {
-        let mut guard = self.shared.lock_consumer();
-        self.shared.drain_ring(&mut guard);
-        guard.last_advance.map(|at| at.elapsed())
-    }
-
-    /// [`RecorderHandle::capture_fault`].
-    pub fn capture_fault(&self) -> Option<RecorderFault> {
-        let guard = self.shared.lock_consumer();
-        guard
-            .stream_error
-            .clone()
-            .map(RecorderFault::Device)
-            .or_else(|| guard.journal_fault.clone().map(RecorderFault::Journal))
-    }
-
-    /// [`RecorderHandle::disk_reading`].
-    pub fn disk_reading(&self) -> Option<DiskReading> {
-        disk_reading_of(&self.shared)
-    }
-
-    /// [`RecorderHandle::disk_probe_failing`].
-    pub fn disk_probe_failing(&self) -> bool {
-        self.shared.disk_level.load(Ordering::Acquire) == DISK_PROBE_FAILING
-    }
-}
-
-fn disk_reading_of(shared: &Shared) -> Option<DiskReading> {
-    let level = match shared.disk_level.load(Ordering::Acquire) {
-        DISK_OK => DiskLevel::Ok,
-        DISK_LOW => DiskLevel::Low,
-        DISK_CRITICAL => DiskLevel::Critical,
-        _ => return None,
-    };
-    Some(DiskReading {
-        available: shared.disk_available.load(Ordering::Relaxed),
-        level,
-    })
-}
-
-/// Live microphone capture handle returned by [`start_recording`].
+/// Live microphone capture handle returned by [`start_capture`].
 pub struct RecorderHandle {
     shared: Arc<Shared>,
     stream: Option<cpal::Stream>,
@@ -1162,93 +1013,23 @@ impl RecorderHandle {
         self.route.as_ref()
     }
 
-    /// How long the input has delivered no new samples; `None` until the
-    /// first sample arrives. A healthy device delivers every few
-    /// milliseconds, so seconds here mean the input is dead even though no
-    /// error was reported (some backends just stop calling back on unplug).
-    pub fn input_stalled_for(&self) -> Option<Duration> {
-        let mut guard = self.shared.lock_consumer();
-        self.shared.drain_ring(&mut guard);
-        guard.last_advance.map(|at| at.elapsed())
-    }
-
     /// Actual capture rate of the device (16 kHz when it was available
     /// natively, otherwise the device default).
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
     }
 
-    /// Fraction of raw (pre-attenuation) samples at full scale for this
-    /// capture so far — evidence about the microphone source rather than
-    /// the attenuated copy `stop` returns. Read before calling `stop`,
-    /// which consumes the handle. Lock-free (R01).
-    pub fn source_clip_ratio(&self) -> f64 {
-        self.shared.clip.ratio()
-    }
-
-    /// Wall-clock time since `start_recording`, like
-    /// `performance.now() - startedAt` in the TS hook.
+    /// Wall-clock time since capture started.
     pub fn elapsed(&self) -> Duration {
         self.started_at.elapsed()
     }
 
-    /// Total samples the audio callback has pushed (the sequence frontier).
-    /// Groundwork for §3's acknowledged-sample reporting.
-    pub fn captured_sample_count(&self) -> u64 {
-        self.shared.written_seq.load(Ordering::Acquire)
-    }
-
-    /// Samples covered by the last fsynced journal boundary — the honest
-    /// acknowledged count for §3's `capture.progress{ackSamples}` (I1
-    /// phase 2). This is what survives a process kill right now; it is
-    /// always ≤ [`Self::captured_sample_count`] and advances only after a
-    /// boundary record's fsync returned, never on the write alone. Without
-    /// a journal (or after a journal fault) nothing is durable, so it
-    /// stays at the last fsynced value — 0 if there never was one.
+    /// Samples covered by the last fsynced journal boundary.
     pub fn acknowledged_samples(&self) -> u64 {
         self.shared.durable_ack.load(Ordering::Acquire)
     }
 
-    /// The latest free-space reading for the journal's disk (#342), when
-    /// the take runs with a [`DiskWatch`] and a journal; `None` before the
-    /// first probe answered and while the probe fails
-    /// ([`Self::disk_probe_failing`]).
-    pub fn disk_reading(&self) -> Option<DiskReading> {
-        disk_reading_of(&self.shared)
-    }
-
-    /// Whether the latest free-space probe failed (#342): the disk is not
-    /// being watched right now, so no earlier reading can be trusted. A
-    /// journal write that hits a full disk still reads as critical.
-    pub fn disk_probe_failing(&self) -> bool {
-        self.shared.disk_level.load(Ordering::Acquire) == DISK_PROBE_FAILING
-    }
-
-    /// Gap spans where ring overflow dropped samples, in capture order.
-    /// Empty means the take is a continuous stream; any entry means the
-    /// output joins surviving audio across a flagged hole (G01: gaps are
-    /// surfaced, never silently repaired).
-    pub fn gaps(&self) -> Vec<CaptureGap> {
-        let mut guard = self.shared.lock_consumer();
-        self.shared.drain_ring(&mut guard);
-        guard.gaps.clone()
-    }
-
-    /// The first capture-path error, if any (E01/G01 + I1 phase 2
-    /// storage-fault honesty): the device-side error posted by the CPAL
-    /// error callback wins; otherwise the first journal write/fsync
-    /// failure is reported. The UI can stop pretending capture is durable
-    /// (or live) once this is set.
-    pub fn capture_error(&self) -> Option<String> {
-        Some(self.capture_fault()?.to_string())
-    }
-
-    /// [`Self::capture_error`] with the fault's origin attached: `Device`
-    /// for the stream error, `Journal` for the journal fault. Callers that
-    /// need to decide whether the take survives (the runtime's capture
-    /// actor) must classify on this variant, not on message text — the
-    /// strings are device/journal library messages and carry no reliable
-    /// marker (issue #216).
+    /// The first capture-path fault with its origin (`Device` or `Journal`).
     pub fn capture_fault(&self) -> Option<RecorderFault> {
         let guard = self.shared.lock_consumer();
         guard
@@ -1260,43 +1041,19 @@ impl RecorderHandle {
 
     /// Drains the mono f32 samples accumulated since the last call, in
     /// order, as one consolidated chunk.
-    ///
-    /// The simplest UI wiring is to never call this while recording and take
-    /// the whole recording from `stop` (exactly like `useRecorder.ts`, which
-    /// only reads `chunksRef` at stop). If you do drain per frame, you own
-    /// the drained samples: `stop` returns only what is still pending — an
-    /// empty `Ok`, never [`RecorderError::Empty`], because the take was
-    /// captured; it is just already in your hands.
     pub fn drain_chunks(&self) -> Vec<Vec<f32>> {
-        self.tap().drain_chunks()
-    }
-
-    /// A handle for draining this take from another thread (the handle
-    /// itself owns the device stream and stays where it was opened). It
-    /// shares the one handout watermark with [`Self::drain_chunks`] and
-    /// [`Self::stop`], so whatever the tap drained is exactly what `stop`
-    /// no longer returns. Stop draining through the tap before calling
-    /// `stop`.
-    pub fn tap(&self) -> CaptureTap {
-        CaptureTap {
-            shared: Arc::clone(&self.shared),
-        }
-    }
-
-    /// A read-only view of this take for another thread (#220).
-    pub fn monitor(&self) -> CaptureMonitor {
-        CaptureMonitor {
-            shared: Arc::clone(&self.shared),
-            sample_rate: self.sample_rate,
-            started_at: self.started_at,
-            route: self.route.clone(),
+        let mut guard = self.shared.lock_consumer();
+        self.shared.drain_ring(&mut guard);
+        let chunk = guard.take_pending();
+        if chunk.is_empty() {
+            Vec::new()
+        } else {
+            vec![chunk]
         }
     }
 
     /// Last `n` captured samples (fewer until the take fills), for live
-    /// level metering. Non-destructive. Drains the ring
-    /// first, so the window is fresh even if the writer task has not ticked
-    /// yet.
+    /// level metering. Non-destructive.
     pub fn latest_window(&self, n: usize) -> Vec<f32> {
         let mut guard = self.shared.lock_consumer();
         self.shared.drain_ring(&mut guard);
@@ -1470,37 +1227,10 @@ impl RecorderHandle {
     }
 }
 
-/// Opens the default input device and starts a mono capture stream, with
-/// no durable journal (tests, probes). The production path is
-/// [`start_recording_with_journal`].
-pub fn start_recording() -> Result<RecorderHandle, RecorderError> {
-    start_capture(CaptureRequest::default()).map_err(RecorderError::from)
-}
-
-/// [`start_recording`] with the per-take durable journal (I1 phase 2):
-/// converted mono samples are mirrored to
-/// `journals_dir/<journal-id>.sj` with fsynced boundaries on the §3
-/// cadence; only boundary-covered samples are acknowledged. A journal that
-/// cannot even be created (missing permissions, full disk) does not fail
-/// the capture — it degrades honestly: recording proceeds in memory, the
-/// fault lands in the capture-error slot, and
-/// [`RecorderHandle::acknowledged_samples`] stays 0.
-pub fn start_recording_with_journal(
-    journals_dir: &Path,
-) -> Result<RecorderHandle, RecorderError> {
-    start_capture(CaptureRequest {
-        journals_dir: Some(journals_dir),
-        preferred_device: None,
-        disk_watch: None,
-    })
-    .map_err(RecorderError::from)
-}
-
 /// What a capture opens.
 #[derive(Clone, Debug, Default)]
 pub struct CaptureRequest<'a> {
-    /// Journal the take here (see [`start_recording_with_journal`]);
-    /// `None` captures in memory only.
+    /// Journal the take here; `None` captures in memory only.
     pub journals_dir: Option<&'a Path>,
     /// The preferred input device by name; `None` follows the system
     /// default. A preferred device that is not connected — or a device
@@ -1508,8 +1238,7 @@ pub struct CaptureRequest<'a> {
     /// [`RecorderHandle::input_route`]; the preference is never rewritten
     /// here.
     pub preferred_device: Option<&'a str>,
-    /// Watch the journal disk's free space during the take (#342; see
-    /// [`RecorderHandle::disk_reading`]). Only meaningful with a journal.
+    /// Watch the journal disk's free space during the take (#342). Only meaningful with a journal.
     pub disk_watch: Option<DiskWatch>,
 }
 
@@ -1849,61 +1578,43 @@ mod tests {
     }
 
     #[test]
-    fn downmix_averages_multichannel_frames() {
-        assert_eq!(
-            downmix_to_mono(&[1.0, 1.0, 1.0, -1.0, -1.0, -1.0], 3),
-            vec![1.0, -1.0]
-        );
-    }
-
-    #[test]
-    fn downmix_drops_trailing_partial_frame() {
+    fn downmix_attenuator_and_channel_validation_basics() {
+        assert_eq!(downmix_to_mono(&[1.0, 1.0, 1.0, -1.0, -1.0, -1.0], 3), vec![1.0, -1.0]);
         assert_eq!(downmix_to_mono(&[0.1, 0.9, 0.5], 2), vec![0.5]);
-    }
 
-    #[test]
-    fn attenuator_passes_quiet_input_bit_exact() {
         let mut att = Attenuator::default();
         let quiet: Vec<f32> = (0..2_000).map(|i| 0.05 * (i as f32 * 0.03).sin()).collect();
         let mut processed = quiet.clone();
         att.process(&mut processed);
         assert_eq!(processed, quiet);
+
+        let err = reject_zero_channels("Mic", 0).unwrap_err();
+        assert!(err.to_string().to_lowercase().contains("zero-channel"), "{err}");
+        for channels in 1..=8u16 {
+            assert!(reject_zero_channels("Mic", channels).is_ok());
+        }
     }
 
     #[test]
-    fn ring_overwrites_oldest_and_flags_the_gap() {
+    fn ring_overflow_flags_gaps_at_start_and_mid_capture() {
+        // Initial overflow: 1 324 pushed into 1 024 ring drops [0, 300).
         let shared = test_shared(1_024);
         let mut callback = CallbackState::new(1);
-        // Quiet ramp (peak 0.13) passes the attenuator bit-exact, so the
-        // drained values are comparable by equality.
         let data: Vec<f32> = (0..1_324u32).map(|i| i as f32 * 0.0001).collect();
         for block in data.chunks(128) {
             callback.process(block, &shared);
         }
         assert_eq!(shared.written_seq.load(Ordering::Acquire), 1_324);
-
         let mut state = ConsumerState::default();
         shared.drain_ring(&mut state);
-        assert_eq!(
-            state.gaps,
-            vec![CaptureGap {
-                start_sample: 0,
-                end_sample: 300
-            }],
-            "the first 300 samples were overwritten before the drain"
-        );
+        assert_eq!(state.gaps, vec![CaptureGap { start_sample: 0, end_sample: 300 }]);
         assert_eq!(state.gaps[0].missing_samples(), 300);
-        assert_eq!(state.samples.len(), 1_024, "the ring bounds memory");
-        assert_eq!(&state.samples, &data[300..], "the newest samples survive");
-    }
+        assert_eq!(&state.samples, &data[300..]);
 
-    #[test]
-    fn gap_detected_mid_capture_on_discontinuity() {
+        // Mid-capture stall: first 500 drained cleanly, then 2 000 arrive and lap the ring.
         let shared = test_shared(1_024);
         let mut callback = CallbackState::new(1);
         let data: Vec<f32> = (0..2_500u32).map(|i| i as f32 * 0.0001).collect();
-
-        // The consumer keeps up for the first 500 samples…
         for block in data[..500].chunks(125) {
             callback.process(block, &shared);
         }
@@ -1911,25 +1622,13 @@ mod tests {
         shared.drain_ring(&mut state);
         assert_eq!(state.samples.len(), 500);
         assert!(state.gaps.is_empty());
-
-        // …then stalls while 2 000 more arrive: the ring (1 024) laps, and
-        // the survivor set starts at index 2 500 - 1 024 = 1 476.
         for block in data[500..].chunks(125) {
             callback.process(block, &shared);
         }
         shared.drain_ring(&mut state);
-        assert_eq!(
-            state.gaps,
-            vec![CaptureGap {
-                start_sample: 500,
-                end_sample: 1_476
-            }]
-        );
+        assert_eq!(state.gaps, vec![CaptureGap { start_sample: 500, end_sample: 1_476 }]);
         assert_eq!(state.gaps[0].missing_samples(), 976);
-        // The join is flagged, and the surviving samples are exactly the
-        // newest 1 024 — never a silent blend of straddling data.
         assert_eq!(&state.samples[500..], &data[1_476..]);
-        assert_eq!(state.samples.len(), 500 + 1_024);
     }
 
     #[test]
@@ -1975,8 +1674,8 @@ mod tests {
             drained >= 5_120,
             "writer should have ticked at least once, read_pos {drained}"
         );
-        assert_eq!(handle.captured_sample_count(), 5_120);
-        assert!(handle.gaps().is_empty(), "no overflow happened");
+        assert_eq!(shared.written_seq.load(Ordering::Acquire), 5_120);
+        assert!(shared.lock_consumer().gaps.is_empty(), "no overflow happened");
 
         let take = handle.stop().expect("clean stop");
         assert_eq!(take.audio.sample_rate, 16_000);
@@ -2060,7 +1759,7 @@ mod tests {
                 }
             }
         }
-        assert!(handle.gaps().is_empty(), "no overflow: no gaps fabricated");
+        assert!(shared.lock_consumer().gaps.is_empty(), "no overflow: no gaps fabricated");
         let take = handle.stop().expect("stop after incremental drains");
         collected.extend_from_slice(&take.audio.samples);
         assert_eq!(collected.len(), 1_000, "exact sample count");
@@ -2068,36 +1767,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tap_drains_from_another_thread_and_stop_returns_the_rest() {
-        // #357: the live stream drains through a tap on its own thread
-        // while the handle stays on the UI thread. Both share the one
-        // handout watermark, so the tap's chunks and stop's pending span
-        // reassemble the take.
-        let shared = test_shared(4_096);
-        let mut callback = CallbackState::new(1);
-        let handle = test_handle(Arc::clone(&shared), 16_000);
-        let data: Vec<f32> = (0..600u32).map(|i| i as f32 * 0.0001).collect();
-        for block in data[..400].chunks(100) {
-            callback.process(block, &shared);
-        }
-        let tap = handle.tap();
-        let drained = std::thread::spawn(move || tap.drain_chunks().concat())
-            .join()
-            .expect("tap thread");
-        assert_eq!(drained, data[..400]);
-        for block in data[400..].chunks(100) {
-            callback.process(block, &shared);
-        }
-        let take = handle.stop().expect("stop after a tap drain");
-        assert_eq!(take.audio.samples, data[400..]);
-    }
-
-    #[test]
     fn writer_panic_is_surfaced_and_samples_still_returned() {
-        // The writer dying must not be swallowed: the join failure lands in
-        // the first-error-wins capture-error slot while the take that made
-        // it into the ring is still returned (stop's final drain recovers
-        // what the dead writer left behind).
         let shared = test_shared(4_096);
         let mut callback = CallbackState::new(1);
         let expected: Vec<f32> = (0..500u32).map(|i| i as f32 * 0.0001).collect();
@@ -2132,20 +1802,6 @@ mod tests {
     }
 
     #[test]
-    fn zero_channel_configs_are_rejected_not_treated_as_mono() {
-        // A device config with no channels must fail stream-open loudly…
-        let err = reject_zero_channels("Mic", 0).unwrap_err();
-        assert!(
-            err.to_string().to_lowercase().contains("zero-channel"),
-            "{err}"
-        );
-        // …while every real channel count opens as before.
-        for channels in 1..=8u16 {
-            assert!(reject_zero_channels("Mic", channels).is_ok());
-        }
-    }
-
-    #[test]
     fn journaled_capture_advances_ack_only_across_fsynced_boundaries() {
         // Ack semantics through the real writer task with a fault-injecting
         // sink: acknowledged ≤ written always; it advances after a
@@ -2172,28 +1828,17 @@ mod tests {
         let acknowledged =
             wait_until(|| handle.acknowledged_samples(), |acked| *acked == 20_000);
         assert_eq!(acknowledged, 20_000, "boundary fsync published the ack");
-        assert!(acknowledged <= handle.captured_sample_count());
+        assert!(acknowledged <= shared.written_seq.load(Ordering::Acquire));
 
-        // The disk starts failing. Capture keeps producing; the journal
-        // drops; acknowledgment must freeze at the last good boundary.
-        // Wait for the writer to have actually ticked against the faulted
-        // sink (the fault surfaces through the capture-error slot) instead
-        // of sleeping "past the time cadence" (#217): once the append
-        // fails, the writer drops the journal, and `durable_ack` is only
-        // ever stored after a successful fsync — so the frozen value holds
-        // on every later tick too, no matter how many cadence windows pass.
         fail.store(true, Ordering::Release);
         let more: Vec<f32> = (20_000u32..28_000).map(|i| i as f32 * 0.00001).collect();
         for block in more.chunks(128) {
             callback.process(block, &shared);
         }
-        let fault = wait_until(|| handle.capture_error(), |fault| fault.is_some())
-            .unwrap_or_else(|| panic!("the storage fault must surface through the capture-error slot"));
-        assert!(
-            handle.captured_sample_count() == 28_000,
-            "capture is still live: {}",
-            handle.captured_sample_count()
-        );
+        let fault = wait_until(|| handle.capture_fault(), |fault| fault.is_some())
+            .unwrap_or_else(|| panic!("the storage fault must surface through capture_fault"))
+            .to_string();
+        assert_eq!(shared.written_seq.load(Ordering::Acquire), 28_000);
         assert_eq!(
             handle.acknowledged_samples(),
             20_000,

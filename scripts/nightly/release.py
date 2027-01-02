@@ -13,7 +13,6 @@ ASSETS = {
     "starling-desktop-windows-x64.zip",
     "starling-desktop-macos-arm64.zip",
     "starling-mobile-arm64.apk",
-    "starling-ios-simulator.zip",
 }
 TAG = re.compile(r"nightly-\d{4}-\d{2}-\d{2}-\d+-\d+")
 
@@ -60,7 +59,6 @@ def notes(sha, previous):
 
 - **Desktop** — Extract and open Starling. The Electron UI starts the bundled Rust daemon with the recording pill. The `starling` CLI is next to `starlingd` under resources (Contents/Resources on macOS). These builds are not notarized.
 - **Android** — Install the signed arm64 APK as Starling Experimental. It uses the on-device Rust engine.
-- **iOS** — Unsigned Simulator app only. A device IPA requires Apple signing and provisioning.
 
 ## Changes
 

@@ -42,19 +42,17 @@ options, and verification commands.
 
 [Nightly releases](https://github.com/sims1253/starling/releases?q=nightly&expanded=true)
 publish portable desktop archives (Linux x64, Windows x64, macOS arm64 — each
-bundling the Electron UI, `starlingd`, the floating pill, and `starling` CLI),
-the signed arm64 Android APK, and an unsigned iOS Simulator app whenever
-`master` changes. Read the [nightly install guide](docs/experimental-releases.md)
-for downloads and setup steps.
+bundling the Electron UI, `starlingd`, the floating pill, and `starling` CLI)
+and the signed arm64 Android APK whenever `master` changes. Read the
+[nightly install guide](docs/experimental-releases.md) for downloads and setup
+steps.
 
-## Android and iOS
+## Android
 
 - **Android** ([`apps/mobile/`](apps/mobile/README.md)): native Kotlin recorder,
   voice keyboard, and system speech recognizer backed by the pure-Rust
   `libstarling_jni.so` engine and Cohere Transcribe 2.0-nano. Audio stays on
   the phone.
-- **iOS** ([`apps/ios/`](apps/ios/README.md)): standalone SwiftUI recorder that
-  connects to an OpenAI-compatible transcription endpoint over HTTP/WebSocket.
 
 ## Workspace
 
@@ -65,12 +63,11 @@ for downloads and setup steps.
 | On-demand Electron + Effect desktop UI | [`apps/desktop/`](apps/desktop/) |
 | Resident daemon (`starlingd`), floating pill, and desktop Rust core crates | [`apps/desktop-gpui/`](apps/desktop-gpui/README.md) |
 | Android recorder and voice keyboard | [`apps/mobile/`](apps/mobile/) |
-| iOS recorder | [`apps/ios/`](apps/ios/) |
-| Shared IPC, HTTP, and behavior contracts | [`packages/contracts/`](packages/contracts/) |
+| Shared IPC and behavior contracts | [`packages/contracts/`](packages/contracts/) |
 | Conversion, licensing, and nightly release scripts | [`scripts/`](scripts/) · [`tests/`](tests/) |
 
 ## Documentation
 
 [Architecture and platform status](docs/monorepo.md) · [Models](docs/models.md) ·
-[API](docs/api.md) · [Nightly builds](docs/experimental-releases.md) ·
+[Nightly builds](docs/experimental-releases.md) ·
 [Dependency policy](docs/dependency-policy.md) · [Glossary](GLOSSARY.md)

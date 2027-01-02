@@ -9,9 +9,6 @@ use starling_insertion::paste::MemoryClipboard;
 use starling_insertion::testing::{FakeBackend, FakeTarget};
 use starling_insertion::Inserter;
 use starling_pill::PillThemeMode;
-use starling_processing::contract::{Failure, FailureReason, Locality, ProviderDecl, ProviderKind, TransformKind, TransformRequest};
-use starling_processing::providers::Provider;
-use starling_processing::CancelToken as ProcessingCancelToken;
 use starling_resident::capture::ReplayCaptureFactory;
 use starling_resident::cleanup::CleanupConfig;
 use starling_resident::engine_worker::{AsrLoader, LoadedAsr};
@@ -93,52 +90,6 @@ impl AsrLoader for StubLoader {
             backend_kind: BackendKind::CpuSimd,
             device_name: "cpu-simd (stub)".to_string(),
         })
-    }
-}
-
-struct TimeoutEnhancedProvider {
-    decl: ProviderDecl,
-}
-
-impl TimeoutEnhancedProvider {
-    fn new() -> Self {
-        Self {
-            decl: ProviderDecl {
-                schema_version: 1,
-                id: "timeout-enhancer".into(),
-                route: "local-test".into(),
-                kind: ProviderKind::OpenaiCompatible,
-                locality: Locality::Local,
-                transform_kinds: vec![TransformKind::Clean],
-                languages: vec!["en".into()],
-                instructions: false,
-                context_fields: Vec::new(),
-                model: "test".into(),
-                artifact: None,
-                max_input_chars: 16_000,
-            },
-        }
-    }
-}
-
-impl Provider for TimeoutEnhancedProvider {
-    fn declaration(&self) -> &ProviderDecl {
-        &self.decl
-    }
-    fn run(
-        &self,
-        _request: &TransformRequest,
-        _on_delta: &mut dyn FnMut(&str),
-        cancel: &ProcessingCancelToken,
-    ) -> Result<String, Failure> {
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(2) {
-            if cancel.is_cancelled() {
-                return Err(Failure::new(FailureReason::Cancelled, false, "cancelled"));
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        Ok("SHOULD NOT APPEAR".into())
     }
 }
 
@@ -341,7 +292,7 @@ fn end_to_end_live_wav_silero_vad_engine_cleanup_flac_delivery_and_reprocess() {
     std::fs::write(&big_path, b"GGUF").unwrap();
 
     let wav_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../dictation/assets/librispeech-2086-149220-0033.wav");
+        .join("../../../../tests/fixtures/2086-149220-0033.wav");
     let capture_factory = Arc::new(ReplayCaptureFactory::from_wav_file(&wav_path).unwrap());
 
     let fake_backend = Arc::new(FakeBackend::new());
@@ -374,11 +325,7 @@ fn end_to_end_live_wav_silero_vad_engine_cleanup_flac_delivery_and_reprocess() {
         enable_tray: false,
         mode: Some(DictationMode::Direct),
         idle_evict_after: Duration::from_secs(60),
-        cleanup: CleanupConfig {
-            enhanced_provider: Some(Arc::new(TimeoutEnhancedProvider::new())),
-            enhanced_timeout: Duration::from_millis(60),
-            ..Default::default()
-        },
+        cleanup: CleanupConfig::default(),
         capture_factory: Some(capture_factory),
         asr_loader: Some(loader),
         inserter: Some(inserter),
@@ -456,8 +403,8 @@ fn end_to_end_live_wav_silero_vad_engine_cleanup_flac_delivery_and_reprocess() {
                     ..
                 } => {
                     assert!(staged_target.is_none());
-                    assert_eq!(tier_used, CleanupTier::Polish, "timed-out Enhanced must fall back to Polish");
-                    assert!(fallback_reason.as_deref().unwrap_or("").contains("timed out"));
+                    assert_eq!(tier_used, CleanupTier::Polish, "Enhanced without provider must fall back to Polish");
+                    assert!(fallback_reason.is_some());
                     assert!(raw_text.contains("cube cl"));
                     assert!(text.contains("CubeCL"), "dictionary replacement must apply: {text}");
                     capture_id = cid;

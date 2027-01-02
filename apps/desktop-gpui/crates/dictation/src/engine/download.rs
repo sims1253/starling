@@ -87,33 +87,6 @@ pub fn write_marker(marker_path: &Path, sha256_hex: &str) -> std::io::Result<()>
     fs::write(marker_path, sha256_hex)
 }
 
-/// Verifies a user-placed file (`NeedsVerification`): hash it, and on
-/// success write the marker. On mismatch the file is NEVER deleted — it
-/// is the user's; the error says it does not match.
-pub fn verify_placed_file(models_dir: &Path, entry: &CatalogEntry) -> Result<(), String> {
-    let files = model_files(models_dir, entry);
-    // Size first: it is cheap, and a wrong-size file would otherwise be
-    // reported as a checksum mismatch.
-    let meta = fs::metadata(&files.final_path)
-        .map_err(|error| format!("cannot stat {}: {error}", files.final_path.display()))?;
-    if meta.len() != entry.size_bytes {
-        return Err(wrong_size_message(&files.final_path, meta.len(), entry));
-    }
-    let digest = crate::engine::sha256_file(&files.final_path)
-        .map_err(|error| format!("cannot read {}: {error}", files.final_path.display()))?;
-    if !digest.eq_ignore_ascii_case(&entry.sha256) {
-        return Err(format!(
-            "the file {} does not match the expected checksum for {}; \
-             it was not changed — replace it or delete it and download again",
-            files.final_path.display(),
-            entry.id
-        ));
-    }
-    write_marker(&files.marker_path, &entry.sha256)
-        .map_err(|error| format!("cannot write the verification marker: {error}"))?;
-    Ok(())
-}
-
 fn wrong_size_message(path: &Path, size: u64, entry: &CatalogEntry) -> String {
     format!(
         "the file {} has {size} bytes, but the catalog expects {}; \
@@ -545,14 +518,9 @@ mod tests {
         let mut hasher = Sha256::new();
         hasher.update(bytes);
         CatalogEntry::new(
-            "test-model",
-            "Test model",
-            "parakeet",
             url,
             bytes.len() as u64,
             &crate::engine::to_hex(&hasher.finalize()),
-            false,
-            "test",
         )
     }
 

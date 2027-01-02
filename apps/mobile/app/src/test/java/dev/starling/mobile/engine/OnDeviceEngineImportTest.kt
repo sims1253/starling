@@ -83,13 +83,8 @@ class OnDeviceEngineImportTest {
             ByteArray(count).also { input.readFully(it) }
         }
 
-    private fun parakeetPayload() = ggufBytes(
+    private fun cohere2Payload() = ggufBytes(
         "general.architecture" to "cohere2",
-    )
-
-    private fun unsupportedParakeetPayload() = ggufBytes(
-        "general.architecture" to "parakeet",
-        "parakeet.preprocessor.normalize" to "per_feature",
     )
 
     private fun llamaPayload() = ggufBytes(
@@ -98,103 +93,62 @@ class OnDeviceEngineImportTest {
         "llama.context_length" to "4096",
     )
 
-    @Test
-    fun unrelatedGgufIsRejectedBeforeReplacingTheActiveModel() {
-        val directory = tempDir()
+    private fun withTempDir(block: (File) -> Unit) {
+        val dir = tempDir()
         try {
-            val engine = OnDeviceEngine(directory)
-            val parakeet = sparseModelFile(directory, "parakeet.gguf.source", parakeetPayload())
-            val llama = sparseModelFile(directory, "llama.gguf.source", llamaPayload())
-            engine.importModel(parakeet.inputStream()).let {
-                assertTrue("seed import must succeed: $it", it is OnDeviceEngine.ImportResult.Imported)
-            }
-            val before = prefix(File(directory, "parakeet.gguf"), 256).copyOfRange(0, 64)
-            val beforeLength = File(directory, "parakeet.gguf").length()
-
-            val result = engine.importModel(llama.inputStream())
-
-            assertTrue("unrelated GGUF must be rejected: $result", result is OnDeviceEngine.ImportResult.Rejected)
-            val model = File(directory, "parakeet.gguf")
-            assertTrue("the previous model must remain", model.isFile)
-            assertEquals("the previous model must be untouched", beforeLength, model.length())
-            assertTrue("the previous model bytes must be unchanged", before.contentEquals(prefix(model, 64)))
+            block(dir)
         } finally {
-            directory.deleteRecursively()
+            dir.deleteRecursively()
         }
     }
 
     @Test
-    fun truncatedGgufMetadataIsRejected() {
-        val directory = tempDir()
-        try {
-            val engine = OnDeviceEngine(directory)
-            val truncated = sparseModelFile(
-                directory,
-                "truncated.gguf",
-                truncatedGgufBytes(claimedKv = 3, presentKv = listOf("general.architecture" to "parakeet")),
-            )
+    fun unrelatedGgufIsRejectedBeforeReplacingTheActiveModel() = withTempDir { directory ->
+        val engine = OnDeviceEngine(directory)
+        val seed = sparseModelFile(directory, "seed.gguf.source", cohere2Payload())
+        val llama = sparseModelFile(directory, "llama.gguf.source", llamaPayload())
+        assertTrue(engine.importModel(seed.inputStream()) is OnDeviceEngine.ImportResult.Imported)
+        val before = prefix(File(directory, "parakeet.gguf"), 64)
+        val beforeLength = File(directory, "parakeet.gguf").length()
 
-            val result = engine.importModel(truncated.inputStream())
-
-            val rejected = result as? OnDeviceEngine.ImportResult.Rejected
-                ?: throw AssertionError("truncated metadata must be rejected: $result")
-            assertEquals(OnDeviceEngine.ImportStage.VALIDATE, rejected.stage)
-            assertFalse("no model may be published from a corrupt file", File(directory, "parakeet.gguf").exists())
-        } finally {
-            directory.deleteRecursively()
-        }
+        assertTrue(engine.importModel(llama.inputStream()) is OnDeviceEngine.ImportResult.Rejected)
+        val model = File(directory, "parakeet.gguf")
+        assertTrue(model.isFile)
+        assertEquals(beforeLength, model.length())
+        assertTrue(before.contentEquals(prefix(model, 64)))
     }
 
-    /**
-     * The interrupted-download shape past the metadata: a parakeet-family
-     * GGUF whose tensor records claim a data section the file does not hold.
-     * The engine's own load would refuse it, so the import must refuse it
-     * first — at VALIDATE, before the last usable model is replaced.
-     */
     @Test
-    fun dataSectionTruncationIsRejectedBeforeReplacingTheActiveModel() {
-        val directory = tempDir()
-        try {
-            val engine = OnDeviceEngine(directory)
-            val parakeet = sparseModelFile(directory, "parakeet.gguf.source", parakeetPayload())
-            engine.importModel(parakeet.inputStream())
-            val before = prefix(File(directory, "parakeet.gguf"), 256)
+    fun truncatedGgufMetadataAndDataSectionAreRejectedBeforeReplacingTheActiveModel() = withTempDir { directory ->
+        val engine = OnDeviceEngine(directory)
+        val truncated = sparseModelFile(
+            directory,
+            "truncated.gguf",
+            truncatedGgufBytes(claimedKv = 3, presentKv = listOf("general.architecture" to "cohere2")),
+        )
+        val metaRejected = engine.importModel(truncated.inputStream()) as OnDeviceEngine.ImportResult.Rejected
+        assertEquals(OnDeviceEngine.ImportStage.VALIDATE, metaRejected.stage)
+        assertFalse(File(directory, "parakeet.gguf").exists())
 
-            // One F32 tensor of 50M elements claims a 200 MB data section in
-            // a 50 MB file.
-            val lying = ByteArrayOutputStream()
-            lying.write("GGUF".toByteArray(Charsets.US_ASCII))
-            lying.write(u32(2))
-            lying.write(u64(1)) // one tensor
-            lying.write(u64(1)) // one KV
-            lying.write(u64("general.architecture".length.toLong()))
-            lying.write("general.architecture".toByteArray(Charsets.UTF_8))
-            lying.write(u32(8))
-            lying.write(u64("parakeet".length.toLong()))
-            lying.write("parakeet".toByteArray(Charsets.UTF_8))
-            lying.write(u64("encoder.weight".length.toLong()))
-            lying.write("encoder.weight".toByteArray(Charsets.UTF_8))
-            lying.write(u32(1)) // n_dims
-            lying.write(u64(50_000_000))
-            lying.write(u32(0)) // F32
-            lying.write(u64(0)) // offset
-            val truncated = sparseModelFile(directory, "lying.gguf.source", lying.toByteArray())
+        val seed = sparseModelFile(directory, "seed.gguf.source", cohere2Payload())
+        engine.importModel(seed.inputStream())
+        val before = prefix(File(directory, "parakeet.gguf"), 256)
 
-            val result = engine.importModel(truncated.inputStream())
-
-            val rejected = result as OnDeviceEngine.ImportResult.Rejected
-            assertEquals(OnDeviceEngine.ImportStage.VALIDATE, rejected.stage)
-            val model = File(directory, "parakeet.gguf")
-            assertTrue("the previous model must survive", model.isFile)
-            assertTrue("the previous model must be byte-identical", before.contentEquals(prefix(model, before.size)))
-            assertEquals(
-                "no staging files may remain",
-                emptyList<File>(),
-                directory.listFiles { f -> f.name.endsWith(".importing") }!!.toList(),
-            )
-        } finally {
-            directory.deleteRecursively()
+        // One F32 tensor of 50M elements claims a 200 MB data section in a 50 MB file.
+        val lying = ByteArrayOutputStream().apply {
+            write("GGUF".toByteArray(Charsets.US_ASCII))
+            write(u32(2)); write(u64(1)); write(u64(1))
+            write(stringKv("general.architecture", "cohere2"))
+            write(u64("encoder.weight".length.toLong())); write("encoder.weight".toByteArray(Charsets.UTF_8))
+            write(u32(1)); write(u64(50_000_000)); write(u32(0)); write(u64(0))
         }
+        val dataRejected = engine.importModel(
+            sparseModelFile(directory, "lying.gguf.source", lying.toByteArray()).inputStream(),
+        ) as OnDeviceEngine.ImportResult.Rejected
+        assertEquals(OnDeviceEngine.ImportStage.VALIDATE, dataRejected.stage)
+        val model = File(directory, "parakeet.gguf")
+        assertTrue(model.isFile && before.contentEquals(prefix(model, before.size)))
+        assertEquals(emptyList<File>(), directory.listFiles { f -> f.name.endsWith(".importing") }!!.toList())
     }
 
     @Test
@@ -251,9 +205,9 @@ class OnDeviceEngineImportTest {
         try {
             var current = privateDir
             val engine = OnDeviceEngine({ current }, privateDir)
-            sparseModelFile(privateDir, "a.gguf", parakeetPayload())
-            sparseModelFile(sharedDir, "b.gguf", parakeetPayload())
-            sparseModelFile(sharedDir, "c.gguf", parakeetPayload())
+            sparseModelFile(privateDir, "a.gguf", cohere2Payload())
+            sparseModelFile(sharedDir, "b.gguf", cohere2Payload())
+            sparseModelFile(sharedDir, "c.gguf", cohere2Payload())
             assertEquals(listOf("a.gguf"), engine.installedModels().map { it.name })
 
             current = sharedDir
@@ -276,7 +230,7 @@ class OnDeviceEngineImportTest {
         val sharedDir = tempDir()
         try {
             val engine = OnDeviceEngine({ sharedDir }, privateDir)
-            val payload = parakeetPayload()
+            val payload = cohere2Payload()
             sparseModelFile(privateDir, "mine.gguf", payload)
             // The same download already there (another build fetched it): not copied again.
             sparseModelFile(privateDir, "same.gguf", payload)
@@ -311,14 +265,14 @@ class OnDeviceEngineImportTest {
         try {
             val engine = OnDeviceEngine({ sharedDir }, privateDir)
             // Same name and size, different weights (two builds imported different files).
-            sparseModelFile(privateDir, "model.gguf", parakeetPayload())
-            sparseModelFile(sharedDir, "model.gguf", parakeetPayload() + byteArrayOf(1))
+            sparseModelFile(privateDir, "model.gguf", cohere2Payload())
+            sparseModelFile(sharedDir, "model.gguf", cohere2Payload() + byteArrayOf(1))
             File(privateDir, "active-model").writeText("model.gguf")
 
             assertEquals(OnDeviceEngine.Adoption(moved = 1, remaining = 0), engine.adoptModels(privateDir))
 
             assertEquals(listOf("model-2.gguf", "model.gguf"), engine.installedModels().map { it.name })
-            assertTrue(parakeetPayload().contentEquals(prefix(File(sharedDir, "model-2.gguf"), parakeetPayload().size)))
+            assertTrue(cohere2Payload().contentEquals(prefix(File(sharedDir, "model-2.gguf"), cohere2Payload().size)))
             assertEquals("the moved model stays the active one", "model-2.gguf", engine.activeModelName())
         } finally {
             privateDir.deleteRecursively()
@@ -332,9 +286,9 @@ class OnDeviceEngineImportTest {
         val sharedDir = tempDir()
         try {
             val engine = OnDeviceEngine({ sharedDir }, privateDir)
-            sparseModelFile(privateDir, "left.gguf", parakeetPayload())
-            sparseModelFile(privateDir, "both.gguf", parakeetPayload())
-            sparseModelFile(sharedDir, "both.gguf", parakeetPayload())
+            sparseModelFile(privateDir, "left.gguf", cohere2Payload())
+            sparseModelFile(privateDir, "both.gguf", cohere2Payload())
+            sparseModelFile(sharedDir, "both.gguf", cohere2Payload())
             File(privateDir, "active-model").writeText("left.gguf")
 
             assertEquals(listOf("both.gguf", "left.gguf"), engine.installedModels().map { it.name })
@@ -353,9 +307,9 @@ class OnDeviceEngineImportTest {
         val sharedDir = tempDir()
         try {
             val engine = OnDeviceEngine({ sharedDir }, privateDir)
-            sparseModelFile(privateDir, "model.gguf", parakeetPayload())
-            sparseModelFile(sharedDir, "model.gguf", parakeetPayload() + byteArrayOf(1))
-            sparseModelFile(sharedDir, "other.gguf", parakeetPayload())
+            sparseModelFile(privateDir, "model.gguf", cohere2Payload())
+            sparseModelFile(sharedDir, "model.gguf", cohere2Payload() + byteArrayOf(1))
+            sparseModelFile(sharedDir, "other.gguf", cohere2Payload())
             assertTrue(engine.selectModel("model.gguf"))
 
             assertTrue(engine.deleteModel("model.gguf"))
@@ -374,7 +328,7 @@ class OnDeviceEngineImportTest {
         val directory = tempDir()
         try {
             val engine = OnDeviceEngine(directory)
-            val downloaded = sparseModelFile(directory, "download-0123456789abcdef.local.part", parakeetPayload()).apply {
+            val downloaded = sparseModelFile(directory, "download-0123456789abcdef.local.part", cohere2Payload()).apply {
                 setLastModified(System.currentTimeMillis() - 8L * 24 * 60 * 60 * 1000)
             }
 
@@ -401,7 +355,7 @@ class OnDeviceEngineImportTest {
                 buildA.promoteByMove(staged, target)
             }
             val payload = { pad: Int ->
-                val file = sparseModelFile(tempDir(), "src.gguf", parakeetPayload(), ModelFiles.MIN_MODEL_BYTES + pad)
+                val file = sparseModelFile(tempDir(), "src.gguf", cohere2Payload(), ModelFiles.MIN_MODEL_BYTES + pad)
                 file.inputStream()
             }
             val results = arrayOfNulls<OnDeviceEngine.ImportResult>(2)
@@ -480,7 +434,7 @@ class OnDeviceEngineImportTest {
         val directory = tempDir()
         try {
             val engine = OnDeviceEngine(directory)
-            val parakeet = sparseModelFile(directory, "parakeet.gguf.source", parakeetPayload())
+            val parakeet = sparseModelFile(directory, "parakeet.gguf.source", cohere2Payload())
             engine.importModel(parakeet.inputStream())
             val before = prefix(File(directory, "parakeet.gguf"), 256)
 
@@ -512,7 +466,7 @@ class OnDeviceEngineImportTest {
         val directory = tempDir()
         try {
             val engine = OnDeviceEngine(directory)
-            val parakeet = sparseModelFile(directory, "parakeet.gguf.source", parakeetPayload())
+            val parakeet = sparseModelFile(directory, "parakeet.gguf.source", cohere2Payload())
             engine.importModel(parakeet.inputStream())
             val before = prefix(File(directory, "parakeet.gguf"), 256)
 
@@ -547,7 +501,7 @@ class OnDeviceEngineImportTest {
         val directory = tempDir()
         try {
             val engine = OnDeviceEngine(directory)
-            val parakeet = sparseModelFile(directory, "parakeet.gguf.source", parakeetPayload())
+            val parakeet = sparseModelFile(directory, "parakeet.gguf.source", cohere2Payload())
             engine.importModel(parakeet.inputStream())
             val before = prefix(File(directory, "parakeet.gguf"), 256)
 
@@ -586,7 +540,7 @@ class OnDeviceEngineImportTest {
         val directory = tempDir()
         try {
             val engine = OnDeviceEngine(directory)
-            val first = sparseModelFile(directory, "first.gguf.source", parakeetPayload())
+            val first = sparseModelFile(directory, "first.gguf.source", cohere2Payload())
             val second = sparseModelFile(
                 directory,
                 "second.gguf.source",
@@ -700,7 +654,7 @@ class OnDeviceEngineImportTest {
         val directory = tempDir()
         try {
             val engine = OnDeviceEngine(directory)
-            val parakeet = sparseModelFile(directory, "parakeet.gguf.source", parakeetPayload())
+            val parakeet = sparseModelFile(directory, "parakeet.gguf.source", cohere2Payload())
             engine.importModel(parakeet.inputStream())
             val before = prefix(File(directory, "parakeet.gguf"), 256)
             val replacement = sparseModelFile(
@@ -728,300 +682,116 @@ class OnDeviceEngineImportTest {
     }
 
     @Test
-    fun verifiedDownloadIsAdoptedWithoutACopy() {
-        val directory = tempDir()
-        try {
-            val engine = OnDeviceEngine(directory)
-            val download = sparseModelFile(directory, "download-test.part", parakeetPayload())
-            val size = download.length()
+    fun downloadAdoptionValidatesScopeArchitectureAndCatalogNaming() = withTempDir { directory ->
+        val engine = OnDeviceEngine(directory)
 
-            val result = engine.adoptDownloaded(download)
-
-            assertTrue("a valid download must be imported: $result", result is OnDeviceEngine.ImportResult.Imported)
-            assertTrue(engine.hasModel())
-            assertEquals(size, File(directory, "parakeet.gguf").length())
-            assertFalse("the download file is consumed", download.exists())
-            assertTrue("no staging file may remain", directory.listFiles()!!.none { it.name.endsWith(".importing") })
-        } finally {
-            directory.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun unrelatedDownloadIsRejectedAndDiscarded() {
-        val directory = tempDir()
-        try {
-            val engine = OnDeviceEngine(directory)
-            val download = sparseModelFile(directory, "download-test.part", llamaPayload())
-
-            val result = engine.adoptDownloaded(download)
-
-            assertTrue("an unrelated GGUF must be rejected: $result", result is OnDeviceEngine.ImportResult.Rejected)
+        // Outside the managed directory: refused and left untouched.
+        withTempDir { elsewhere ->
+            val external = sparseModelFile(elsewhere, "download-test.part", cohere2Payload())
+            assertTrue(engine.adoptDownloaded(external) is OnDeviceEngine.ImportResult.Rejected)
             assertFalse(engine.hasModel())
-            assertFalse("a rejected download is discarded", download.exists())
-            assertTrue("no staging file may remain", directory.listFiles()!!.none { it.name.endsWith(".importing") })
-        } finally {
-            directory.deleteRecursively()
+            assertTrue(external.exists())
         }
+
+        // Unrelated architecture: rejected and discarded.
+        val unrelated = sparseModelFile(directory, "bad.part", llamaPayload())
+        assertTrue(engine.adoptDownloaded(unrelated) is OnDeviceEngine.ImportResult.Rejected)
+        assertFalse(unrelated.exists())
+        assertFalse(engine.hasModel())
+
+        // Valid download adopted in place; re-downloading replaces the same catalog name.
+        val catalogName = ModelCatalog.RECOMMENDED_COHERE2_NANO.fileName
+        repeat(2) {
+            val dl = sparseModelFile(directory, "download-test.part", cohere2Payload())
+            val size = dl.length()
+            assertTrue(engine.adoptDownloaded(dl, catalogName) is OnDeviceEngine.ImportResult.Imported)
+            assertEquals(size, File(directory, catalogName).length())
+            assertFalse(dl.exists())
+        }
+        assertEquals(listOf(catalogName), engine.installedModels().map { it.name })
+        assertEquals(catalogName, engine.activeModelName())
+        assertTrue(directory.listFiles()!!.none { it.name.endsWith(".importing") })
     }
 
     @Test
-    fun downloadOutsideTheModelDirectoryIsRefused() {
-        val directory = tempDir()
-        val elsewhere = tempDir()
-        try {
-            val engine = OnDeviceEngine(directory)
-            val download = sparseModelFile(elsewhere, "download-test.part", parakeetPayload())
-
-            val result = engine.adoptDownloaded(download)
-
-            assertTrue(result is OnDeviceEngine.ImportResult.Rejected)
-            assertFalse(engine.hasModel())
-            assertTrue("a file the engine does not own is left alone", download.exists())
-        } finally {
-            directory.deleteRecursively()
-            elsewhere.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun importsKeepTheirNamesAndTheLatestIsActive() {
-        val directory = tempDir()
-        try {
-            val engine = OnDeviceEngine(directory)
-            val source = sparseModelFile(directory, "source.part", parakeetPayload())
-
-            engine.importModel(source.inputStream(), "first.gguf")
-            val result = engine.importModel(source.inputStream(), "second.gguf")
-
-            assertEquals(OnDeviceEngine.ImportResult.Imported(source.length(), "second.gguf", "Cohere Transcribe 2"), result)
-            assertEquals(listOf("first.gguf", "second.gguf"), engine.installedModels().map { it.name })
-            assertEquals("second.gguf", engine.activeModelName())
-        } finally {
-            directory.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun importsBothCohereSizesWithTheirDisplayNames() {
-        val directory = tempDir()
-        try {
-            val engine = OnDeviceEngine(directory)
-            for ((size, label) in listOf(768L to "Cohere Transcribe 2 Nano", 1280L to "Cohere Transcribe 2")) {
-                val bytes = ModelKindTest.gguf(
-                    "general.architecture" to "cohere2",
-                    uints = mapOf("cohere2.enc.hidden_size" to size),
-                )
-                val source = sparseModelFile(directory, "source.part", bytes)
-                val name = "model-$size.gguf"
-                val result = engine.importModel(source.inputStream(), name)
-                assertEquals(OnDeviceEngine.ImportResult.Imported(source.length(), name, label), result)
-                assertEquals(name, engine.activeModelName())
-            }
-        } finally {
-            directory.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun onlyRustSupportedSpeechModelKindsImportAndLegacyOrS1ModelsDoNot() {
-        val directory = tempDir()
-        try {
-            val engine = OnDeviceEngine(directory)
-            val cohere = sparseModelFile(directory, "source.part", ggufBytes("general.architecture" to "cohere2"))
-            assertEquals(
-                OnDeviceEngine.ImportResult.Imported(cohere.length(), "cohere2.gguf", "Cohere Transcribe 2"),
-                engine.importModel(cohere.inputStream(), "cohere2.gguf"),
+    fun onlyCohere2ImportsWithSizeDisplayNamesAndRemovedOrS1ModelsAreRejected() = withTempDir { directory ->
+        val engine = OnDeviceEngine(directory)
+        for ((size, label) in listOf(768L to "Cohere Transcribe 2 Nano", 1280L to "Cohere Transcribe 2")) {
+            val bytes = ModelKindTest.gguf(
+                "general.architecture" to "cohere2",
+                uints = mapOf("cohere2.enc.hidden_size" to size),
             )
-            for ((architecture, label) in listOf(
-                "moss_transcribe" to "MOSS-Transcribe",
-                "ark" to "ARK-ASR",
-                "granite" to "Granite Speech",
-                "qwen3" to "Qwen3-ASR",
-            )) {
-                val source = sparseModelFile(directory, "source.part", ggufBytes("general.architecture" to architecture))
-                val result = engine.importModel(source.inputStream(), "$architecture.gguf")
-                assertEquals(
-                    OnDeviceEngine.ImportResult.Rejected(
-                        "$label is not yet supported by the pure-Rust on-device engine. Import Cohere Transcribe 2 instead.",
-                        OnDeviceEngine.ImportStage.VALIDATE,
-                    ),
-                    result,
-                )
-                assertFalse(File(directory, "$architecture.gguf").exists())
-            }
-            val s1 = sparseModelFile(directory, "source.part", ggufBytes("general.architecture" to "s1"))
-
-            val result = engine.importModel(s1.inputStream(), "s1.gguf")
-
+            val source = sparseModelFile(directory, "source.part", bytes)
+            val name = "model-$size.gguf"
+            assertEquals(
+                OnDeviceEngine.ImportResult.Imported(source.length(), name, label),
+                engine.importModel(source.inputStream(), name),
+            )
+            assertEquals(name, engine.activeModelName())
+        }
+        for (architecture in listOf("parakeet", "moss_transcribe", "ark", "granite", "qwen3")) {
+            val source = sparseModelFile(directory, "source.part", ggufBytes("general.architecture" to architecture))
             assertEquals(
                 OnDeviceEngine.ImportResult.Rejected(
-                    "S1-mini is a text model, not a speech model.",
+                    "This GGUF ($architecture) is not a supported speech model.",
                     OnDeviceEngine.ImportStage.VALIDATE,
                 ),
-                result,
+                engine.importModel(source.inputStream(), "$architecture.gguf"),
             )
-            assertEquals("cohere2.gguf", engine.activeModelName())
-            assertFalse(File(directory, "s1.gguf").exists())
-        } finally {
-            directory.deleteRecursively()
+            assertFalse(File(directory, "$architecture.gguf").exists())
         }
+        val s1 = sparseModelFile(directory, "source.part", ggufBytes("general.architecture" to "s1"))
+        assertEquals(
+            OnDeviceEngine.ImportResult.Rejected(
+                "S1-mini is a text model, not a speech model.",
+                OnDeviceEngine.ImportStage.VALIDATE,
+            ),
+            engine.importModel(s1.inputStream(), "s1.gguf"),
+        )
+        assertEquals("model-1280.gguf", engine.activeModelName())
     }
 
     @Test
-    fun selectionPersistsAcrossEngineInstances() {
-        val directory = tempDir()
-        try {
-            val engine = OnDeviceEngine(directory)
-            val source = sparseModelFile(directory, "source.part", parakeetPayload())
-            engine.importModel(source.inputStream(), "first.gguf")
-            engine.importModel(source.inputStream(), "second.gguf")
+    fun modelSelectionCollisionAvoidanceCatalogProtectionAndDeletion() = withTempDir { directory ->
+        // Without an active marker, alphabetically first installed model is active.
+        sparseModelFile(directory, "b.gguf", cohere2Payload())
+        sparseModelFile(directory, "a.gguf", cohere2Payload())
+        assertEquals("a.gguf", OnDeviceEngine(directory).activeModelName())
+        File(directory, "a.gguf").delete()
+        File(directory, "b.gguf").delete()
 
-            assertTrue(engine.selectModel("first.gguf"))
-            assertFalse("an unknown model cannot be selected", engine.selectModel("missing.gguf"))
+        val engine = OnDeviceEngine(directory)
+        val source = sparseModelFile(directory, "source.part", cohere2Payload())
 
-            assertEquals("first.gguf", OnDeviceEngine(directory).activeModelName())
-        } finally {
-            directory.deleteRecursively()
-        }
-    }
+        // Imports keep names, avoid colliding with existing or catalog names, and persist selection.
+        engine.importModel(source.inputStream(), "model.gguf")
+        val dup = engine.importModel(source.inputStream(), "model.gguf")
+        assertEquals(OnDeviceEngine.ImportResult.Imported(source.length(), "model-2.gguf", "Cohere Transcribe 2"), dup)
+        assertEquals("model-2.gguf", engine.activeModelName())
 
-    @Test
-    fun deletingTheActiveModelFallsBackToARemainingOne() {
-        val directory = tempDir()
-        try {
-            val engine = OnDeviceEngine(directory)
-            val source = sparseModelFile(directory, "source.part", parakeetPayload())
-            engine.importModel(source.inputStream(), "first.gguf")
-            engine.importModel(source.inputStream(), "second.gguf")
+        val catalogName = ModelCatalog.RECOMMENDED_COHERE2_NANO.fileName
+        assertEquals(
+            OnDeviceEngine.ImportResult.Imported(source.length(), "imported-$catalogName", "Cohere Transcribe 2"),
+            engine.importModel(source.inputStream(), catalogName),
+        )
 
-            assertTrue(engine.deleteModel("second.gguf"))
-            assertEquals("first.gguf", engine.activeModelName())
-            assertTrue(engine.deleteModel("first.gguf"))
-            assertFalse(engine.hasModel())
-            assertFalse("only installed models can be deleted", engine.deleteModel("source.part"))
-            assertTrue(File(directory, "source.part").exists())
-        } finally {
-            directory.deleteRecursively()
-        }
-    }
+        assertTrue(engine.selectModel("model.gguf"))
+        assertFalse(engine.selectModel("missing.gguf"))
+        assertEquals("model.gguf", OnDeviceEngine(directory).activeModelName())
 
-    @Test
-    fun withoutAnActiveMarkerTheFirstInstalledModelIsActive() {
-        val directory = tempDir()
-        try {
-            sparseModelFile(directory, "b.gguf", parakeetPayload())
-            sparseModelFile(directory, "a.gguf", parakeetPayload())
+        // Deleting a missing-marker neighbor clears stale marker; deleting active falls back cleanly.
+        assertTrue(engine.selectModel("model.gguf"))
+        File(directory, "model.gguf").delete()
+        assertTrue(engine.deleteModel("imported-$catalogName"))
+        sparseModelFile(directory, "model.gguf", cohere2Payload())
+        assertEquals("model-2.gguf", engine.activeModelName())
 
-            val engine = OnDeviceEngine(directory)
-
-            assertEquals("a.gguf", engine.activeModelName())
-        } finally {
-            directory.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun anImportNeverReplacesAnInstalledModel() {
-        val directory = tempDir()
-        try {
-            val engine = OnDeviceEngine(directory)
-            val source = sparseModelFile(directory, "source.part", parakeetPayload())
-
-            engine.importModel(source.inputStream(), "model.gguf")
-            val second = engine.importModel(source.inputStream(), "model.gguf")
-
-            assertEquals(OnDeviceEngine.ImportResult.Imported(source.length(), "model-2.gguf", "Cohere Transcribe 2"), second)
-            assertEquals(listOf("model-2.gguf", "model.gguf"), engine.installedModels().map { it.name })
-            assertEquals("model-2.gguf", engine.activeModelName())
-        } finally {
-            directory.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun anImportCannotTakeACatalogName() {
-        val directory = tempDir()
-        try {
-            val engine = OnDeviceEngine(directory)
-            val source = sparseModelFile(directory, "source.part", parakeetPayload())
-            val catalogName = ModelCatalog.RECOMMENDED_COHERE2_NANO.fileName
-
-            val result = engine.importModel(source.inputStream(), catalogName)
-
-            assertEquals(OnDeviceEngine.ImportResult.Imported(source.length(), "imported-$catalogName", "Cohere Transcribe 2"), result)
-        } finally {
-            directory.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun deletingDropsAMarkerThatNamesAMissingModel() {
-        val directory = tempDir()
-        try {
-            val engine = OnDeviceEngine(directory)
-            val source = sparseModelFile(directory, "source.part", parakeetPayload())
-            engine.importModel(source.inputStream(), "a.gguf")
-            engine.importModel(source.inputStream(), "b.gguf")
-            engine.importModel(source.inputStream(), "c.gguf")
-            // The marker names c; c vanishes behind the engine's back, so a
-            // is active by fallback.
-            File(directory, "c.gguf").delete()
-
-            assertTrue(engine.deleteModel("b.gguf"))
-            sparseModelFile(directory, "c.gguf", parakeetPayload())
-
-            assertEquals("a stale marker must not activate a new file of that name", "a.gguf", engine.activeModelName())
-        } finally {
-            directory.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun aDownloadReplacesAnEarlierCopyOfItself() {
-        val directory = tempDir()
-        try {
-            val engine = OnDeviceEngine(directory)
-            repeat(2) {
-                val download = sparseModelFile(directory, "download-test.part", parakeetPayload())
-                engine.adoptDownloaded(download, "catalog.gguf")
-            }
-
-            assertEquals(listOf("catalog.gguf"), engine.installedModels().map { it.name })
-        } finally {
-            directory.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun downloadIsInstalledUnderItsCatalogName() {
-        val directory = tempDir()
-        try {
-            val engine = OnDeviceEngine(directory)
-            val download = sparseModelFile(directory, "download-test.part", parakeetPayload())
-
-            engine.adoptDownloaded(download, ModelCatalog.RECOMMENDED_COHERE2_NANO.fileName)
-
-            assertEquals(ModelCatalog.RECOMMENDED_COHERE2_NANO.fileName, engine.activeModelName())
-        } finally {
-            directory.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun unsupportedParakeetGgufIsRejectedBeforePromotion() {
-        val directory = tempDir()
-        try {
-            val engine = OnDeviceEngine(directory)
-            val source = sparseModelFile(directory, "legacy-parakeet.gguf.source", unsupportedParakeetPayload())
-            val result = engine.importModel(source.inputStream(), "legacy-parakeet.gguf")
-            val rejected = result as OnDeviceEngine.ImportResult.Rejected
-            assertEquals(OnDeviceEngine.ImportStage.VALIDATE, rejected.stage)
-            assertTrue(rejected.reason.contains("pure-Rust"))
-            assertFalse(File(directory, "legacy-parakeet.gguf").exists())
-        } finally {
-            directory.deleteRecursively()
-        }
+        assertTrue(engine.deleteModel("model-2.gguf"))
+        assertEquals("model.gguf", engine.activeModelName())
+        assertTrue(engine.deleteModel("model.gguf"))
+        assertFalse(engine.hasModel())
+        assertFalse(engine.deleteModel("source.part"))
+        assertTrue(File(directory, "source.part").exists())
     }
 
     @Test

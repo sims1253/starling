@@ -5,9 +5,8 @@ edition = "2021"
 rust-version = "1.85"
 license = "MIT"
 repository = "https://github.com/sims1253/starling"
-description = "Starling text processing: insertion boundary rules, spoken command transforms, and cleanup provider contract"
+description = "Starling text processing: insertion boundary rules and deterministic spoken command transforms"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-starling-dictation = { path = "../dictation" }

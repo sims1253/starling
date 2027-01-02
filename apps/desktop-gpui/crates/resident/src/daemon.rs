@@ -41,7 +41,6 @@ use starling_platform::{
     BindingAction, BindingSet, CheckLine, DeliveryCoordinator, DuckController, Effect,
     DesktopShortcut, GlobalHotkeyListener, ListenerEvent, NativeAnnouncer, Shortcut, ShortcutFacts, SystemClipboard, ThrottledAnnouncer, Verdict,
 };
-use starling_processing::CancelToken as ProcessingCancelToken;
 use crate::auth::default_policy;
 use crate::platform::{self, Probe, TransportConn, TransportListener};
 
@@ -202,7 +201,6 @@ struct ActiveTakeContext {
     take_id: u64,
     cancel: CancelToken,
     preview_cancel: CancelToken,
-    processing_cancel: ProcessingCancelToken,
     stop_tx: mpsc::Sender<()>,
     worker: Option<JoinHandle<()>>,
 }
@@ -985,7 +983,6 @@ impl ResidentDaemon {
         if let Some(mut ctx) = active_ctx {
             ctx.cancel.cancel();
             ctx.preview_cancel.cancel();
-            ctx.processing_cancel.cancel();
             let _ = ctx.stop_tx.send(());
             if let Some(w) = ctx.worker.take() {
                 let _ = w.join();
@@ -2543,7 +2540,6 @@ fn dispatch_cancel(deps: &Arc<DaemonDeps>) -> ResidentReply {
         let ctx_ref = st.active_ctx.as_ref().map(|c| {
             c.cancel.cancel();
             c.preview_cancel.cancel();
-            c.processing_cancel.cancel();
             let _ = c.stop_tx.send(());
             c.take_id
         });
@@ -2979,18 +2975,12 @@ fn dispatch_reprocess(
     let backend = lease.backend.clone();
     drop(lease);
 
-    let p_cancel = ProcessingCancelToken::new();
-    if deps.shutdown.load(Ordering::SeqCst) {
-        p_cancel.cancel();
-    }
     let cleanup = run_cleanup(
         &raw_text,
         tier,
         &dictionary,
-        mode,
         config.language.as_deref(),
         &deps.cleanup_cfg,
-        &p_cancel,
     );
     match deps
         .store
@@ -3164,7 +3154,6 @@ fn apply_effect(
             let (stop_tx, stop_rx) = mpsc::channel();
             let cancel = CancelToken::new();
             let preview_cancel = CancelToken::new();
-            let processing_cancel = ProcessingCancelToken::new();
 
             let models_count = deps.models_available();
             let (mode, cleanup_tier, theme, preview_only, status) = {
@@ -3191,7 +3180,6 @@ fn apply_effect(
                         take_id: take,
                         cancel: cancel.clone(),
                         preview_cancel: preview_cancel.clone(),
-                        processing_cancel: processing_cancel.clone(),
                         stop_tx: stop_tx.clone(),
                         worker: None,
                     });
@@ -3255,7 +3243,6 @@ fn apply_effect(
                             badge,
                             cancel,
                             preview_cancel,
-                            processing_cancel,
                             stop_rx,
                         );
                     });
@@ -3328,7 +3315,6 @@ fn apply_effect(
                     let ctx = state.active_ctx.as_ref().unwrap();
                     ctx.cancel.cancel();
                     ctx.preview_cancel.cancel();
-                    ctx.processing_cancel.cancel();
                     let _ = ctx.stop_tx.send(());
                 }
                 state.live_preview.clear();
@@ -3470,7 +3456,6 @@ fn run_take_worker(
     context_badge: Option<String>,
     cancel: CancelToken,
     preview_cancel: CancelToken,
-    processing_cancel: ProcessingCancelToken,
     stop_rx: mpsc::Receiver<()>,
 ) {
     // Only journal persistent takes (not ephemeral `test` staged checks).
@@ -3817,10 +3802,8 @@ fn run_take_worker(
         &raw_text,
         cleanup_tier,
         &dictionary,
-        mode,
         language.as_deref(),
         &deps.cleanup_cfg,
-        &processing_cancel,
     );
 
     if cancel.is_cancelled() || deps.shutdown.load(Ordering::SeqCst) {
